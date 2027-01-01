@@ -1,4 +1,7 @@
-// Comando que sobe os três bancos simulados numa porta só.
+// Comando que sobe os três bancos simulados numa porta só. É o processo que os outros
+// exemplos usam quando rodam juntos (veja docs/ponta-a-ponta.html): o conector (01) chama
+// os bancos em :8081 e, com -webhook, os bancos avisam o receptor (06) em :8086.
+// Toda a lógica está no pacote simulador; aqui só se lê a linha de comando e se liga o servidor.
 //
 //	go run ./00-bancos-simulados/cmd/bancos -porta 8081 -webhook http://localhost:8086/webhooks
 //
@@ -18,6 +21,8 @@ import (
 )
 
 func main() {
+	// flag.Int devolve um ponteiro: o valor só é preenchido depois do flag.Parse(),
+	// por isso o uso é *porta.
 	porta := flag.Int("porta", 8081, "porta HTTP")
 	webhook := flag.String("webhook", "", "URL que recebe os webhooks de status (vazio = não envia)")
 	segredo := flag.String("segredo", "segredo-de-exemplo", "segredo HMAC compartilhado com o receptor")
@@ -26,6 +31,9 @@ func main() {
 	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	s := simulador.Novo(simulador.Config{
 		// Caos inicial modesto: dá para ver o sistema funcionando antes de piorar as coisas.
+		// Cada banco com o seu "temperamento": a Aurora é rápida e estável, o Borealis é
+		// mais lento e falha 5% das vezes, o Cerrado é lento, falha 10% e aceita só 5
+		// requisições por segundo. Semente fica 0 (omitida): a mesma em toda execução.
 		Caos: map[string]simulador.Caos{
 			simulador.Aurora:   {LatenciaMs: 40, JitterMs: 30},
 			simulador.Borealis: {LatenciaMs: 120, JitterMs: 80, TaxaErro: 0.05},
@@ -38,6 +46,8 @@ func main() {
 	})
 	endereco := fmt.Sprintf(":%d", *porta)
 	log.Info("bancos simulados no ar", "endereco", endereco, "webhook", *webhook)
+	// ListenAndServe só retorna em erro (porta ocupada, por exemplo); normalmente fica aqui
+	// atendendo até o processo ser encerrado.
 	if err := http.ListenAndServe(endereco, s.Handler()); err != nil {
 		log.Error("servidor parou", "erro", err)
 		os.Exit(1)

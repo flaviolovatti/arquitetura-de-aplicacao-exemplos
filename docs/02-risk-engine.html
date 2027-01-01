@@ -27,13 +27,79 @@
   </section>
 
   <section>
+    <h2>Antes de começar</h2>
+    <p>Os termos abaixo aparecem na página inteira. Cada um diz o que é, que problema resolve e onde está no código. Se você só ler uma seção, leia esta.</p>
+    <h3>Do domínio: dinheiro, banco e risco</h3>
+    <dl>
+      <dt>Risk Engine (motor de risco)</dt>
+      <dd>Serviço que responde "pode ou não pode" antes de o dinheiro se mover. Aqui, a pergunta é uma só: esta conta pode gastar este valor agora? Resolve o problema de mandar ao banco um pagamento que vai falhar (ou, pior, que vai deixar a conta negativa). No código: <code>MotorDeRisco</code>, chamado pela API de pagamentos (exemplo 03) em <code>POST /v1/decisoes</code>.</dd>
+      <dt>Saldo disponível e snapshot de saldo</dt>
+      <dd>Saldo disponível é o que o banco diz que a conta pode gastar. Um <em>snapshot</em> é esse saldo com a hora em que foi lido: "às 14:02:11 a Ana tinha R$ 1.000,00". O saldo muda o tempo todo, então todo snapshot envelhece. No código: <code>Tipos.SnapshotDeSaldo</code>, com o campo <code>lidoEm</code>.</dd>
+      <dt>Conector bancário e ingestão</dt>
+      <dd>O conector (exemplo 01) é quem fala com os bancos. Cada vez que lê um saldo, ele o publica para a Risk Engine: isso é a <em>ingestão</em>, um fluxo contínuo de snapshots que chega em <code>POST /v1/ingestao/saldos</code> (contrato <code>SaldoLido</code>). Assim a Risk Engine quase sempre já tem um saldo recente e não precisa chamar o banco a cada decisão.</dd>
+      <dt>Armazém de saldos</dt>
+      <dd>Onde fica o último snapshot de cada conta. Só aceita um snapshot mais novo que o guardado, porque a ingestão pode entregar fora de ordem. No código: <code>EmMemoria.Armazem</code>, atrás da porta <code>ArmazemDeSaldos</code>.</dd>
+      <dt>Reserva de saldo (hold)</dt>
+      <dd>Dinheiro já prometido a um pagamento aprovado que o banco ainda não debitou. Se a Ana tem R$ 1.000,00 e um pagamento de R$ 800,00 foi aprovado há um segundo, o banco ainda mostra R$ 1.000,00, mas só R$ 200,00 estão livres. A reserva é o que faz a Risk Engine lembrar disso. No código: <code>Reservas</code> e <code>Tipos.Reserva</code>; a decisão aprovada devolve o <code>id_reserva</code>.</dd>
+      <dt>Liquidação</dt>
+      <dd>O momento em que o banco efetivamente move o dinheiro: o débito aparece no saldo da conta. Depois da liquidação (ou de uma rejeição), a reserva não é mais necessária e é encerrada. Quem avisa é a API de pagamentos, em <code>POST /v1/reservas/{id}/encerrar</code>, quando recebe o resultado do banco (que chega como webhook pelo exemplo 06).</dd>
+      <dt>Gasto duplo</dt>
+      <dd>Aprovar duas vezes o mesmo dinheiro: a conta tem R$ 1.000,00 e duas transações de R$ 800,00 são aprovadas ao mesmo tempo. É o defeito central que esta página ataca.</dd>
+      <dt>Política de risco, regra e motivo</dt>
+      <dd>A <em>política</em> é o conjunto de regras com parâmetros (limite por transação, número máximo de transações por minuto, idade máxima do saldo), mais o que fazer sem dado. Tem versão ("v1"), para a auditoria dizer qual política decidiu. Cada regra devolve passou, reprovou ou dúvida, e cada decisão carrega <em>motivos</em> com um código estável (<code>SALDO_OK</code>, <code>DADO_VELHO</code>...), para o cliente programar em cima e para alguém explicar a decisão depois. No código: <code>Politica</code>, <code>Regra</code>, <code>Tipos.Motivo</code>.</dd>
+      <dt>Velocidade</dt>
+      <dd>Regra que conta quantas transações a conta tentou numa janela de tempo (aqui, 5 por minuto). Muitas tentativas seguidas indicam robô ou conta invadida. No código: <code>Regra.Velocidade</code> e <code>MotorDeRisco.contarTentativas</code>.</dd>
+      <dt>Revisão (análise manual)</dt>
+      <dd>Terceira resposta possível, além de aprovar e negar: "não dá para decidir com segurança agora". O pagamento fica parado até alguém (ou outro sistema) analisar. No código: <code>Decisao.EmRevisao</code>.</dd>
+      <dt>Auditoria append-only</dt>
+      <dd>Registro permanente em que só se acrescenta, nunca se altera nem apaga. Guarda tudo o que levou à decisão: pedido, versão da política, saldo usado e a hora dele, resultado da política desafiante, tempo gasto. Serve para responder, meses depois, "por que negaram meu pagamento?". No código: <code>Tipos.RegistroDeDecisao</code> e <code>GET /v1/auditoria</code>.</dd>
+    </dl>
+    <h3>Da técnica</h3>
+    <dl>
+      <dt>Condição de corrida e check-then-act</dt>
+      <dd>Condição de corrida é quando o resultado depende de qual thread chega primeiro. O caso clássico é o <em>check-then-act</em> (checar e depois agir): a thread 1 lê "R$ 0 comprometido", a thread 2 lê o mesmo antes de a 1 gravar, as duas passam na checagem. Aparece em <code>MotorIngenuo</code>, o "antes".</dd>
+      <dt>Operação atômica</dt>
+      <dd>Uma sequência de passos que o resto do sistema vê como um passo só: ninguém observa o meio. Aqui, "ler o comprometido, comparar com o saldo, acrescentar a reserva" é atômico por conta, usando <code>ConcurrentHashMap.compute</code>: enquanto a função roda para a chave <code>aurora/ana-001</code>, nenhuma outra thread roda <code>compute</code> na mesma chave (outras contas seguem livres). No código: <code>Reservas.reservarSeCouber</code>.</dd>
+      <dt>Idempotência</dt>
+      <dd>Fazer a mesma operação duas vezes tem o mesmo efeito que fazer uma. Importa porque a API de pagamentos repete o pedido quando não recebe resposta (timeout); sem idempotência, cada repetição criaria uma reserva nova. A chave é o <code>id_transacao</code>: mesmo id, mesma decisão, mesma reserva.</dd>
+      <dt>Single flight</dt>
+      <dd>Forma de idempotência para pedidos <em>simultâneos</em>: o primeiro com uma chave faz o trabalho, e os que chegam enquanto ele calcula esperam o resultado dele em vez de calcular de novo. Aqui usa um <code>CompletableFuture</code> (um valor "que ficará pronto depois") guardado por <code>id_transacao</code>. No código: <code>MotorDeRisco.decidir</code>.</dd>
+      <dt>Frescor e orçamento de latência</dt>
+      <dd>Frescor é a idade do dado: saldo de 10 segundos é fresco, de 18 minutos não é. Orçamento de latência é quanto tempo o pedido pode esperar por um dado melhor antes de decidir com o que tem. Aqui: se o saldo tem mais de 2 min, tenta ler de novo no banco, mas espera no máximo 300 ms. No código: <code>MotorDeRisco.snapshotConfiavel</code> e <code>Politica.padrao</code>.</dd>
+      <dt>Modo de falha: fechado, aberto, revisão</dt>
+      <dd>O que fazer quando não há dado em que confiar. <em>Falhar fechado</em> (fail closed) é negar: protege o dinheiro, irrita o cliente. <em>Falhar aberto</em> (fail open) é aprovar: protege a experiência, aceita o risco. A terceira saída é mandar para revisão. É escolha de negócio e fica na política. No código: <code>Tipos.ModoDeFalha</code> e <code>MotorDeRisco.semDado</code>.</dd>
+      <dt>Modo sombra (shadow mode)</dt>
+      <dd>Rodar uma política nova (a <em>desafiante</em>) junto com a atual, sobre os mesmos pedidos, sem que ela tenha efeito: só se registra o que ela teria decidido. Resolve o medo de trocar uma regra às cegas: antes de promover, você vê quantas decisões mudariam. No código: o parâmetro <code>desafiante</code> do <code>MotorDeRisco</code> e <code>RegistroDeDecisao.divergiu</code>.</dd>
+      <dt>Portas e adaptadores (Ports &amp; Adapters)</dt>
+      <dd>O caso de uso fala com interfaces (portas) descritas na linguagem dele: "armazém de saldos", "leitor de saldo", "auditoria". As implementações (adaptadores) ficam na borda: memória para a demo, HTTP para o conector de verdade. Trocar memória por Postgres não toca no motor. No código: <code>aplicacao/Portas.java</code> e a pasta <code>adaptadores/</code>.</dd>
+      <dt>Problem Details (RFC 9457)</dt>
+      <dd>Formato padrão de erro HTTP em JSON, com <code>type</code>, <code>title</code>, <code>status</code> e <code>detail</code>. Aqui, o 400 de pedido inválido segue esse formato (<code>Http.tratar</code>).</dd>
+    </dl>
+    <h3>Do Java usado aqui</h3>
+    <div class="tabela"><table>
+      <thead><tr><th>Recurso</th><th>O que é</th><th>Por que aqui</th></tr></thead>
+      <tbody>
+        <tr><td><code>record</code></td><td>Classe de dados imutável declarada em uma linha; o Java gera construtor, acessores (<code>conta()</code>), <code>equals</code> e <code>toString</code>. O "construtor compacto" valida os campos.</td><td>Snapshot, pedido, motivo, reserva e cada regra são valores: imutáveis, podem passar entre threads sem trava.</td></tr>
+        <tr><td><code>sealed interface</code></td><td>Interface selada: só os tipos listados (aqui, os declarados no mesmo arquivo) podem implementá-la.</td><td><code>Decisao</code> tem exatamente três formas e <code>Regra.Resultado</code> também; o compilador sabe disso.</td></tr>
+        <tr><td><code>switch</code> com padrões</td><td><code>case Aprovada a -&gt; ...</code> testa o tipo e já dá a variável. Sobre um tipo selado, dispensa <code>default</code>.</td><td>Se surgir uma quarta decisão, todo <code>switch</code> que a trata deixa de compilar até ser revisto.</td></tr>
+        <tr><td><code>Optional</code></td><td>Caixa que pode estar vazia, em vez de <code>null</code>.</td><td>"Não há saldo" e "o banco não respondeu" viram <code>Optional.empty()</code>, e o código é obrigado a tratar.</td></tr>
+        <tr><td><code>ConcurrentHashMap.compute</code></td><td>Altera o valor de uma chave com uma função que roda com exclusividade para aquela chave.</td><td>É a trava por conta da reserva atômica, do armazém e da contagem de velocidade.</td></tr>
+        <tr><td><code>CompletableFuture</code></td><td>Um resultado que ficará pronto depois; <code>join()</code> espera por ele.</td><td>O single flight: os repetidos esperam o futuro do primeiro.</td></tr>
+        <tr><td>Virtual threads</td><td>Threads leves do Java 21+, criadas aos milhares. Quando uma bloqueia esperando I/O, a thread do sistema operacional fica livre para outra.</td><td>Uma por requisição HTTP: o código pode esperar o conector de forma simples, sem pool para dimensionar.</td></tr>
+        <tr><td><code>Clock</code> injetado</td><td>O relógio vem de fora, pelo construtor.</td><td>Os testes avançam o tempo à vontade (janela de velocidade, idade do saldo) sem esperar de verdade.</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <section>
     <h2>Onde fica</h2>
+    <p>O diagrama mostra a Risk Engine entre os outros serviços e as cinco peças de dentro dela. Observe as três setas que vêm de fora: uma traz saldos (ingestão), outra traz pedidos de decisão, a terceira encerra reservas. E a seta pontilhada que sai: a releitura no conector, só quando o saldo guardado está velho.</p>
     <figure>
       <pre class="mermaid">
 flowchart LR
   con["01 Conector"] -->|POST /v1/ingestao/saldos<br/>SaldoLido| ing
   pag["03 API de pagamentos"] -->|POST /v1/decisoes| dec
-  subgraph re["Risk Engine"]
+  subgraph re["Risk Engine :8083"]
     ing["ingestão"] --> arm[("armazém de saldos<br/>só aceita o mais novo")]
     dec["MotorDeRisco"] --> arm
     dec --> regras["regras versionadas<br/>limite · velocidade · frescor"]
@@ -41,40 +107,68 @@ flowchart LR
     dec --> aud[("auditoria<br/>append-only")]
     dec -. modo sombra .-> des["política desafiante"]
   end
-  dec -.->|saldo velho: leitura com orçamento| con
-  saga["04 Saga / webhooks"] -->|POST /v1/reservas/id/encerrar| res
+  dec -.->|"saldo velho: GET saldo, espera até 300 ms"| con
+  wh["06 Receptor de webhooks"] -->|"resultado do banco"| pag2["03 API de pagamentos"]
+  pag2 -->|"POST /v1/reservas/id/encerrar"| res
       </pre>
+      <figcaption>A Risk Engine recebe saldos do conector e pedidos da API de pagamentos; quem encerra a reserva também é a API de pagamentos, depois de receber o resultado do banco via receptor de webhooks. A caixa "03" aparece duas vezes só para o desenho não cruzar setas.</figcaption>
     </figure>
+    <p>Lendo o diagrama:</p>
+    <ol>
+      <li><strong>Conector → ingestão → armazém.</strong> Toda leitura de saldo feita pelo conector é publicada aqui, de forma assíncrona. O armazém guarda só a mais nova por conta. Por quê: a decisão não pode esperar o banco a cada pagamento; com a ingestão, o saldo normalmente já está em memória.</li>
+      <li><strong>API de pagamentos → MotorDeRisco.</strong> Cada pagamento novo vira um pedido de decisão com um <code>id_transacao</code>. O motor é o único que conhece a ordem dos passos.</li>
+      <li><strong>MotorDeRisco → armazém, regras, reservas, auditoria.</strong> O motor lê o saldo, roda as regras da política, reserva o valor se tudo passou e registra tudo. Por quê separado: as regras não têm efeito; a reserva tem, e precisa ser atômica.</li>
+      <li><strong>Modo sombra → política desafiante.</strong> Uma segunda política decide junto, sem efeito, só para comparação.</li>
+      <li><strong>MotorDeRisco → conector (pontilhado).</strong> Se o saldo guardado tem mais de 2 min, o motor pede uma leitura nova, mas desiste em 300 ms. Por quê: um pagamento não pode ficar preso num banco lento.</li>
+      <li><strong>Receptor de webhooks → API de pagamentos → reservas.</strong> Quando o banco avisa que o pagamento liquidou ou foi rejeitado, a API de pagamentos grava o resultado e manda encerrar a reserva. Por quê: enquanto a reserva está aberta, aquele dinheiro não pode ser prometido a mais ninguém; depois da liquidação, o débito já aparece no saldo do banco e a reserva sobraria.</li>
+    </ol>
   </section>
 
   <section>
     <h2>Como uma decisão é tomada</h2>
+    <p>Este é o mapa do <code>MotorDeRisco</code>: o caminho de um pedido do começo até uma das três respostas (<code>APROVADA</code>, <code>NEGADA</code>, <code>EM_REVISAO</code>). Observe duas coisas. Primeiro, a checagem de saldo é o <em>último</em> passo, e só ela tem efeito (cria a reserva). Segundo, um saldo velho não leva direto à recusa: ele segue para as regras, e é a regra de frescor que decide se ainda serve.</p>
     <figure>
       <pre class="mermaid">
 flowchart TB
-  p(["pedido: id_transacao, conta, valor"]) --> idem{"esta transação<br/>já foi decidida?"}
-  idem -- sim --> mesma["devolve a MESMA decisão"]
-  idem -- não --> snap{"saldo guardado<br/>tem menos de 2 min?"}
-  snap -- sim --> regras
-  snap -- não --> ler["pede leitura ao conector<br/>espera no máximo 300 ms"]
-  ler -- respondeu --> regras
-  ler -- não respondeu e há saldo velho --> regras
-  ler -- não respondeu e não há saldo --> modo{"modo de falha<br/>da política"}
-  modo --> fech["FECHADA: nega"]
-  modo --> abert["ABERTA: aprova"]
-  modo --> rev["REVISÃO: análise"]
-  regras["regras: limite, velocidade, frescor"] -- alguma reprovou --> neg["NEGADA + motivos"]
-  regras -- alguma em dúvida --> emrev["EM_REVISAO + motivos"]
-  regras -- todas passaram --> reserva{"reserva atômica:<br/>saldo − reservado ≥ valor?"}
+  p(["pedido: id_transacao, conta, valor"]) --> idem{"este id_transacao<br/>já apareceu?"}
+  idem -- "sim, já decidido" --> mesma["devolve a MESMA decisão"]
+  idem -- "sim, ainda calculando" --> espera["espera o cálculo do primeiro<br/>e devolve a decisão dele"]
+  idem -- não --> snap{"há saldo guardado<br/>com até 2 min?"}
+  snap -- sim --> vel
+  snap -- "não, velho ou ausente" --> ler["pede leitura ao conector<br/>espera no máximo 300 ms"]
+  ler -- "respondeu: usa o saldo novo" --> vel
+  ler -- "não respondeu: fica o velho, se houver" --> vel
+  vel["conta esta tentativa<br/>na janela de velocidade"] --> sombra["modo sombra: a desafiante<br/>decide antes, sem reservar"]
+  sombra --> tem{"há algum saldo<br/>para usar?"}
+  tem -- não --> modo{"modo de falha<br/>da política"}
+  modo --> fech["FECHADA: NEGADA SEM_DADO"]
+  modo --> abert["ABERTA: APROVADA sem reserva"]
+  modo --> rev["REVISAO: EM_REVISAO SEM_DADO"]
+  tem -- sim --> regras["todas as regras rodam:<br/>limite, velocidade, frescor"]
+  regras -- "alguma reprovou" --> neg["NEGADA + motivos"]
+  regras -- "nenhuma reprovou, alguma em dúvida" --> emrev["EM_REVISAO + motivos"]
+  regras -- "todas passaram" --> reserva{"reserva atômica:<br/>saldo − reservado ≥ valor?"}
   reserva -- sim --> apr["APROVADA + id da reserva"]
   reserva -- não --> insuf["NEGADA: SALDO_INSUFICIENTE"]
       </pre>
-      <figcaption>Tudo o que entrou na decisão (saldo usado, idade, versão da política, resultado da desafiante, tempo gasto) vai para a auditoria.</figcaption>
+      <figcaption>Qualquer que seja o caminho, tudo o que entrou na decisão (saldo usado e sua hora, versão da política, decisão da desafiante, tempo gasto) vai para a auditoria antes da resposta. Só os pedidos repetidos (as duas primeiras saídas) não geram registro novo.</figcaption>
     </figure>
+    <p>Lendo o diagrama de cima para baixo:</p>
+    <ol>
+      <li><strong>Este id já apareceu?</strong> A primeira pergunta é de idempotência. Se a transação já foi decidida, devolve a mesma decisão (inclusive o mesmo <code>id_reserva</code>). Se está sendo decidida neste exato momento por outra thread, espera por ela. Por quê primeiro: qualquer trabalho feito antes disso poderia reservar o saldo em dobro.</li>
+      <li><strong>Há saldo com até 2 min?</strong> Se sim, usa o guardado sem chamar ninguém, que é o caso comum graças à ingestão.</li>
+      <li><strong>Pede leitura, espera no máximo 300 ms.</strong> Se o saldo é velho ou não existe, tenta uma leitura direta no conector. Se ela chega a tempo, o saldo novo é usado e também vai para o armazém. Se não chega, segue com o velho (se houver). Por quê não esperar mais: o cliente está olhando a tela do app; 300 ms é o que a política aceita gastar.</li>
+      <li><strong>Conta a tentativa.</strong> A tentativa entra na janela da regra de velocidade antes de qualquer regra rodar, então até as negadas contam (é isso que pega um robô testando valores).</li>
+      <li><strong>Modo sombra.</strong> Se há política desafiante, ela decide agora, sem efeito. Por quê antes da principal: depois, ela veria a reserva que a principal acabou de criar para esta mesma transação e calcularia o saldo errado.</li>
+      <li><strong>Há algum saldo?</strong> Se não há nem o velho, não dá para avaliar regras: quem decide é o modo de falha. Repare que <code>ABERTA</code> aprova sem reserva, porque não há saldo conhecido de onde descontar.</li>
+      <li><strong>Regras.</strong> Todas rodam, não só até a primeira falha, para a resposta trazer todos os motivos. Uma reprovação (limite por transação) nega; senão, uma dúvida (dado velho, velocidade, valor alto) manda para revisão.</li>
+      <li><strong>Reserva atômica.</strong> Só com todas as regras passando. Saldo do banco menos reservas abertas precisa cobrir o valor; checar e reservar acontecem juntos, num passo só por conta. É aqui que o gasto duplo morre.</li>
+    </ol>
   </section>
 
   <section>
     <h2>O gasto duplo, e por que um ConcurrentHashMap não resolve</h2>
+    <p>Os dois trechos resolvem o mesmo problema: guardar quanto de cada conta já foi prometido. À esquerda, procure os comentários <code>// 1. lê</code>, <code>// 2. checa</code> e <code>// 3. grava</code>: são três linhas separadas, e entre a 1 e a 3 há um I/O simulado (<code>gravarNoBanco</code>, 2 ms). À direita, procure o <code>porConta.compute(...)</code>: a leitura do comprometido, a comparação e o <code>lista.add(r)</code> estão todos <em>dentro</em> da mesma função, que o Java roda com exclusividade para aquela conta.</p>
     <div class="codigo-par">
       <div class="bloco"><span class="rotulo antes">antes: aplicacao/MotorIngenuo.java</span><pre class="codigo" data-regiao="02-risk-engine/src/main/java/exemplos/risco/aplicacao/MotorIngenuo.java#ingenuo">/**
  * A versão "antes". Até desconta o que já aprovou, e usa um ConcurrentHashMap, então parece
@@ -88,14 +182,22 @@ flowchart TB
 public final class MotorIngenuo implements AvaliadorDeRisco {
 
     private final ArmazemDeSaldos armazem;
+    // "banco/conta" -&gt; total já aprovado. Cada get e cada put são seguros sozinhos; a sequência não.
     private final Map&lt;String, Long&gt; comprometido = new ConcurrentHashMap&lt;&gt;();
 
+    /** Só precisa do armazém: não relê saldo, não audita, não tem política. */
     public MotorIngenuo(ArmazemDeSaldos armazem) {
         this.armazem = armazem;
     }
 
+    /**
+     * Lê, checa e grava em três passos soltos. Entre o passo 1 e o 3, outra thread pode fazer
+     * o mesmo passo 1 e ler o mesmo valor: as duas aprovam, e a segunda gravação apaga a
+     * primeira ("lost update"). Com 50 threads, quase todas passam.
+     */
     @Override
     public Decisao decidir(PedidoDeDecisao p) {
+        // var: o compilador deduz o tipo (aqui, Optional&lt;SnapshotDeSaldo&gt;).
         var saldo = armazem.ultimo(p.banco(), p.conta());
         if (saldo.isEmpty()) {
             return new Decisao.Negada(p.idTransacao(), List.of(new Motivo("NEGADO", "")));
@@ -133,10 +235,14 @@ public final class MotorIngenuo implements AvaliadorDeRisco {
  */
 public final class Reservas {
 
+    // "banco/conta" -&gt; reservas abertas. A lista (ArrayList, não thread-safe) só é lida ou
+    // alterada dentro de compute/computeIfPresent, que dão exclusividade por chave.
     private final Map&lt;String, List&lt;Reserva&gt;&gt; porConta = new ConcurrentHashMap&lt;&gt;();
+    // id da reserva -&gt; reserva, para achar a conta na hora de encerrar.
     private final Map&lt;String, Reserva&gt; porId = new ConcurrentHashMap&lt;&gt;();
     private final Clock relogio;
 
+    /** O relógio marca {@code criadaEm}, que um exercício usa para expirar reservas esquecidas. */
     public Reservas(Clock relogio) {
         this.relogio = relogio;
     }
@@ -146,7 +252,11 @@ public final class Reservas {
      * Checagem e reserva acontecem juntas, dentro do {@code compute}.
      */
     public Optional&lt;Reserva&gt; reservarSeCouber(String chaveDaConta, String idTransacao, long centavos, long saldoDoBanco) {
+        // Array de uma posição: a lambda não pode atribuir a uma variável local, então o
+        // resultado sai por dentro do array.
         Reserva[] criada = new Reserva[1];
+        // compute: enquanto esta função roda, nenhuma outra thread roda compute na mesma chave.
+        // Ler o comprometido, comparar e acrescentar a reserva viram um passo só.
         porConta.compute(chaveDaConta, (chave, abertas) -&gt; {
             List&lt;Reserva&gt; lista = abertas == null ? new ArrayList&lt;&gt;() : abertas;
             long comprometido = lista.stream().mapToLong(Reserva::centavos).sum();
@@ -157,6 +267,8 @@ public final class Reservas {
             }
             return lista;
         });
+        // Fora do compute: por um instante a reserva já conta no saldo mas ainda não é achável
+        // pelo id. Não afeta a checagem de saldo, que só olha porConta.
         if (criada[0] != null) {
             porId.put(criada[0].id(), criada[0]);
         }
@@ -168,6 +280,9 @@ public final class Reservas {
      * ou quando falhou (o dinheiro volta a ficar disponível). Nos dois casos a reserva sai.
      */
     public boolean encerrar(String idReserva) {
+        // remove é atômico: se dois avisos de encerramento chegam juntos, só um recebe a
+        // reserva; o outro vê null e devolve false (vira 404, que a API de pagamentos trata
+        // como "já encerrada"). Encerrar duas vezes nunca devolve saldo duas vezes.
         Reserva r = porId.remove(idReserva);
         if (r == null) {
             return false;
@@ -179,6 +294,7 @@ public final class Reservas {
         return true;
     }
 
+    /** Quanto da conta já está prometido a reservas abertas, em centavos (0 se não há nenhuma). */
     public long comprometido(String chaveDaConta) {
         // Lê por dentro do computeIfPresent para não ver a lista no meio de uma alteração.
         long[] total = new long[1];
@@ -190,6 +306,8 @@ public final class Reservas {
     }
 }</pre></div>
     </div>
+    <p>Sem a versão atômica, o que acontece não é um erro raro: com 50 transações simultâneas de R$ 80,00 numa conta de R$ 1.000,00, a demo aprova as 50 (R$ 4.000,00). Repare também que o <code>ConcurrentHashMap</code> do "antes" não ajuda: cada <code>getOrDefault</code> e cada <code>put</code> é seguro sozinho, mas ninguém protege o intervalo entre eles. Uma coleção thread-safe protege operações, não sequências de operações.</p>
+    <p>O diagrama abaixo mostra o caso da Ana do começo da página, passo a passo, no motor ingênuo. Observe a ordem das mensagens: as duas leituras acontecem antes de qualquer gravação.</p>
     <figure>
       <pre class="mermaid">
 sequenceDiagram
@@ -201,11 +319,40 @@ sequenceDiagram
   T1->>M: 1.000 − 0 ≥ 800: aprova
   T2->>M: 1.000 − 0 ≥ 800: aprova
   T1->>M: grava comprometido = 800
-  T2->>M: grava comprometido = 800
-  Note over T1,M: R$ 1.600 aprovados numa conta de R$ 1.000
+  T2->>M: grava comprometido = 0 + 800 = 800
+  Note over T1,M: R$ 1.600 aprovados numa conta de R$ 1.000, e o comprometido registrado é só R$ 800
       </pre>
-      <figcaption>Com a reserva atômica, ler, checar e gravar acontecem dentro do mesmo <code>compute</code>: a transação 2 só lê depois que a 1 gravou.</figcaption>
+      <figcaption>Antes: checar e gravar em passos separados deixa as duas transações passarem pela mesma checagem.</figcaption>
     </figure>
+    <ol>
+      <li><strong>As duas leem 0.</strong> A transação 2 lê antes de a 1 gravar. Nenhuma das duas está errada olhando só para si.</li>
+      <li><strong>As duas aprovam.</strong> R$ 1.000 − R$ 0 cobre R$ 800 para ambas.</li>
+      <li><strong>As duas gravam 800.</strong> A 2 grava "o que li + 800", apagando a gravação da 1 (o nome disso é <em>lost update</em>, atualização perdida). Além de aprovar R$ 1.600, o sistema ainda acha que só R$ 800 estão comprometidos, então a próxima transação de R$ 200 também passaria.</li>
+    </ol>
+    <p>Agora o mesmo caso com a reserva atômica. Observe a trava por conta: a transação 2 fica parada até a 1 terminar tudo.</p>
+    <figure>
+      <pre class="mermaid">
+sequenceDiagram
+  participant T1 as Transação 1 (R$ 800)
+  participant T2 as Transação 2 (R$ 800)
+  participant R as Reservas (compute na conta ana-001)
+  T1->>R: compute: entra
+  T2->>R: compute: pede para entrar
+  Note over T2,R: T2 espera: a chave ana-001 está ocupada
+  R->>R: T1 lê comprometido = 0, 1.000 − 0 ≥ 800, adiciona reserva de 800
+  R-->>T1: reserva criada: APROVADA
+  R->>R: T2 entra e lê comprometido = 800, sobram 200, não cobre 800
+  R-->>T2: nenhuma reserva: NEGADA SALDO_INSUFICIENTE
+  Note over T1,R: R$ 800 aprovados, R$ 200 continuam livres
+      </pre>
+      <figcaption>Depois: ler, checar e gravar acontecem dentro do mesmo <code>compute</code>, então a transação 2 só lê depois que a 1 gravou.</figcaption>
+    </figure>
+    <ol>
+      <li><strong>T1 entra no <code>compute</code>.</strong> Enquanto a função dela roda, a chave <code>aurora/ana-001</code> fica reservada para ela. Outras contas não esperam.</li>
+      <li><strong>T2 espera.</strong> Não é erro nem retry: a thread simplesmente fica parada microssegundos.</li>
+      <li><strong>T1 lê, checa e grava num passo só</strong> e sai com a reserva.</li>
+      <li><strong>T2 entra e vê os R$ 800 já reservados.</strong> Os R$ 200 livres não cobrem o pedido: negada, com motivo.</li>
+    </ol>
     <div class="sim">
       <h3>Simulador: transações simultâneas</h3>
       <div class="controles">
@@ -225,7 +372,9 @@ sequenceDiagram
 
   <section>
     <h2>Frescor do dado: o saldo é um fato do passado</h2>
-    <p>Um snapshot de saldo diz "às 14:02:11 havia R$ 1.000". A Risk Engine nunca trata isso como "o saldo": se estiver velho, tenta uma leitura nova, mas só espera o que o orçamento de latência permite. Passou disso, decide com o que tem e diz no motivo que o dado era velho.</p>
+    <p>Um snapshot de saldo diz "às 14:02:11 havia R$ 1.000". A Risk Engine nunca trata isso como "o saldo": se estiver velho, tenta uma leitura nova, mas só espera o que o orçamento de latência permite. Passou disso, decide com o que tem e deixa a regra de frescor julgar se ainda serve: até 15 min, decide normalmente (a auditoria guarda a hora do saldo usado); acima disso, manda para revisão com o motivo <code>DADO_VELHO</code>.</p>
+    <p>São duas idades diferentes, e vale não confundir. <strong>2 min</strong> é quando vale a pena <em>tentar</em> melhorar o dado (custa no máximo 300 ms). <strong>15 min</strong> é quando o dado deixa de servir para decidir sozinho. Entre as duas, um banco lento não impede a decisão.</p>
+    <p>No trecho abaixo, procure três coisas: o <code>.orElse(true)</code>, que faz "não ter saldo" contar como "saldo velho" (e portanto disparar a leitura); o <code>politica.orcamentoDeLeitura()</code> passado ao leitor, que é o prazo máximo; e a última linha, que prefere o novo e, se ele não veio, devolve o velho em vez de nada.</p>
     <div class="bloco"><span class="rotulo">aplicacao/MotorDeRisco.java</span><pre class="codigo" data-regiao="02-risk-engine/src/main/java/exemplos/risco/aplicacao/MotorDeRisco.java#frescor">/**
  * Usa o snapshot ingerido se ele for recente. Se for velho (ou não existir), pede uma
  * leitura nova ao conector, mas só espera o orçamento da política. Passou disso, segue
@@ -234,14 +383,52 @@ sequenceDiagram
  */
 private Optional&lt;SnapshotDeSaldo&gt; snapshotConfiavel(PedidoDeDecisao p, Instant agora) {
     Optional&lt;SnapshotDeSaldo&gt; guardado = armazem.ultimo(p.banco(), p.conta());
+    // Sem snapshot nenhum, orElse(true): "não ter" conta como "velho" e também dispara a leitura.
     boolean velho = guardado.map(s -&gt; Duration.between(s.lidoEm(), agora).compareTo(politica.idadeParaReler()) &gt; 0).orElse(true);
     if (!velho) {
         return guardado;
     }
     Optional&lt;SnapshotDeSaldo&gt; novo = leitor.lerAgora(p.banco(), p.conta(), politica.orcamentoDeLeitura());
-    novo.ifPresent(armazem::aceitar);
-    return novo.isPresent() ? novo : guardado;
+    novo.ifPresent(armazem::aceitar); // a leitura nova também atualiza o armazém, para os próximos pedidos
+    return novo.isPresent() ? novo : guardado; // leitura falhou: fica o velho (a regra DadoFresco julga se ainda serve)
 }</pre></div>
+    <p>Sem o orçamento, um banco lento travaria todos os pagamentos daquela conta pelo tempo que o banco quisesse; sem a releitura, a Risk Engine decidiria com saldos de horas atrás sempre que a ingestão atrasasse.</p>
+    <p>O diagrama abaixo é a sequência de uma falha: o terceiro pedido da Ana, às 14:20, com o banco lento. Observe que o pedido espera exatamente o orçamento, nem um milissegundo a mais, e que a resposta sai mesmo assim.</p>
+    <figure>
+      <pre class="mermaid">
+sequenceDiagram
+  participant Pag as API de pagamentos
+  participant M as MotorDeRisco
+  participant A as Armazém
+  participant C as Conector (01)
+  participant B as Banco Aurora
+  Pag->>M: decidir tx-3, R$ 50
+  M->>A: último saldo da ana-001?
+  A-->>M: R$ 1.000, lido às 14:02:11 (18 min)
+  Note over M: mais de 2 min: tenta reler
+  M->>C: GET saldo, timeout = 300 ms
+  C->>B: GET saldo
+  Note over C,B: banco lento, 800 ms
+  Note over M: 300 ms: desiste, fica com o saldo de 18 min
+  M->>M: regras com o saldo velho: DadoFresco vê 18 min, máximo 15
+  M-->>Pag: EM_REVISAO, DADO_VELHO: saldo lido há 18 min
+  Note over M,C: a Risk Engine fechou a conexão, e o conector cancela a leitura junto
+  Note over C,B: minutos depois, o banco volta ao normal
+  C->>B: outra leitura qualquer do conector
+  B-->>C: R$ 200, já com o débito de R$ 800
+  C-)A: ingestão: SaldoLido mais novo, aceito
+  Note over A: o próximo pedido da Ana já encontra saldo fresco
+      </pre>
+      <figcaption>Falha e recuperação: o pedido que pegou o banco lento vai para revisão em 300 ms, sem travar; quando o banco se recupera, a ingestão volta a trazer saldo fresco e os pedidos seguintes decidem normalmente.</figcaption>
+    </figure>
+    <ol>
+      <li><strong>Armazém devolve um saldo de 18 min.</strong> Existe dado, mas velho (o limite para reler é 2 min).</li>
+      <li><strong>Pede leitura com prazo.</strong> O prazo da requisição HTTP é o orçamento da política, 300 ms. Por quê o prazo vai no cliente HTTP: se ficasse só no motor, a thread continuaria presa esperando o banco.</li>
+      <li><strong>Desiste em 300 ms.</strong> A leitura falhou, e o leitor devolve "vazio", nunca uma exceção. O motor segue com o saldo de 18 min.</li>
+      <li><strong>A regra de frescor julga.</strong> 18 min passa do máximo de 15: dúvida, não recusa. O pagamento vai para revisão com um motivo que qualquer um entende.</li>
+      <li><strong>A leitura abandonada morre junto.</strong> Quando a Risk Engine desiste, a conexão HTTP fecha; o conector (em Go) lê o saldo com o contexto da requisição, então a leitura no banco também é cancelada. Ninguém fica gastando recurso com uma resposta que ninguém vai usar.</li>
+      <li><strong>A recuperação.</strong> Nada aqui "tenta de novo" este pedido: ele já recebeu resposta. A recuperação vem do fluxo normal. Quando o banco volta, a próxima leitura que o conector fizer (para qualquer cliente) é publicada pela ingestão; o armazém a aceita por ser mais nova; e o próximo pedido da Ana decide com saldo fresco, sem chamar o banco. Esta parte não está na demo, que usa um leitor falso; é o que acontece com os serviços rodando juntos.</li>
+    </ol>
     <div class="sim">
       <h3>Simulador: qual decisão sai?</h3>
       <div class="controles">
@@ -257,12 +444,18 @@ private Optional&lt;SnapshotDeSaldo&gt; snapshotConfiavel(PedidoDeDecisao p, Ins
 
   <section>
     <h2>Regras como dados, decisões como tipos</h2>
+    <p>"Regras como dados" quer dizer que cada regra é um valor com parâmetros (<code>new LimitePorTransacao(500_000)</code>), e a política é só uma lista desses valores. Nada de uma hierarquia de classes com <code>if</code> espalhado. O ganho: duas políticas são dois valores que se comparam, se guardam com versão e rodam lado a lado (o modo sombra depende disso).</p>
+    <p>No trecho da esquerda, procure: <code>sealed interface Regra</code> e os quatro <code>record ... implements Regra</code>, cada um com seu <code>avaliar</code>; e o <code>Resultado</code>, também selado, com três formas. Repare qual regra devolve <code>Reprovou</code> (só o limite: acima dele, nem um analista aprovaria) e quais devolvem <code>Duvida</code> (frescor, velocidade, valor alto: são suspeitas, não provas). No da direita, procure o <code>switch (this)</code> sem <code>default</code>: é o compilador garantindo que as três decisões foram tratadas.</p>
     <div class="codigo-par">
       <div class="bloco"><span class="rotulo">dominio/Regra.java</span><pre class="codigo" data-regiao="02-risk-engine/src/main/java/exemplos/risco/dominio/Regra.java#regras">/**
  * Uma regra de risco. As regras são DADOS (records), não classes com herança: uma política é
  * só uma lista de regras com parâmetros. Isso permite versionar a política, comparar duas
  * versões lado a lado (shadow mode) e, num passo seguinte, carregar as regras de configuração
  * sem recompilar.
+ *
+ * &lt;p&gt;{@code sealed} (selada): só os tipos declarados neste arquivo podem implementar
+ * {@code Regra}. O compilador conhece a lista completa, e quem quiser uma regra nova precisa
+ * escrevê-la aqui, à vista de quem revisa a política.
  *
  * &lt;p&gt;Repare que não existe uma regra "saldo suficiente" aqui. A checagem de saldo não pode
  * ser uma regra como as outras: ela precisa ser atômica com a reserva do saldo, senão duas
@@ -273,16 +466,24 @@ public sealed interface Regra {
     /** O que cada regra vê: o pedido, o snapshot usado e quantas transações a conta fez na janela. */
     record Contexto(PedidoDeDecisao pedido, SnapshotDeSaldo snapshot, Instant agora, int transacoesNaJanela) {}
 
-    /** O resultado de uma regra. {@code Duvida} manda para revisão em vez de negar. */
+    /**
+     * O resultado de uma regra. {@code Duvida} manda para revisão em vez de negar. Também é
+     * selado: o {@code switch} do MotorDeRisco trata os três casos sem {@code default}, e um
+     * quarto caso quebraria a compilação até ser tratado.
+     */
     sealed interface Resultado {
         record Passou() implements Resultado {}
         record Reprovou(Motivo motivo) implements Resultado {}
         record Duvida(Motivo motivo) implements Resultado {}
     }
 
+    /** Avalia a regra. Não tem efeito colateral: por isso a mesma regra pode rodar na política principal e na sombra. */
     Resultado avaliar(Contexto c);
 
-    /** O snapshot não pode ser mais velho que {@code idadeMaxima}. */
+    /**
+     * O snapshot não pode ser mais velho que {@code idadeMaxima}. Dá dúvida, não reprovação:
+     * dado velho não prova que falta saldo, só que não dá para ter certeza.
+     */
     record DadoFresco(Duration idadeMaxima) implements Regra {
         public Resultado avaliar(Contexto c) {
             Duration idade = Duration.between(c.snapshot().lidoEm(), c.agora());
@@ -293,7 +494,7 @@ public sealed interface Regra {
         }
     }
 
-    /** Nenhuma transação isolada acima de {@code maximoCentavos}. */
+    /** Nenhuma transação isolada acima de {@code maximoCentavos}. Reprova: acima do limite, nem um analista aprovaria. */
     record LimitePorTransacao(long maximoCentavos) implements Regra {
         public Resultado avaliar(Contexto c) {
             return c.pedido().valorCentavos() &lt;= maximoCentavos
@@ -303,7 +504,11 @@ public sealed interface Regra {
         }
     }
 
-    /** Velocidade: no máximo {@code maximo} transações por conta dentro de {@code janela}. Pega automação e ataque de conta tomada. */
+    /**
+     * Velocidade: no máximo {@code maximo} transações por conta dentro de {@code janela}. Pega automação e ataque de conta tomada.
+     * O {@code transacoesNaJanela} conta as tentativas ANTERIORES a esta (o MotorDeRisco registra
+     * esta depois de contar), por isso a comparação é com {@code &lt;}: com máximo 5, a sexta vai para revisão.
+     */
     record Velocidade(int maximo, Duration janela) implements Regra {
         public Resultado avaliar(Contexto c) {
             return c.transacoesNaJanela() &lt; maximo
@@ -331,11 +536,17 @@ public sealed interface Regra {
  */
 public sealed interface Decisao {
 
+    /** A transação a que esta decisão responde (a chave de idempotência). */
     String idTransacao();
 
+    /** Por que se decidiu assim; cada motivo tem um código estável e uma descrição. */
     List&lt;Motivo&gt; motivos();
 
-    /** Aprovada, com o id da reserva que segura o saldo até o pagamento ser liquidado ou desfeito. */
+    /**
+     * Aprovada, com o id da reserva que segura o saldo até o pagamento ser liquidado ou desfeito.
+     * O {@code idReserva} é {@code null} em dois casos: na decisão da sombra (que nunca reserva)
+     * e no modo de falha ABERTA (aprovou sem saber o saldo, logo não havia o que reservar).
+     */
     record Aprovada(String idTransacao, String idReserva, List&lt;Motivo&gt; motivos) implements Decisao {}
 
     /** Negada: o pagamento não deve seguir. */
@@ -346,6 +557,8 @@ public sealed interface Decisao {
 
     /** Nome curto, para logs e JSON. */
     default String nome() {
+        // switch com padrões de tipo: "case Aprovada a" testa o tipo e já dá a variável.
+        // Como Decisao é selada, os três casos cobrem tudo e não há default.
         return switch (this) {
             case Aprovada a -&gt; "APROVADA";
             case Negada n -&gt; "NEGADA";
@@ -354,7 +567,11 @@ public sealed interface Decisao {
     }
 }</pre></div>
     </div>
+    <p>Se amanhã alguém criar <code>record AprovadaComLimite(...) implements Decisao</code>, o <code>nome()</code> acima e todo outro <code>switch</code> sobre <code>Decisao</code> param de compilar até tratarem o caso novo. Sem o <code>sealed</code>, o esquecimento viraria um <code>default</code> silencioso em produção.</p>
+    <p>Por fim, a checagem de saldo, que não é uma regra. Procure o <code>if (!comEfeito)</code>: na sombra, a conta é só uma subtração, sem reservar nada. Na principal, tudo passa por <code>reservas.reservarSeCouber</code>, que checa e reserva num passo só. O <code>comprometido</code> lido logo no começo serve para a sombra e para o texto do motivo; a checagem que vale é a de dentro da reserva.</p>
     <div class="bloco"><span class="rotulo">a checagem de saldo fica junto da reserva: MotorDeRisco.java</span><pre class="codigo" data-regiao="02-risk-engine/src/main/java/exemplos/risco/aplicacao/MotorDeRisco.java#checar-saldo">private Decisao checarSaldo(PedidoDeDecisao pedido, SnapshotDeSaldo snapshot, boolean comEfeito) {
+    // Este "comprometido" serve só para a sombra e para o texto do motivo. A checagem que
+    // vale é a de dentro de reservarSeCouber, atômica com a reserva.
     long comprometido = reservas.comprometido(pedido.chaveDaConta());
     if (!comEfeito) {
         // Modo sombra: só calcula, não reserva nada.
@@ -362,6 +579,8 @@ public sealed interface Decisao {
                 ? new Decisao.Aprovada(pedido.idTransacao(), null, List.of())
                 : new Decisao.Negada(pedido.idTransacao(), List.of(new Motivo("SALDO_INSUFICIENTE", "sombra")));
     }
+    // .&lt;Decisao&gt;map: diz ao compilador que o Optional resultante é de Decisao (e não de
+    // Aprovada), para que o orElseGet possa devolver uma Negada.
     return reservas.reservarSeCouber(pedido.chaveDaConta(), pedido.idTransacao(), pedido.valorCentavos(), snapshot.disponivelCentavos())
             .&lt;Decisao&gt;map(r -&gt; new Decisao.Aprovada(pedido.idTransacao(), r.id(), List.of(Motivo.de("SALDO_OK",
                     "disponível %s, já comprometido %s", Tipos.reais(snapshot.disponivelCentavos()), Tipos.reais(comprometido)))))
@@ -373,6 +592,8 @@ public sealed interface Decisao {
 
   <section>
     <h2>Idempotência da decisão e ordem da ingestão</h2>
+    <p>Dois problemas de "mensagem repetida ou fora de hora", um em cada porta de entrada. Na decisão, a API de pagamentos pode mandar o mesmo pedido duas vezes (ela não recebeu a resposta a tempo e repetiu). Na ingestão, o conector pode entregar uma leitura antiga depois de uma nova (a antiga ficou presa num retry).</p>
+    <p>À esquerda, procure o <code>putIfAbsent</code>: de várias chamadas simultâneas com o mesmo <code>idTransacao</code>, exatamente uma recebe <code>null</code> e calcula; as outras recebem o futuro dela e fazem <code>join()</code>, isto é, esperam. Repare no <code>catch</code>: se o cálculo explodir, o futuro é removido, para que uma nova tentativa possa calcular (senão o erro ficaria guardado para sempre). À direita, procure a condição dentro do <code>compute</code>: se o snapshot que chegou não é <em>posterior</em> ao guardado, fica o guardado.</p>
     <div class="codigo-par">
       <div class="bloco"><span class="rotulo">"single flight": MotorDeRisco.java</span><pre class="codigo" data-regiao="02-risk-engine/src/main/java/exemplos/risco/aplicacao/MotorDeRisco.java#idempotencia-da-decisao">@Override
 public Decisao decidir(PedidoDeDecisao pedido) {
@@ -380,9 +601,10 @@ public Decisao decidir(PedidoDeDecisao pedido) {
     // chamadas simultâneas com o mesmo id esperam o mesmo futuro. Nenhuma reserva em dobro,
     // mesmo se a API de pagamentos repetir a chamada por timeout.
     CompletableFuture&lt;Decisao&gt; meu = new CompletableFuture&lt;&gt;();
+    // putIfAbsent é atômico: de N chamadas simultâneas, exatamente uma vê null e calcula.
     CompletableFuture&lt;Decisao&gt; existente = decididas.putIfAbsent(pedido.idTransacao(), meu);
     if (existente != null) {
-        return existente.join();
+        return existente.join(); // espera a primeira terminar (ou devolve na hora, se já terminou)
     }
     try {
         Decisao d = calcular(pedido);
@@ -402,11 +624,14 @@ public Decisao decidir(PedidoDeDecisao pedido) {
  */
 public static final class Armazem implements ArmazemDeSaldos {
     private final Map&lt;String, SnapshotDeSaldo&gt; porConta = new ConcurrentHashMap&lt;&gt;();
+    // AtomicInteger: contador que várias threads incrementam sem perder contagem.
     public final AtomicInteger descartados = new AtomicInteger();
 
     @Override
     public boolean aceitar(SnapshotDeSaldo novo) {
         boolean[] aceito = new boolean[1];
+        // compute: comparar com o atual e substituir é um passo só. Com get + put soltos, duas
+        // ingestões simultâneas poderiam deixar a mais velha por último.
         porConta.compute(novo.chaveDaConta(), (k, atual) -&gt; {
             if (atual != null &amp;&amp; !novo.lidoEm().isAfter(atual.lidoEm())) {
                 return atual; // duplicado ou fora de ordem: fica o que já temos
@@ -424,26 +649,123 @@ public static final class Armazem implements ArmazemDeSaldos {
     }
 }</pre></div>
     </div>
+    <p>Sem o single flight, cinco repetições da mesma transação de R$ 60,00 numa conta de R$ 100,00 dariam respostas diferentes: a primeira aprovada, as outras negadas por saldo (o saldo "sumiu" para a própria transação). A API de pagamentos receberia "NEGADA" para um pagamento que, na verdade, foi aprovado e tem reserva. Sem a regra do "mais novo", uma leitura atrasada de R$ 750,00 apagaria a de R$ 600,00, e a Risk Engine aprovaria R$ 150,00 que a conta já não tem.</p>
+    <p>O diagrama mostra o single flight com dois pedidos iguais chegando juntos (é o cenário 2 da demo, com cinco). Observe que só a primeira chamada chega ao cálculo.</p>
+    <figure>
+      <pre class="mermaid">
+sequenceDiagram
+  participant A as Chamada 1 (tx-repetida)
+  participant B as Chamada 2 (tx-repetida, retry)
+  participant D as mapa decididas
+  participant C as calcular
+  A->>D: putIfAbsent tx-repetida, futuro F1
+  D-->>A: null: você é o primeiro
+  B->>D: putIfAbsent tx-repetida, futuro F2
+  D-->>B: já existe F1
+  B->>B: F1.join, espera
+  A->>C: calcular: regras e reserva R1
+  C-->>A: APROVADA, reserva R1
+  A->>D: F1.complete com a decisão
+  D-->>B: F1 pronto: APROVADA, reserva R1
+  Note over A,B: as duas respostas são idênticas, e só existe a reserva R1
+      </pre>
+      <figcaption>Single flight: o retry que chega no meio do cálculo espera o resultado do primeiro em vez de calcular de novo. Um retry que chega depois encontra o futuro já completo e recebe a resposta na hora.</figcaption>
+    </figure>
+    <ol>
+      <li><strong>Chamada 1 registra um futuro vazio.</strong> O <code>putIfAbsent</code> é atômico: só uma das duas consegue registrar.</li>
+      <li><strong>Chamada 2 encontra o futuro da 1.</strong> Ela descarta o seu e fica esperando no <code>join</code>. Numa virtual thread, esperar é barato.</li>
+      <li><strong>Só a chamada 1 calcula</strong>, então só ela pode criar reserva.</li>
+      <li><strong>Completar o futuro acorda a chamada 2</strong> com a mesma decisão, inclusive o mesmo <code>id_reserva</code>.</li>
+    </ol>
+    <p>E a ingestão fora de ordem, com os números do cenário 4 da demo. Observe que o critério é a hora da <em>leitura</em> no banco (<code>lido_em</code>), não a hora da chegada.</p>
+    <figure>
+      <pre class="mermaid">
+sequenceDiagram
+  participant C as Conector (01)
+  participant A as Armazém
+  Note over C: 10:00:03 lê R$ 750, a publicação falha e entra em retry
+  Note over C: 10:00:05 lê R$ 600 e publica
+  C->>A: SaldoLido R$ 600, lido 10:00:05
+  A-->>C: aceito: true, não havia nada
+  C->>A: SaldoLido R$ 750, lido 10:00:03 (retry)
+  A-->>C: aceito: false, 10:00:03 não é depois de 10:00:05
+  Note over A: guardado continua R$ 600, o mais recente
+      </pre>
+      <figcaption>"O último que chegou" não é "o mais recente": o armazém compara o <code>lido_em</code> e descarta o atrasado (e também o duplicado, que tem o mesmo <code>lido_em</code>).</figcaption>
+    </figure>
+    <ol>
+      <li><strong>Duas leituras, em ordem no banco</strong>, mas a primeira atrasa no caminho.</li>
+      <li><strong>A de 10:00:05 chega primeiro</strong> e é guardada.</li>
+      <li><strong>A de 10:00:03 chega depois</strong> e é recusada com <code>aceito: false</code>. Não é erro: o conector não deve repetir. Por quê a Risk Engine e não o conector resolve: só quem guarda o estado sabe o que já tem.</li>
+    </ol>
+  </section>
+
+  <section>
+    <h2>Modo sombra e auditoria</h2>
+    <p>Mudar uma regra de risco é arriscado: um limite um pouco mais baixo pode negar milhares de pagamentos legítimos. O modo sombra deixa medir isso antes. O diagrama mostra o que acontece com cada pedido quando há uma política desafiante. Observe que só a principal tem setas para "reserva" e "resposta"; a desafiante só alimenta a auditoria.</p>
+    <figure>
+      <pre class="mermaid">
+flowchart LR
+  ped(["pedido"]) --> snap["mesmo snapshot<br/>mesma contagem de velocidade"]
+  snap --> des["desafiante v2<br/>avalia SEM efeito"]
+  snap --> pri["principal v1<br/>avalia COM efeito"]
+  pri --> res[("reserva")]
+  pri --> resp(["resposta à API de pagamentos"])
+  des --> aud[("auditoria: decisão v1,<br/>decisão v2, saldo, duração")]
+  pri --> aud
+  aud --> rel["relatório de divergências<br/>quem a v2 teria negado"]
+      </pre>
+      <figcaption>A desafiante vê exatamente o que a principal vê e nunca mexe em reserva nem na resposta. A divergência é calculada depois, comparando os dois tipos de decisão no registro de auditoria.</figcaption>
+    </figure>
+    <ol>
+      <li><strong>Mesmo snapshot e mesma contagem.</strong> As duas políticas olham o mesmo dado; a única diferença são as regras e o modo de falha. Por quê: se olhassem dados diferentes, a comparação não diria nada sobre as regras.</li>
+      <li><strong>Desafiante sem efeito.</strong> Roda primeiro e não reserva (<code>comEfeito = false</code>). Na demo, a v2 tem limite de R$ 3.000,00.</li>
+      <li><strong>Principal com efeito.</strong> A v1 (limite R$ 5.000,00) decide de verdade e cria a reserva.</li>
+      <li><strong>Auditoria com as duas.</strong> Cada registro guarda as duas decisões, a versão da principal, o saldo usado e sua hora, e quanto tempo levou.</li>
+      <li><strong>Relatório.</strong> <code>RegistroDeDecisao.divergiu()</code> marca onde os tipos diferem. No cenário 5, três pagamentos (R$ 3.200, R$ 4.100, R$ 4.800) seriam negados pela v2: é esse número, com os valores, que o time de risco usa para decidir.</li>
+    </ol>
   </section>
 
   <section>
     <h2>Ciclo de vida de uma reserva</h2>
+    <p>Uma reserva nasce com a aprovação e precisa morrer em algum momento, senão o saldo da conta fica preso para sempre. O diagrama mostra os estados possíveis. Observe que as duas saídas de "Aberta" para "Encerrada" têm motivos opostos (o dinheiro saiu ou voltou), mas o efeito na Risk Engine é o mesmo: a reserva sai da conta.</p>
     <figure>
       <pre class="mermaid">
 stateDiagram-v2
-  [*] --> Aberta: decisão APROVADA
-  Aberta --> Encerrada: pagamento LIQUIDADO (o débito já está no saldo do banco)
-  Aberta --> Encerrada: pagamento REJEITADO ou compensado (o dinheiro volta a ficar livre)
-  Aberta --> Expirada: ninguém avisou em 24 h (exercício)
+  [*] --> Aberta: decisão APROVADA, reserva criada
+  Aberta --> Encerrada: pagamento LIQUIDADO, o débito já está no saldo do banco
+  Aberta --> Encerrada: pagamento REJEITADO, o dinheiro volta a ficar livre
+  Aberta --> Expirada: ninguém avisou em 24 h, só no exercício
   Encerrada --> [*]
   Expirada --> [*]
+  note right of Aberta
+    conta no comprometido da conta
+  end note
+  note right of Encerrada
+    encerrar de novo: 404, tratado como já feito
+  end note
       </pre>
-      <figcaption>Entre a liquidação e o encerramento, o débito aparece no saldo do banco e a reserva ainda existe: o valor é descontado duas vezes por um instante. O erro é para o lado seguro (negar a mais, nunca aprovar a mais).</figcaption>
+      <figcaption>Entre a liquidação e o encerramento, o débito aparece no saldo do banco e a reserva ainda existe: o valor é descontado duas vezes por um instante. O erro é para o lado seguro (negar a mais, nunca aprovar a mais). O estado "Expirada" não existe no código; é o exercício 2.</figcaption>
     </figure>
+    <ol>
+      <li><strong>Aberta.</strong> Criada dentro do <code>compute</code> quando a decisão é aprovada. Enquanto aberta, o valor dela é descontado do saldo do banco em toda decisão nova da conta. Exemplo: a Ana tem R$ 1.000,00 no banco e uma reserva aberta de R$ 800,00, então só R$ 200,00 estão livres.</li>
+      <li><strong>Encerrada por liquidação.</strong> O banco debitou. A API de pagamentos recebe esse resultado (pelo receptor de webhooks, exemplo 06), grava e chama <code>POST /v1/reservas/{id}/encerrar</code>. A reserva sai porque o próprio saldo do banco já reflete o débito: o conector passa a ler R$ 200,00.</li>
+      <li><strong>Encerrada por rejeição.</strong> O banco recusou. O mesmo encerramento, mas agora porque o dinheiro nunca saiu: os R$ 800,00 voltam a estar livres.</li>
+      <li><strong>Encerrar de novo.</strong> Se o aviso se repete (webhooks podem chegar duas vezes), a reserva já não existe e a rota responde 404; a API de pagamentos trata isso como "já feito". Por isso repetir é seguro.</li>
+      <li><strong>Expirada (não implementado).</strong> Se ninguém avisar, a reserva fica aberta para sempre e prende saldo. Um prazo, com registro na auditoria, é o exercício 2.</li>
+    </ol>
   </section>
 
   <section>
     <h2>Saída da demo</h2>
+    <p>A demo (<code>RiskEngineDemo</code>) roda os cinco cenários sem rede, com as peças em memória e um leitor de saldo falso de latência configurável. Como ler cada bloco:</p>
+    <ol>
+      <li><strong>Gasto duplo.</strong> As mesmas 50 transações contra o ingênuo e contra a reserva atômica. O ingênuo aprova as 50 (o número pode variar um pouco entre execuções, porque depende do escalonador); o atômico aprova sempre 12, que é o máximo que cabe (12 × R$ 80 = R$ 960; a 13ª passaria de R$ 1.000).</li>
+      <li><strong>Idempotência.</strong> Cinco chamadas simultâneas com o mesmo <code>id_transacao</code>: uma decisão e uma reserva.</li>
+      <li><strong>Frescor.</strong> O saldo guardado é de R$ 500,00 e o "de verdade" (o que o leitor falso devolve) é de R$ 450,00. Aparecer R$ 450,00 quer dizer que releu; R$ 500,00, que usou o guardado. Olhe a coluna de tempo: com o conector lento, a decisão sai em cerca de 300 ms, o orçamento, e não em 800 ms.</li>
+      <li><strong>Fora de ordem.</strong> A leitura de R$ 750,00 (10:00:03) chega depois da de R$ 600,00 (10:00:05) e é descartada.</li>
+      <li><strong>Modo sombra.</strong> Oito pagamentos; os três acima de R$ 3.000,00 são as divergências. A v1 aprovou todos.</li>
+    </ol>
     <pre class="saida" data-saida="02-risk">1. Gasto duplo: 50 transações de R$ 80,00 ao mesmo tempo numa conta com R$ 1.000,00
   ingênuo (check-then-act)     aprovadas: 50  total aprovado: R$ 4.000,00  &lt;- aprovou mais do que a conta tem
   com reserva atômica          aprovadas: 12  total aprovado: R$ 960,00    ok, 12 x R$ 80 = R$ 960
@@ -471,6 +793,19 @@ stateDiagram-v2
   <section>
     <h2>A API HTTP, sem framework</h2>
     <p>O servidor HTTP embutido do JDK com uma virtual thread por requisição. Código bloqueante simples (esperar o conector), milhares de requisições simultâneas, nenhum pool para dimensionar.</p>
+    <p>Por que isso importa aqui: uma decisão pode ficar até 300 ms parada esperando o conector. Com threads comuns num pool de, digamos, 200, um banco lento com 200 pedidos esperando ao mesmo tempo esgotaria o pool e todas as outras contas ficariam na fila. Com virtual threads, cada pedido tem a sua; enquanto espera, ela não ocupa uma thread do sistema operacional.</p>
+    <p>As rotas, todas em <code>Http.servidor</code>:</p>
+    <div class="tabela"><table>
+      <thead><tr><th>Rota</th><th>Quem chama</th><th>O que faz</th></tr></thead>
+      <tbody>
+        <tr><td><code>POST /v1/ingestao/saldos</code></td><td>conector (01)</td><td>Entrega um <code>SaldoLido</code>. Responde <code>202 {"aceito": true|false}</code>; <code>false</code> é duplicado ou atrasado, e não é erro.</td></tr>
+        <tr><td><code>POST /v1/decisoes</code></td><td>API de pagamentos (03)</td><td>Pede uma decisão. <code>200</code> com <code>decisao</code>, <code>motivos</code> e, se aprovada com reserva, <code>id_reserva</code>. Negar é resposta de negócio, não erro HTTP.</td></tr>
+        <tr><td><code>POST /v1/reservas/{id}/encerrar</code></td><td>API de pagamentos (03)</td><td>Encerra a reserva depois do resultado do banco. <code>404</code> se já não existe.</td></tr>
+        <tr><td><code>GET /v1/auditoria?banco=&amp;conta=</code></td><td>pessoas, ferramentas de análise</td><td>Lista os registros de decisão da conta.</td></tr>
+        <tr><td><code>GET /saude</code></td><td>orquestrador, scripts</td><td>Diz que o processo está de pé.</td></tr>
+      </tbody>
+    </table></div>
+    <p>No primeiro trecho, procure o <code>setExecutor(Executors.newVirtualThreadPerTaskExecutor())</code>: é a única linha que liga as virtual threads. No segundo, procure o <code>.timeout(orcamento)</code>, que faz o prazo da política virar o prazo da requisição HTTP, e os <code>catch</code>, que transformam qualquer falha em <code>Optional.empty()</code>: o adaptador não decide se uma falha nega ou aprova, só diz "não consegui".</p>
     <div class="codigo-par">
       <div class="bloco"><span class="rotulo">adaptadores/Http.java</span><pre class="codigo" data-regiao="02-risk-engine/src/main/java/exemplos/risco/adaptadores/Http.java#api-http">/**
  * API HTTP da Risk Engine usando o servidor embutido do JDK. Cada requisição roda numa
@@ -480,7 +815,9 @@ stateDiagram-v2
  */
 public static HttpServer servidor(int porta, AvaliadorDeRisco avaliador, MotorDeRisco motor,
                                   ArmazemDeSaldos armazem, Auditoria auditoria) throws IOException {
-    HttpServer srv = HttpServer.create(new InetSocketAddress(porta), 0);
+    HttpServer srv = HttpServer.create(new InetSocketAddress(porta), 0); // porta 0: o sistema escolhe uma livre (os testes usam)
+    // Uma virtual thread nova por requisição: é barata (não é uma thread do sistema
+    // operacional), e quando ela bloqueia esperando I/O, a thread do SO fica livre para outra.
     srv.setExecutor(Executors.newVirtualThreadPerTaskExecutor());</pre></div>
       <div class="bloco"><span class="rotulo">adaptadores/Http.java</span><pre class="codigo" data-regiao="02-risk-engine/src/main/java/exemplos/risco/adaptadores/Http.java#leitor-http">/**
  * Lê o saldo direto no conector (exemplo 01), com o orçamento de tempo como timeout da
@@ -489,8 +826,11 @@ public static HttpServer servidor(int porta, AvaliadorDeRisco avaliador, MotorDe
  */
 public static final class LeitorDeSaldoViaConector implements LeitorDeSaldo {
     private final String urlConector;
+    // connectTimeout limita só o estabelecimento da conexão; o prazo da resposta inteira é
+    // o timeout por requisição, igual ao orçamento (abaixo).
     private final HttpClient cliente = HttpClient.newBuilder().connectTimeout(Duration.ofMillis(200)).build();
 
+    /** @param urlConector base do conector bancário (exemplo 01), por exemplo http://localhost:8082 */
     public LeitorDeSaldoViaConector(String urlConector) {
         this.urlConector = urlConector;
     }
@@ -508,6 +848,8 @@ public static final class LeitorDeSaldoViaConector implements LeitorDeSaldo {
         } catch (IOException | RuntimeException e) {
             return Optional.empty();
         } catch (InterruptedException e) {
+            // Restaura a marca de interrupção: quem está acima (o servidor desligando) ainda
+            // precisa saber que a thread foi interrompida.
             Thread.currentThread().interrupt();
             return Optional.empty();
         }
@@ -522,12 +864,19 @@ public static final class LeitorDeSaldoViaConector implements LeitorDeSaldo {
       <li><strong>Uma instância só.</strong> Reservas em memória não funcionam com duas réplicas atrás de um balanceador. Leve a reserva para o Postgres (<code>UPDATE saldo SET reservado = reservado + ? WHERE conta = ? AND disponivel - reservado &gt;= ?</code>) ou para um script atômico no Redis.</li>
       <li><strong>A ingestão é HTTP.</strong> Com volume, use o tópico do Redpanda: durável, reprocessável e com ordem por conta (chave da mensagem = conta).</li>
       <li><strong>Regras simples.</strong> Risco de verdade combina regras com modelos (score de fraude), listas, dispositivo e histórico. A estrutura (regras como dados, motivo em cada decisão, versão, sombra) é a mesma.</li>
+      <li><strong>Tudo some ao reiniciar.</strong> Reservas, decisões já tomadas e auditoria estão em memória. Depois de um reinício, uma repetição de um pedido antigo seria decidida de novo, e a auditoria, que deveria ser permanente, desaparece. Em produção, as três vão para armazenamento durável, de preferência reserva e registro de auditoria na mesma transação.</li>
+      <li><strong>O mapa de decisões nunca é limpo.</strong> <code>MotorDeRisco.decididas</code> cresce com cada <code>id_transacao</code>. Em produção, a idempotência teria prazo de retenção (por exemplo, 24 h, o tempo máximo em que a API de pagamentos ainda repete), guardada numa tabela com chave única.</li>
+      <li><strong>Reservas não expiram.</strong> Se a API de pagamentos nunca avisar o resultado (um bug, uma mensagem perdida na DLQ), o saldo fica preso. Veja o exercício de expiração.</li>
+      <li><strong><code>ABERTA</code> aprova sem reserva.</strong> No modo de falha aberto, a aprovação não desconta nada do saldo, então duas aprovações "às cegas" seguidas não se enxergam. É o risco que o modo aceita; convém limitá-lo a valores baixos.</li>
+      <li><strong>Desconto duplo por um instante.</strong> Entre a liquidação (o débito já aparece no saldo lido do banco) e o encerramento da reserva, o mesmo valor é descontado duas vezes. É erro para o lado seguro: pode negar um pagamento que caberia, nunca aprova um que não cabe.</li>
+      <li><strong>JSON escrito à mão.</strong> O <code>Json</code> existe para o exemplo não ter dependências; não trata todos os escapes nem números grandes. Em produção, Jackson.</li>
     </ul>
   </section>
 
   <section>
     <h2>Na vida real</h2>
     <div class="grade">
+      <div class="caixa"><h3>Reserva no banco de dados</h3><p>Com várias réplicas, a trava por conta sai da memória e vai para onde o dado mora: um <code>UPDATE ... WHERE disponivel - reservado &gt;= ?</code> que afeta zero ou uma linha no Postgres, ou um script Lua no Redis, que roda atomicamente no servidor. A ideia é a mesma do <code>compute</code>: checar e gravar numa operação só.</p></div>
       <div class="caixa"><h3>Feature store</h3><p>O armazém de saldos é um caso particular: atributos da conta, com data de leitura, prontos para a decisão em milissegundos. Em escala: Redis, Feast, tabelas materializadas por Flink.</p></div>
       <div class="caixa"><h3>Motores de regra</h3><p>Drools, OPA (Rego) ou regras em tabela editáveis pelo time de risco. O ganho é tirar a política do ciclo de deploy; o preço é testar a política como se testa código.</p></div>
       <div class="caixa"><h3>Champion/challenger</h3><p>O modo sombra daqui é o primeiro passo. O seguinte é mandar uma fração do tráfego real para a política nova e comparar perdas e aprovações.</p></div>
@@ -536,11 +885,11 @@ public static final class LeitorDeSaldoViaConector implements LeitorDeSaldo {
 
   <section>
     <h2>Exercícios para evoluir</h2>
-    <div class="exercicio"><span class="nivel">básico</span><p>Adicione a regra <code>ContaNova(Duration)</code>: contas vistas pela primeira vez há menos de 7 dias vão para revisão acima de R$ 500.</p></div>
-    <div class="exercicio"><span class="nivel">básico</span><p>Faça reservas expirarem depois de 24 h sem encerramento e registre o evento na auditoria.</p></div>
-    <div class="exercicio"><span class="nivel">médio</span><p>Troque <code>EmMemoria.Armazem</code> e <code>Reservas</code> por JDBC no Postgres do compose, com a reserva num único <code>UPDATE</code> condicional. Rode o teste <code>semGastoDuplo</code> contra ele.</p></div>
-    <div class="exercicio"><span class="nivel">médio</span><p>Carregue a política de um arquivo (JSON ou YAML) e recarregue sem reiniciar. Cada recarga vira uma versão nova na auditoria.</p></div>
-    <div class="exercicio"><span class="nivel">avançado</span><p>Ingestão por Kafka: consuma <code>contas.saldos</code> do Redpanda com commit manual do offset só depois do <code>aceitar</code>, e meça o atraso (lag) entre a leitura no banco e a disponibilidade para decisão.</p></div>
+    <div class="exercicio"><span class="nivel">básico</span><p>Adicione a regra <code>ContaNova(Duration)</code>: contas vistas pela primeira vez há menos de 7 dias vão para revisão acima de R$ 500.</p><p><strong>Por onde começar:</strong> a regra precisa saber quando a conta apareceu pela primeira vez, e o <code>Regra.Contexto</code> não tem isso. Acrescente um campo ao <code>Contexto</code> (por exemplo, <code>Instant primeiraVez</code>), preencha-o no <code>MotorDeRisco.avaliar</code> a partir de um mapa novo (como o <code>tentativasPorConta</code>) e escreva o record em <code>Regra.java</code>, ao lado de <code>RevisaoAcimaDe</code>. O <code>sealed</code> obriga a regra a morar nesse arquivo. Teste com o <code>RelogioAjustavel</code> do <code>MotorDeRiscoTest</code>.</p></div>
+    <div class="exercicio"><span class="nivel">básico</span><p>Faça reservas expirarem depois de 24 h sem encerramento e registre o evento na auditoria.</p><p><strong>Por onde começar:</strong> a <code>Reserva</code> já tem <code>criadaEm</code>. O jeito mais simples é expirar "preguiçosamente": dentro do <code>compute</code> de <code>Reservas.reservarSeCouber</code>, antes de somar o comprometido, remova da lista as reservas mais velhas que o prazo (e também do <code>porId</code>). Depois pense em como avisar a auditoria, que hoje só registra decisões.</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>Troque <code>EmMemoria.Armazem</code> e <code>Reservas</code> por JDBC no Postgres do compose, com a reserva num único <code>UPDATE</code> condicional. Rode o teste <code>semGastoDuplo</code> contra ele.</p><p><strong>Por onde começar:</strong> o armazém já está atrás da porta <code>ArmazemDeSaldos</code>; escreva <code>ArmazemPostgres implements ArmazemDeSaldos</code> com um <code>INSERT ... ON CONFLICT (conta) DO UPDATE ... WHERE excluded.lido_em &gt; saldos.lido_em</code>. <code>Reservas</code> é uma classe concreta: extraia primeiro uma interface com <code>reservarSeCouber</code>, <code>encerrar</code> e <code>comprometido</code>, e só então faça a versão JDBC.</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>Carregue a política de um arquivo (JSON ou YAML) e recarregue sem reiniciar. Cada recarga vira uma versão nova na auditoria.</p><p><strong>Por onde começar:</strong> o <code>Json.objeto</code> já lê o arquivo; escreva uma função que transforme cada item (<code>{"tipo": "LimitePorTransacao", "maximo_centavos": 500000}</code>) no record certo e monte uma <code>Politica</code>. Para recarregar, o <code>MotorDeRisco</code> precisa trocar o campo <code>politica</code>, que hoje é <code>final</code>: use um <code>AtomicReference&lt;Politica&gt;</code> e leia-o uma vez por decisão, para uma decisão não misturar duas versões.</p></div>
+    <div class="exercicio"><span class="nivel">avançado</span><p>Ingestão por Kafka: consuma <code>contas.saldos</code> do Redpanda com commit manual do offset só depois do <code>aceitar</code>, e meça o atraso (lag) entre a leitura no banco e a disponibilidade para decisão.</p><p><strong>Por onde começar:</strong> escreva um novo adaptador de entrada, ao lado de <code>Http</code>, que faça o mesmo que a rota <code>/v1/ingestao/saldos</code>: converter a mensagem em <code>SnapshotDeSaldo</code> e chamar <code>armazem.aceitar</code>. O motor não muda. Use a conta como chave da mensagem, para as leituras da mesma conta caírem na mesma partição e chegarem em ordem. O atraso é <code>agora − lido_em</code> no momento do <code>aceitar</code>.</p></div>
   </section>
 
   <section>
@@ -549,10 +898,16 @@ public static final class LeitorDeSaldoViaConector implements LeitorDeSaldo {
     <details><summary>Falhar aberto ou fechado?</summary><p>Depende do custo de cada erro. Falhar fechado protege o dinheiro e piora a conversão; falhar aberto faz o contrário. É uma decisão de negócio por faixa de valor e perfil de cliente, por isso fica na política (e na auditoria), e não num <code>catch</code>.</p></details>
     <details><summary>Como você muda uma regra de risco sem susto?</summary><p>Versionando a política, rodando a nova em modo sombra sobre o tráfego real, medindo as divergências (quantas aprovações viram negações, e de que valor), e só então promovendo, de preferência para uma fração do tráfego primeiro.</p></details>
     <details><summary>O que é "single flight" e por que ele existe aqui?</summary><p>Garantir que pedidos simultâneos com a mesma chave façam o trabalho uma vez e compartilhem o resultado. Aqui evita que um retry da API de pagamentos, chegando enquanto a primeira decisão ainda está sendo calculada, crie uma segunda reserva.</p></details>
+    <details><summary>Usei um ConcurrentHashMap. Por que ainda tenho gasto duplo?</summary><p>Porque a coleção protege cada operação isolada (um <code>get</code>, um <code>put</code>), não a sequência "ler, checar, gravar". Duas threads podem fazer o <code>get</code> antes de qualquer <code>put</code>. A correção é colocar a sequência inteira dentro de uma operação atômica: <code>compute</code> na memória, <code>UPDATE</code> condicional no banco, script no Redis.</p></details>
+    <details><summary>Como você faria a reserva atômica com três réplicas da Risk Engine?</summary><p>Tirando a trava da memória e levando para onde o dado é compartilhado. No Postgres: <code>UPDATE contas SET reservado = reservado + :valor WHERE conta = :conta AND disponivel - reservado &gt;= :valor</code>; se afetou uma linha, reservou; se afetou zero, não cabia. A atomicidade vem do banco, que trava a linha durante o <code>UPDATE</code>. Outra opção é rotear todos os pedidos de uma conta para a mesma réplica (partição por conta), mantendo a trava em memória.</p></details>
+    <details><summary>O que é um orçamento de latência e como se escolhe o valor?</summary><p>É quanto tempo um passo pode gastar antes de o sistema desistir dele e seguir com o que tem. Parte-se do tempo total aceitável para a resposta ao cliente (o app mostrar "aprovado") e divide-se entre os passos. O valor bom cobre a maioria das leituras normais do banco (olhe o percentil 99 da latência do conector) e é curto o bastante para um banco lento não segurar os pagamentos. E é preciso ter um plano para quando o orçamento estoura, aqui: seguir com o dado velho e deixar a regra de frescor julgar.</p></details>
+    <details><summary>Por que o armazém compara lido_em em vez de guardar a última mensagem que chegou?</summary><p>Porque entrega assíncrona com retry não garante ordem: a leitura das 10:00:03 pode chegar depois da das 10:00:05. Guardar "a última que chegou" trocaria um saldo recente por um antigo. Comparar a hora da leitura, dentro de uma operação atômica, resolve duplicados e atrasados de uma vez, e o produtor pode repetir à vontade.</p></details>
+    <details><summary>Por que a decisão precisa de motivos e de uma versão de política?</summary><p>Para explicar e reproduzir. O cliente (e, em muitos mercados, o regulador) pode perguntar por que um pagamento foi negado. Com o código do motivo, o saldo usado e sua hora, e a versão da política, a resposta é um fato ("política v1, saldo de R$ 200 lido às 14:02, limite de R$ 5.000"), e não uma investigação no histórico de deploys.</p></details>
   </section>
 
   <section>
     <h2>Rodando</h2>
+    <p>As duas primeiras linhas rodam a demo e os testes, sem rede. A terceira sobe a Risk Engine de verdade na porta 8083, apontando para o conector em 8082 (que só é chamado quando um saldo guardado está velho). Os <code>curl</code> fazem o papel do conector (ingestão) e da API de pagamentos (decisão). Troque o <code>lido_em</code> pela hora atual em UTC: um saldo com mais de 2 min faz a Risk Engine tentar reler no conector, e um com mais de 15 min, sem conector no ar para trazer um novo, faz a decisão sair <code>EM_REVISAO</code> com <code>DADO_VELHO</code>. Experimente repetir o mesmo <code>tx-1</code>: a resposta é idêntica.</p>
     <pre class="saida">./mvnw -q -pl 02-risk-engine compile exec:java                 # demo
 ./mvnw -q -pl 02-risk-engine test
 ./mvnw -q -pl 02-risk-engine compile exec:java -Dexec.mainClass=exemplos.risco.RiskEngineApp -Dexec.args="8083 http://localhost:8082"

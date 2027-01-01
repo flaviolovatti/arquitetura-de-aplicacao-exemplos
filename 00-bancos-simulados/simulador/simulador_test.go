@@ -1,3 +1,7 @@
+// Testes do simulador. Eles não testam "o banco funciona", e sim que cada DEFEITO simulado
+// acontece de verdade: se o Borealis parasse de duplicar, os testes do conector (01) que
+// dependem disso passariam sem provar nada. Os testes HTTP usam httptest.NewServer, que sobe
+// o Handler numa porta local aleatória, sem caos (Config{}), salvo quando o teste liga um.
 package simulador
 
 import (
@@ -11,6 +15,9 @@ import (
 	"time"
 )
 
+// Garante que a conversão de texto para centavos é exata: casas faltando são completadas
+// ("1234.5" = 123450, não 12345), o sinal vale para a parte decimal ("-3.01" = -301),
+// três casas são recusadas e a vírgula funciona como separador do Cerrado.
 func TestLerDecimalNaoPassaPorFloat(t *testing.T) {
 	casos := map[string]int64{"0.10": 10, "1234.5": 123450, "7": 700, "-3.01": -301}
 	for texto, esperado := range casos {
@@ -27,13 +34,15 @@ func TestLerDecimalNaoPassaPorFloat(t *testing.T) {
 	}
 }
 
+// Garante a idempotência da Aurora: três POSTs com a mesma Idempotency-Key criam um só
+// pagamento e debitam R$ 10,00 uma vez só (R$ 1.500,00 vira R$ 1.490,00).
 func TestAuroraRespeitaIdempotencyKey(t *testing.T) {
 	s := Novo(Config{})
 	srv := httptest.NewServer(s.Handler())
 	defer srv.Close()
 
 	corpo := `{"conta_origem":"ana-001","valor_centavos":1000,"destino":"loja","referencia":"E2E-1"}`
-	for range 3 {
+	for range 3 { // for range N (Go 1.22+): repete N vezes
 		req, _ := http.NewRequest("POST", srv.URL+"/aurora/v1/pagamentos", strings.NewReader(corpo))
 		req.Header.Set("Idempotency-Key", "chave-1")
 		resp, err := http.DefaultClient.Do(req)
@@ -50,6 +59,8 @@ func TestAuroraRespeitaIdempotencyKey(t *testing.T) {
 	}
 }
 
+// Garante o defeito do Borealis: o mesmo corpo, inclusive o mesmo endToEndId, enviado duas
+// vezes vira dois pagamentos. É o que obriga o conector a consultar antes de repetir.
 func TestBorealisDuplicaSemIdempotencia(t *testing.T) {
 	s := Novo(Config{})
 	srv := httptest.NewServer(s.Handler())
@@ -67,6 +78,8 @@ func TestBorealisDuplicaSemIdempotencia(t *testing.T) {
 	}
 }
 
+// Garante a mania do Cerrado: conta inexistente responde HTTP 200 com o código 51 no corpo.
+// Um cliente que só olha o status trataria isso como sucesso.
 func TestCerradoDevolveErroComHTTP200(t *testing.T) {
 	s := Novo(Config{})
 	srv := httptest.NewServer(s.Handler())
@@ -83,6 +96,9 @@ func TestCerradoDevolveErroComHTTP200(t *testing.T) {
 	}
 }
 
+// Garante o balde de fichas: com limite 2 por segundo, 5 requisições seguidas (bem menos
+// de um segundo) passam 2 e recebem 429 nas outras 3. "Pelo menos 3" tolera uma ficha
+// recarregada se a máquina estiver lenta.
 func TestCaosLimiteDeRequisicoes(t *testing.T) {
 	s := Novo(Config{Caos: map[string]Caos{Aurora: {LimitePorSegundo: 2}}})
 	srv := httptest.NewServer(s.Handler())
@@ -101,6 +117,8 @@ func TestCaosLimiteDeRequisicoes(t *testing.T) {
 	}
 }
 
+// Garante que a assinatura depende do corpo (trocar LIQUIDADO por REJEITADO muda o HMAC)
+// e que o formato começa com o timestamp em segundos, como o receptor (06) espera.
 func TestAssinaturaMudaSeOCorpoMudar(t *testing.T) {
 	agora := time.Unix(1_700_000_000, 0)
 	a := Assinar("s", agora, []byte(`{"status":"LIQUIDADO"}`))
@@ -110,6 +128,8 @@ func TestAssinaturaMudaSeOCorpoMudar(t *testing.T) {
 	}
 }
 
+// Garante o caos da entrega com taxas 1 (sempre acontece, sem depender da sorte): cada um
+// dos 2 eventos sai duplicado (4 envios) e o primeiro a sair é a versão 3, a mais nova.
 func TestGerarEnviosComCaosDuplicaEDesordena(t *testing.T) {
 	p := Pagamento{ID: "aur-1", Banco: Aurora, Status: StatusLiquidado}
 	envios := GerarEnvios(p, "s", CaosWebhook{TaxaDuplicado: 1, TaxaForaDeOrdem: 1}, rand.New(rand.NewPCG(1, 2)), time.Now())
@@ -123,6 +143,9 @@ func TestGerarEnviosComCaosDuplicaEDesordena(t *testing.T) {
 	}
 }
 
+// Garante o que a reconciliação (07) precisa do extrato: o pagamento liquidado aparece
+// com o seu EndToEndId e a tarifa não solicitada também aparece. Chama GerarCamt053
+// direto, sem HTTP, com um pagamento montado à mão.
 func TestExtratoTemTarifaSemEndToEndId(t *testing.T) {
 	dia := time.Date(2027, 1, 4, 10, 0, 0, 0, time.UTC)
 	xml := string(GerarCamt053(Aurora, "ana-001", dia, []Pagamento{

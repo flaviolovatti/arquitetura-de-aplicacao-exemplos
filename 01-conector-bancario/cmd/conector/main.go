@@ -1,4 +1,7 @@
-// Serviço do conector bancário.
+// Serviço do conector bancário: o processo que roda de verdade na porta 8082. Junta as peças
+// dos outros pacotes: cria os adaptadores (adaptadores/), embrulha cada um com a resiliência
+// do degrau escolhido (resiliencia.Montar), liga o publicador de saldos para a Risk Engine e
+// sobe a API HTTP (api/). Precisa do simulador de bancos (00-bancos-simulados) no ar.
 //
 //	go run ./01-conector-bancario/cmd/conector -bancos http://localhost:8081 -risk http://localhost:8083
 //
@@ -23,7 +26,10 @@ import (
 	"github.com/flaviolovatti/arquitetura-de-aplicacao-exemplos/01-conector-bancario/resiliencia"
 )
 
+// main lê as opções da linha de comando, monta o conector e serve HTTP até o processo parar.
 func main() {
+	// flag.Int devolve um ponteiro; o valor só é preenchido depois de flag.Parse(), por isso
+	// o uso é *porta, *degrau...
 	porta := flag.Int("porta", 8082, "porta HTTP")
 	urlBancos := flag.String("bancos", "http://localhost:8081", "URL dos bancos simulados")
 	urlRisk := flag.String("risk", "", "URL da Risk Engine para ingestão de saldos (vazio = não publica)")
@@ -39,6 +45,9 @@ func main() {
 	cliente := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 50, IdleConnTimeout: 90 * time.Second}}
 
 	// Cada banco tem seus próprios limites: o Cerrado é lento e aceita poucas requisições.
+	// O timeout por tentativa fica acima da latência normal de cada banco no simulador (a
+	// Aurora responde em dezenas de ms, o Cerrado em até ~500 ms) e abaixo do prazo total de
+	// 5 s, para caber mais de uma tentativa. O limite de 5/s do Cerrado é o mesmo do simulador.
 	limites := map[string]resiliencia.Limites{
 		"aurora":   {TimeoutPorTentativa: 800 * time.Millisecond, ChamadasSimultaneas: 50},
 		"borealis": {TimeoutPorTentativa: 1500 * time.Millisecond, ChamadasSimultaneas: 30},
@@ -53,10 +62,13 @@ func main() {
 	if *urlRisk != "" {
 		publicador = api.NovoPublicadorHTTP(*urlRisk, 1000, log)
 	}
+	// PrazoTotal de 5 s: nenhum pedido ao conector dura mais que isso, com retries e tudo.
 	srv := &api.Servidor{Bancos: bancos, Publicador: publicador, Metricas: metricas, PrazoTotal: 5 * time.Second, Log: log}
 
 	endereco := fmt.Sprintf(":%d", *porta)
 	log.Info("conector bancário no ar", "endereco", endereco, "degrau", *degrau, "bancos", *urlBancos, "risk", *urlRisk)
+	// ReadHeaderTimeout protege o próprio conector: sem ele, um cliente que manda o cabeçalho
+	// byte a byte (ataque "slowloris") prende uma conexão para sempre.
 	servidor := &http.Server{Addr: endereco, Handler: srv.Handler(), ReadHeaderTimeout: 5 * time.Second}
 	if err := servidor.ListenAndServe(); err != nil {
 		log.Error("servidor parou", "erro", err)

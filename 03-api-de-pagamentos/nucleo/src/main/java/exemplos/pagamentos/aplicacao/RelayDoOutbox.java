@@ -1,3 +1,6 @@
+// Papel no exemplo: a segunda metade da outbox. Lê o que CriarPagamento e RegistrarResultadoDoBanco
+// gravaram na tabela e entrega ao Publicador (Kafka no app-spring, broker em memória na demo).
+// No app-spring, a Composicao o agenda com @Scheduled; na demo, é chamado na mão.
 package exemplos.pagamentos.aplicacao;
 
 import exemplos.pagamentos.aplicacao.Portas.Outbox;
@@ -25,6 +28,7 @@ public final class RelayDoOutbox {
     private final Outbox outbox;
     private final Publicador publicador;
 
+    /** A outbox de onde lê e o broker para onde publica. */
     public RelayDoOutbox(Outbox outbox, Publicador publicador) {
         this.outbox = outbox;
         this.publicador = publicador;
@@ -33,12 +37,14 @@ public final class RelayDoOutbox {
     /** Publica o que estiver pendente. Devolve quantos eventos saíram. */
     public int executarUmaVez() {
         int publicados = 0;
-        for (Evento e : outbox.pendentes(100)) {
+        for (Evento e : outbox.pendentes(100)) { // lote de 100 por ciclo: o resto fica para o próximo
             try {
                 publicador.publicar(e);
             } catch (RuntimeException falha) {
                 break; // tenta de novo no próximo ciclo, a partir deste evento
             }
+            // Marca DEPOIS de publicar. Na ordem inversa, uma queda entre as duas linhas perderia o
+            // evento (marcado e nunca enviado); nesta ordem, o pior caso é enviar duas vezes.
             outbox.marcarPublicado(e.id());
             publicados++;
         }

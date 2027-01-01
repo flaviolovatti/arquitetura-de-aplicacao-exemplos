@@ -22,11 +22,124 @@
     <h2>Caso de uso</h2>
     <div class="historia">
       <p><strong>Você precisa testar o conector contra o Cerrado, mas o sandbox do Cerrado vive fora do ar</strong>, não simula o caso "executei e a resposta se perdeu" e não deixa mudar a latência. O simulador resolve: sobe em um segundo, tem as mesmas manias de cada banco e deixa você ligar o caos no meio de uma demo com um <code>curl</code>.</p>
+      <p>Um <em>sandbox</em> é o ambiente de testes que um banco oferece para quem integra com ele: mesma API, dinheiro de mentira. Na prática, sandboxes costumam responder sempre "deu certo", rápido, e quase nunca deixam provocar as falhas que acontecem em produção. São justamente essas falhas que os exemplos 01 a 07 precisam enfrentar.</p>
     </div>
   </section>
 
   <section>
+    <h2>Antes de começar</h2>
+    <p>Os termos desta página, na ordem em que aparecem. Se algum já for familiar, pule. Os do domínio bancário primeiro, depois os de técnica e, no fim, os recursos de Go que aparecem no código.</p>
+    <h3>Domínio bancário</h3>
+    <dl>
+      <dt>Banco, conta e saldo</dt>
+      <dd>Cada banco simulado guarda contas (<code>ana-001</code>, <code>bruno-002</code>...) com um saldo em centavos. Pagar é debitar esse saldo. Aqui, a Ana tem contas nos três bancos, com saldos diferentes, para os exemplos poderem escolher onde falhar.</dd>
+      <dt>Saldo contábil × saldo disponível</dt>
+      <dd>O contábil (<code>booked</code>) é tudo o que foi lançado na conta; o disponível (<code>available</code>) é o que pode ser gasto agora, descontando bloqueios (um cheque em compensação, um valor retido). O Borealis devolve os dois, com o contábil R$ 25,00 maior. A Risk Engine (02) precisa do disponível: usar o contábil aprovaria um pagamento sem dinheiro.</dd>
+      <dt>Liquidação</dt>
+      <dd>O momento em que o dinheiro efetivamente sai de uma conta e chega à outra. Um banco pode <em>aceitar</em> um pedido (ele está na fila) e só depois <em>liquidar</em> ou <em>rejeitar</em>. Aqui os status são <code>RECEBIDO</code>, <code>EM_PROCESSAMENTO</code>, <code>LIQUIDADO</code> e <code>REJEITADO</code>.</dd>
+      <dt>EndToEndId (referência de ponta a ponta)</dt>
+      <dd>Um identificador que quem pede o pagamento escolhe e que acompanha o pagamento por todos os sistemas: pedido, banco, webhook, extrato. Vem do padrão ISO 20022 (o mesmo nome é usado no Pix). É o "fio" que permite dizer que a linha do extrato do banco é o pagamento da Ana na loja. No código, é o campo <code>Referencia</code>.</dd>
+      <dt>NSU</dt>
+      <dd>"Número sequencial único": o identificador que sistemas legados de cartão e transferência usam para cada transação. O Cerrado exige um NSU em cada pedido e, se o mesmo NSU chegar de novo, responde "duplicado" em vez de pagar outra vez.</dd>
+      <dt>Protocolo</dt>
+      <dd>O número que o Cerrado devolve para o pedido aceito, como um comprovante. É o id interno do pagamento (<code>cer-00003</code>).</dd>
+      <dt>Open Banking</dt>
+      <dd>Padrões de API que bancos expõem para terceiros (iniciar pagamentos, ler saldos) com formatos comuns. O Borealis imita o estilo desses padrões: nomes em inglês, valor como texto, processamento assíncrono. Não segue nenhum padrão específico à risca.</dd>
+      <dt>Extrato e camt.053</dt>
+      <dd>O extrato é a lista oficial, pelo banco, do que entrou e saiu de uma conta num período. ISO 20022 é uma família de mensagens XML padronizadas para o sistema financeiro; <code>camt.053</code> é a mensagem de extrato de fim de dia. O simulador gera um subconjunto dela.</dd>
+      <dt>Tarifa</dt>
+      <dd>Uma cobrança do próprio banco (manutenção de conta, por exemplo). Aparece no extrato sem ninguém ter pedido, e por isso sem EndToEndId. Aqui é sempre R$ 12,90.</dd>
+      <dt>Reconciliação</dt>
+      <dd>Comparar o que nós registramos (no ledger, exemplo 05) com o que o banco diz que aconteceu (o extrato) e explicar cada diferença. É o exemplo 07, que lê o extrato deste simulador.</dd>
+    </dl>
+    <h3>Técnica</h3>
+    <dl>
+      <dt>Simulador (dublê de teste)</dt>
+      <dd>Um programa que se comporta como um sistema externo de verdade, só que sob o seu controle. Em testes, esse papel costuma se chamar <em>fake</em>: tem lógica real (saldos, deduplicação), não apenas respostas prontas. Resolve o problema de testar contra algo que você não controla.</dd>
+      <dt>Síncrono × assíncrono (201 × 202)</dt>
+      <dd>Síncrono: a resposta do POST já traz o resultado (HTTP <code>201 Created</code>: "criei"). Assíncrono: a resposta só diz que o pedido foi recebido (HTTP <code>202 Accepted</code>: "aceitei, ainda não processei") e o resultado vem depois, por webhook ou consulta. Aurora e Cerrado são síncronos; Borealis é assíncrono.</dd>
+      <dt>Idempotência e <code>Idempotency-Key</code></dt>
+      <dd>Uma operação é idempotente quando fazê-la duas vezes tem o mesmo efeito que fazê-la uma. Um POST de pagamento não é, por natureza: repetir paga de novo. A <code>Idempotency-Key</code> é um cabeçalho com uma chave única que o cliente escolhe; o servidor lembra das chaves já vistas e, numa repetição, devolve o resultado antigo em vez de pagar de novo. A Aurora faz isso; o Cerrado faz o mesmo com o NSU; o Borealis não faz.</dd>
+      <dt>Retry</dt>
+      <dd>Repetir uma chamada que falhou. É seguro quando o servidor não executou nada (um 503, um 429) ou quando ele é idempotente. Fora disso, um retry pode duplicar o efeito.</dd>
+      <dt>Timeout</dt>
+      <dd>O tempo máximo que o cliente espera por uma resposta antes de desistir. Sem ele, uma chamada a um servidor travado fica presa para sempre, junto com a goroutine, a conexão e o que mais estiver esperando.</dd>
+      <dt>Latência e jitter</dt>
+      <dd>Latência é quanto a resposta demora. Jitter é a variação sorteada somada a ela: com latência 300 ms e jitter 200 ms, cada resposta leva entre 300 e 500 ms. Sem variação, todo teste de timeout passaria sempre ou falharia sempre.</dd>
+      <dt>429 e <code>Retry-After</code></dt>
+      <dd>HTTP 429 (<em>Too Many Requests</em>) quer dizer "você passou do limite de chamadas". O cabeçalho <code>Retry-After: 1</code> diz em quantos segundos vale a pena tentar de novo. Um cliente educado espera esse tempo.</dd>
+      <dt>Balde de fichas (token bucket)</dt>
+      <dd>O algoritmo clássico de limite de vazão. Um balde guarda até N fichas, ganha N fichas por segundo, e cada requisição gasta uma. Sem ficha, 429. Permite rajadas curtas (até N de uma vez) mas segura a média em N por segundo.</dd>
+      <dt>Travamento</dt>
+      <dd>O servidor aceita a conexão e nunca responde. Diferente de um erro, não há nada a tratar: só o timeout do cliente encerra a espera.</dd>
+      <dt>Resposta perdida (falha ambígua)</dt>
+      <dd>O servidor executou a operação, mas a resposta não chegou (a rede caiu, um proxy cortou). Do lado do cliente, é idêntico a um travamento. A diferença é que aqui o dinheiro saiu. É a falha mais perigosa: repetir pode pagar duas vezes, não repetir pode deixar de pagar. É ela que obriga o conector (01) a "consultar antes de repetir".</dd>
+      <dt>Middleware</dt>
+      <dd>Uma função que embrulha um handler HTTP e roda antes (e/ou depois) dele. Aqui, <code>comCaos</code> é o middleware que decide o que dá errado antes de o handler do banco rodar. Assim nenhum handler precisa saber do caos.</dd>
+      <dt>Semente (seed)</dt>
+      <dd>O número que inicia um gerador pseudoaleatório. Mesma semente, mesma sequência de sorteios: é o que torna as demos reproduzíveis. Cada banco tem a sua, para o tráfego de um não mudar os sorteios do outro.</dd>
+      <dt>Webhook</dt>
+      <dd>Um aviso que o servidor manda por conta própria: um POST para uma URL que o cliente cadastrou. Evita que o cliente fique perguntando "já liquidou?" a cada segundo. Costuma ser entregue "pelo menos uma vez": pode chegar repetido, atrasado ou fora de ordem.</dd>
+      <dt>HMAC</dt>
+      <dd>Um "carimbo" (hash) calculado sobre a mensagem com um segredo que só os dois lados conhecem. Quem recebe recalcula o carimbo e compara: se bater, a mensagem veio de quem tem o segredo e não foi alterada. Aqui: HMAC-SHA256 no cabeçalho <code>X-Assinatura</code>.</dd>
+      <dt>Replay</dt>
+      <dd>Um ataque em que alguém captura uma mensagem legítima (com assinatura válida) e a reenvia depois. Colocar o horário dentro do que é assinado permite ao receptor recusar mensagens velhas.</dd>
+      <dt>Camada anticorrupção</dt>
+      <dd>Um tradutor entre um sistema externo e o seu: fala o "dialeto" de cada banco de um lado e o modelo único do seu sistema do outro. São os adaptadores do exemplo 01. As diferenças entre os três bancos existem para justificá-los.</dd>
+    </dl>
+    <h3>Recursos de Go que aparecem no código</h3>
+    <div class="tabela"><table>
+      <thead><tr><th>Recurso</th><th>O que faz</th><th>Onde aparece</th></tr></thead>
+      <tbody>
+        <tr><td><code>go f()</code> e goroutine</td><td>Roda <code>f</code> numa "thread leve" e segue sem esperar. O servidor HTTP também cria uma goroutine por requisição.</td><td><code>go s.avancar(...)</code> nos handlers: a resposta sai antes dos webhooks.</td></tr>
+        <tr><td><code>sync.Mutex</code></td><td>Trava: só uma goroutine por vez passa entre <code>Lock()</code> e <code>Unlock()</code>. Protege dados compartilhados.</td><td>Saldos, pagamentos e o balde de fichas.</td></tr>
+        <tr><td><code>defer</code></td><td>Agenda uma chamada para quando a função terminar, por qualquer caminho.</td><td><code>defer s.mu.Unlock()</code>: nunca se esquece de soltar a trava.</td></tr>
+        <tr><td><code>context.Context</code></td><td>Acompanha cada requisição; <code>ctx.Done()</code> é um canal que fecha quando o cliente desiste.</td><td><code>aplicar</code> e a resposta perdida: é assim que o servidor percebe o timeout do cliente.</td></tr>
+        <tr><td><code>select</code></td><td>Espera vários canais e segue pelo primeiro que ficar pronto.</td><td>"Latência ou desistência do cliente, o que vier primeiro".</td></tr>
+        <tr><td><code>httptest</code></td><td>Pacote de testes HTTP: <code>NewServer</code> sobe um servidor local; <code>NewRecorder</code> é uma resposta falsa, guardada em memória.</td><td>Nos testes e, no middleware, para jogar fora a resposta perdida.</td></tr>
+        <tr><td><code>http.ServeMux</code> com padrões</td><td>Desde o Go 1.22, as rotas aceitam método e curingas: <code>"GET /aurora/v1/contas/{conta}/saldo"</code>, lido com <code>r.PathValue("conta")</code>.</td><td><code>Handler()</code> em <code>servidor.go</code>.</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <section>
+    <h2>Por que um simulador, e quem o usa</h2>
+    <p>Código de resiliência (retry, timeout, disjuntor, idempotência) só prova alguma coisa quando a falha acontece. Contra um banco que sempre responde rápido e certo, todo esse código passa nos testes sem nunca ser executado. O simulador dá três coisas que um sandbox real raramente dá: <strong>falhas sob encomenda</strong> (você liga 30% de respostas perdidas e vê o que acontece), <strong>reprodutibilidade</strong> (mesma semente, mesmos sorteios) e <strong>visão de dentro</strong> (<code>GET /admin/pagamentos</code> mostra quantas vezes o pagamento foi de fato executado, coisa que o cliente não consegue ver).</p>
+    <p>O diagrama abaixo mostra quem conversa com o simulador. Observe que ele tem três "saídas" diferentes, cada uma exercitando um exemplo: respostas HTTP para o conector, webhooks para o receptor e extratos para a reconciliação.</p>
+    <figure>
+      <pre class="mermaid">
+flowchart LR
+  teste(["você ou um teste"]) -- "PUT /admin/caos/banco" --> adm["administração<br/>caos e pagamentos"]
+  con["01 Conector"] -- "saldo e pagamento" --> mid["comCaos<br/>sorteia a falha"]
+  subgraph sim["00 · simulador na porta 8081"]
+    adm
+    mid --> au["Aurora"]
+    mid --> bo["Borealis"]
+    mid --> ce["Cerrado"]
+    est[("saldos e pagamentos<br/>em memória")]
+    au --> est
+    bo --> est
+    ce --> est
+  end
+  adm -. "muda o caos" .-> mid
+  est -- "webhook assinado" --> rec["06 Receptor de webhooks"]
+  est -- "extrato camt.053" --> conc["07 Reconciliação"]
+      </pre>
+      <figcaption>Um processo, três bancos, três tipos de saída. O conector só conhece a URL; ele não sabe que os três "bancos" são o mesmo programa.</figcaption>
+    </figure>
+    <ol>
+      <li><strong>Você ou um teste → administração.</strong> O caos é mudado em tempo de execução, por HTTP (<code>PUT /admin/caos/aurora</code>) ou, nos testes em Go, por <code>DefinirCaos</code>. Assim uma demo pode começar saudável e piorar no meio.</li>
+      <li><strong>Conector → comCaos.</strong> Toda chamada de saldo ou pagamento passa primeiro pelo middleware, que conta a requisição e sorteia o que vai dar errado. As rotas de extrato e de administração não passam por ele.</li>
+      <li><strong>comCaos → Aurora, Borealis, Cerrado.</strong> Se o sorteio deixar, o handler do banco roda. Os três usam o mesmo estado por baixo; a diferença é só o formato de entrada e saída, como bancos diferentes falando dialetos diferentes da mesma operação.</li>
+      <li><strong>Estado → webhook.</strong> Depois de cada pagamento, uma goroutine avisa o receptor (06), se a URL foi configurada com <code>-webhook</code>. É a entrega com caos própria, descrita mais abaixo.</li>
+      <li><strong>Estado → extrato.</strong> A reconciliação (07) pede o extrato do dia e recebe o XML com os pagamentos liquidados e uma tarifa extra.</li>
+    </ol>
+    <p>O conector (01) usa o simulador de dois jeitos: nos testes automatizados (<code>httptest.NewServer(simulador.Novo(...).Handler())</code>, sem rede nem porta fixa) e na demo, em que cada cenário liga um caos diferente. Quando todos os exemplos rodam juntos (<a href="ponta-a-ponta.html">ponta a ponta</a>), ele é o processo <code>cmd/bancos</code> na porta 8081.</p>
+  </section>
+
+  <section>
     <h2>Três bancos, três famílias de API</h2>
+    <p>Os três bancos fazem as mesmas duas coisas (ler saldo e pagar), mas cada um do seu jeito. Leia a tabela por linha: cada linha é uma decisão de projeto de API que muda o código do cliente.</p>
     <div class="tabela"><table>
       <thead><tr><th></th><th>Aurora</th><th>Borealis</th><th>Cerrado</th></tr></thead>
       <tbody>
@@ -35,33 +148,79 @@
         <tr><td>Saldo</td><td>um valor</td><td>dois: <code>booked</code> e <code>available</code></td><td>um valor, sem data</td></tr>
         <tr><td>Erros</td><td>HTTP correto (4xx, 5xx, 429)</td><td>HTTP correto</td><td><strong>HTTP 200 sempre</strong>, erro no campo <code>codigo</code></td></tr>
         <tr><td>Pagamento</td><td>síncrono, 201</td><td>assíncrono, 202, resultado só por webhook</td><td>síncrono, protocolo</td></tr>
-        <tr><td>Repetir um POST</td><td>seguro: <code>Idempotency-Key</code></td><td><strong>duplica</strong>: não há idempotência</td><td>seguro: deduplica pelo NSU</td></tr>
-        <tr><td>Descobrir se pagou</td><td>repetir o POST</td><td><code>GET /payments?endToEndId=</code></td><td>repetir com o mesmo NSU</td></tr>
+        <tr><td>Repetir um POST</td><td>seguro com <code>Idempotency-Key</code> (200 com o mesmo pagamento); sem a chave, duplica</td><td><strong>duplica</strong>: não há idempotência</td><td>seguro: deduplica pelo NSU (código 94)</td></tr>
+        <tr><td>Descobrir se pagou</td><td>repetir o POST com a mesma chave</td><td><code>GET /payments?endToEndId=</code></td><td>repetir com o mesmo NSU (diz que chegou, não se liquidou)</td></tr>
       </tbody>
     </table></div>
-    <p class="hint">Cada uma destas diferenças existe no mercado. O adaptador de cada banco, no exemplo 01, é uma camada anticorrupção que traduz tudo isto para uma linguagem só.</p>
+    <p>O porquê de cada linha:</p>
+    <ul>
+      <li><strong>Dinheiro.</strong> Centavos inteiros não têm arredondamento. Texto com ponto ou vírgula exige conversão, e converter via <code>float64</code> perde centavos (<code>0.1 + 0.2</code> dá <code>0.30000000000000004</code>). Por isso o simulador e o conector usam <code>LerDecimal</code>, que separa a parte inteira e os centavos como texto.</li>
+      <li><strong>Saldo.</strong> Usar o <code>booked</code> do Borealis no lugar do <code>available</code> é um erro que passa em todo teste "feliz" e aprova pagamento sem dinheiro.</li>
+      <li><strong>Erros.</strong> Um cliente que decide "deu certo" olhando só o status HTTP acha que toda resposta do Cerrado é sucesso, inclusive "SISTEMA INDISPONIVEL". O adaptador do Cerrado precisa ler o <code>codigo</code> e traduzir: <code>00</code> OK, <code>30</code> formato inválido, <code>51</code> conta inexistente ou saldo insuficiente, <code>94</code> NSU duplicado, <code>97</code> excesso de requisições, <code>99</code> sistema indisponível.</li>
+      <li><strong>Pagamento.</strong> No Borealis o 202 não garante nada: o pagamento pode ser rejeitado depois, e só o webhook conta.</li>
+      <li><strong>Repetir e descobrir.</strong> É aqui que a resposta perdida morde. Na Aurora e no Cerrado, repetir com a mesma chave é seguro. No Borealis, repetir paga de novo; o único jeito de saber é consultar pela referência.</li>
+    </ul>
+    <p>A mesma operação (a Ana paga R$ 120,00 à loja) nos três dialetos. Os números de id são ilustrativos: o contador é um só para os três bancos.</p>
+    <pre class="saida"># Aurora: centavos, Idempotency-Key, 201
+POST /aurora/v1/pagamentos            Idempotency-Key: pg-ana-120
+{"conta_origem":"ana-001","valor_centavos":12000,"destino":"loja","referencia":"E2E-ANA-120"}
+→ 201 {"id":"aur-00001","status":"RECEBIDO"}
+  (repetido com a mesma chave → 200 {"id":"aur-00001","status":"LIQUIDADO"})
+
+# Borealis: texto com ponto, sem idempotência, 202
+POST /borealis/api/payments
+{"debtorAccount":"ana-101","amount":"120.00","creditor":"loja","endToEndId":"E2E-ANA-120"}
+→ 202 {"paymentId":"bor-00002","state":"PENDING"}
+GET /borealis/api/payments?endToEndId=E2E-ANA-120
+→ 200 [{"paymentId":"bor-00002","state":"LIQUIDADO"}]
+
+# Cerrado: texto com vírgula, NSU, sempre 200
+POST /cerrado/transferencia
+{"conta":"ana-201","valor":"120,00","favorecido":"loja","nsu":"000123"}
+→ 200 {"codigo":"00","mensagem":"OK","protocolo":"cer-00003"}
+  (repetido com o mesmo NSU → 200 {"codigo":"94","mensagem":"NSU DUPLICADO","protocolo":"cer-00003"})</pre>
+    <p class="hint">Cada uma destas diferenças existe no mercado. O adaptador de cada banco, no exemplo 01, é uma camada anticorrupção que traduz tudo isto para uma linguagem só: <code>disponivel_centavos</code>, erros classificados (transitório, definitivo, ambíguo) e uma única forma de pedir pagamento.</p>
   </section>
 
   <section>
     <h2>Como o caos é aplicado</h2>
+    <p>Cada banco tem o seu <code>Caos</code>: latência, jitter, taxa de erro, taxa de travamento, limite por segundo e taxa de resposta perdida. O diagrama mostra o caminho de uma requisição pelo middleware <code>comCaos</code>. Observe duas coisas: o limite é checado antes de tudo e responde na hora; e a latência vale para todos os outros efeitos, inclusive o erro, porque um banco lento que falha é mais realista do que um que falha instantaneamente.</p>
     <figure>
       <pre class="mermaid">
 flowchart LR
-  req(["requisição"]) --> cont["conta requisições<br/>por banco"]
+  req(["requisição"]) --> cont["conta a requisição<br/>por banco"]
   cont --> balde{"balde de fichas<br/>tem ficha?"}
-  balde -- não --> l429["429 + Retry-After<br/>ou código 97 no Cerrado"]
-  balde -- sim --> sorteio{"sorteio"}
-  sorteio -- travamento --> trava["segura a conexão<br/>até o cliente desistir"]
-  sorteio -- erro --> e503["503<br/>ou código 99 no Cerrado"]
-  sorteio -- resposta perdida --> perdida["EXECUTA o handler<br/>e descarta a resposta"]
-  sorteio -- normal --> espera["espera latência + jitter"] --> h["handler do banco"]
+  balde -- "não" --> l429["429 + Retry-After<br/>ou código 97 no Cerrado<br/>na hora"]
+  balde -- "sim" --> sorteio{"sorteio único<br/>entre 0 e 1"}
+  sorteio -- "travamento" --> trava["segura a conexão<br/>até o cliente desistir"]
+  sorteio -- "os outros efeitos" --> espera["espera latência + jitter"]
+  espera --> qual{"qual efeito?"}
+  qual -- "erro" --> e503["503 ou código 99<br/>o handler NÃO roda"]
+  qual -- "resposta perdida" --> perdida["o handler RODA<br/>e a resposta é descartada"]
+  qual -- "normal" --> h["o handler do banco<br/>responde"]
       </pre>
-      <figcaption>A "resposta perdida" é o caso mais importante: o pagamento acontece, mas o cliente vê um timeout. É o que obriga o conector a distinguir falha transitória de falha ambígua.</figcaption>
+      <figcaption>A "resposta perdida" é o caso mais importante: o pagamento acontece, mas o cliente vê um timeout. É o que obriga o conector a distinguir falha transitória (503, 429: nada foi feito, repita) de falha ambígua (timeout: talvez tenha sido feito, descubra antes).</figcaption>
     </figure>
+    <ol>
+      <li><strong>Conta a requisição.</strong> Antes de qualquer sorteio, inclusive das que vão levar 429. As demos do 01 usam essa contagem para mostrar uma "tempestade de retry": um cliente que repete sem critério gera muito mais requisições do que operações pedidas, e o banco já sobrecarregado recebe ainda mais carga.</li>
+      <li><strong>Balde de fichas.</strong> Se o banco tem limite (o Cerrado, por padrão, aceita 5 por segundo) e o balde está vazio, a resposta sai na hora, sem latência: um banco real recusa barato antes de gastar trabalho.</li>
+      <li><strong>Sorteio único.</strong> Um só número entre 0 e 1 decide o efeito, então os efeitos nunca se somam (uma requisição não é "lenta e perdida ao mesmo tempo").</li>
+      <li><strong>Travamento.</strong> Nem a latência importa: a requisição fica presa até o cliente desistir (ou 2 minutos, para a goroutine não vazar). Um cliente sem timeout fica preso junto.</li>
+      <li><strong>Latência + jitter.</strong> Se o cliente desistir durante a espera, o middleware para ali: ninguém vai ler a resposta.</li>
+      <li><strong>Erro.</strong> 503 (ou o código 99 com HTTP 200, no Cerrado). O handler não roda, então nada foi debitado: repetir é seguro.</li>
+      <li><strong>Resposta perdida.</strong> O handler roda de verdade (debita, grava, dispara webhook), mas escreve numa resposta falsa, e a conexão fica presa até o timeout do cliente. Numa consulta de saldo isso é inofensivo; num pagamento, é dinheiro que saiu sem o cliente saber.</li>
+      <li><strong>Normal.</strong> O handler responde como o banco responderia.</li>
+    </ol>
+    <p>No código do middleware, procure a ordem dos <code>if</code>: ela é a ordem do diagrama. Repare em especial nas duas linhas do caso <code>RespostaPerdida</code>: <code>h(httptest.NewRecorder(), r)</code> executa o handler contra uma resposta que ninguém lê, e <code>&lt;-r.Context().Done()</code> espera o cliente desistir.</p>
     <div class="bloco"><span class="rotulo">00-bancos-simulados/simulador/servidor.go</span><pre class="codigo" data-regiao="00-bancos-simulados/simulador/servidor.go#caos-middleware">// comCaos é um middleware: antes do handler de verdade, sorteia o que o caos faz com esta
 // requisição. O Cerrado, por ser legado, devolve erro como HTTP 200 + código no corpo.
+//
+// Devolve uma função nova que "embrulha" h (uma closure: ela lembra de banco e h). Cada
+// rota do banco é registrada já embrulhada, então nenhum handler precisa saber do caos.
 func (s *Servidor) comCaos(banco string, h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// Conta toda requisição, até as que vão levar 429: é assim que as demos mostram
+		// uma "tempestade de retry" (muito mais requisições do que operações pedidas).
 		s.mu.Lock()
 		s.contagem[banco]++
 		s.mu.Unlock()
@@ -78,6 +237,8 @@ func (s *Servidor) comCaos(banco string, h http.HandlerFunc) http.HandlerFunc {
 		if !aplicar(r.Context(), efeito, espera) {
 			return // travou ou o cliente desistiu: ninguém vai ler a resposta
 		}
+		// O erro vem DEPOIS da latência e ANTES do handler: o banco demorou, falhou e não
+		// executou nada. É por isso que repetir depois de um 503 é seguro.
 		if efeito == ErroServidor {
 			if banco == Cerrado {
 				escreverJSON(w, http.StatusOK, map[string]string{"codigo": "99", "mensagem": "SISTEMA INDISPONIVEL"})
@@ -89,33 +250,187 @@ func (s *Servidor) comCaos(banco string, h http.HandlerFunc) http.HandlerFunc {
 		if efeito == RespostaPerdida {
 			// Executa o handler de verdade (o pagamento acontece), mas joga a resposta fora
 			// e segura a conexão até o cliente desistir.
+			// httptest.NewRecorder() é um ResponseWriter que só guarda em memória o que
+			// o handler escreveu; ninguém o lê, então a resposta some.
 			h(httptest.NewRecorder(), r)
+			// Bloqueia até o cliente desistir: do lado dele, é idêntico a um travamento.
+			// Sem isso o servidor fecharia a resposta vazia e o cliente veria um erro
+			// imediato, não o timeout que acontece na vida real.
 			&lt;-r.Context().Done()
 			return
 		}
 		h(w, r)
 	}
 }</pre></div>
+    <p>Sem a espera pelo <code>Done()</code>, o servidor fecharia uma resposta vazia e o cliente veria um erro imediato, o que é um caso mais fácil e menos realista: na vida real a resposta se perde e o cliente só descobre quando o timeout estoura.</p>
+    <p>O sorteio em si fica em <code>caos.go</code>. Procure duas coisas: a conta do balde de fichas (as fichas são recalculadas na hora, pelo tempo decorrido, em vez de um relógio que enche o balde) e as faixas do <code>switch</code>, encostadas uma na outra.</p>
+    <div class="bloco"><span class="rotulo">00-bancos-simulados/simulador/caos.go</span><pre class="codigo" data-regiao="00-bancos-simulados/simulador/caos.go#sortear">// sortear decide o efeito desta requisição e quanto tempo ela deve demorar.
+// A ordem importa: o limite de requisições é checado antes de qualquer outra coisa,
+// porque um banco real recusa rápido (429) antes de gastar trabalho com a requisição.
+func (c *controleDeCaos) sortear() (Efeito, time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	// Balde de fichas (token bucket): cabem no máximo LimitePorSegundo fichas; a cada segundo
+	// entram LimitePorSegundo fichas; cada requisição gasta uma. Com limite 5, uma rajada de 5
+	// passa de uma vez e a sexta, no mesmo instante, recebe 429. Em vez de um relógio que
+	// enche o balde, a recarga é calculada na hora: tempo decorrido × taxa.
+	if c.caos.LimitePorSegundo &gt; 0 {
+		agora := time.Now()
+		decorrido := agora.Sub(c.ultimaRecar).Seconds()
+		c.ultimaRecar = agora
+		c.fichas = min(float64(c.caos.LimitePorSegundo), c.fichas+decorrido*float64(c.caos.LimitePorSegundo))
+		if c.fichas &lt; 1 {
+			return LimiteExcedido, 0 // sem espera: a recusa por limite é instantânea
+		}
+		c.fichas--
+	}
+
+	espera := time.Duration(c.caos.LatenciaMs) * time.Millisecond
+	if c.caos.JitterMs &gt; 0 {
+		// Jitter: um acréscimo sorteado entre 0 e JitterMs (IntN(n) vai de 0 a n-1, daí o +1).
+		// Com latência fixa, todo cliente veria o mesmo tempo e um timeout mal escolhido
+		// passaria sempre ou falharia sempre; com jitter aparece a "cauda" de lentidão real.
+		espera += time.Duration(c.rnd.IntN(c.caos.JitterMs+1)) * time.Millisecond
+	}
+	// Um único sorteio entre 0 e 1 decide o efeito. As taxas são faixas encostadas uma na
+	// outra: com travamento 0,05, erro 0,10 e perdida 0,15, [0; 0,05) trava, [0,05; 0,15) dá
+	// erro, [0,15; 0,30) perde a resposta e o resto (70%) é normal. Por isso os efeitos são
+	// mutuamente exclusivos e, se a soma passar de 1, nenhuma requisição é normal.
+	// switch sem expressão: cada case é uma condição, e vale o primeiro verdadeiro.
+	sorteio := c.rnd.Float64()
+	switch {
+	case sorteio &lt; c.caos.TaxaTravamento:
+		return Travou, espera
+	case sorteio &lt; c.caos.TaxaTravamento+c.caos.TaxaErro:
+		return ErroServidor, espera
+	case sorteio &lt; c.caos.TaxaTravamento+c.caos.TaxaErro+c.caos.TaxaRespostaPerdida:
+		return RespostaPerdida, espera
+	default:
+		return Normal, espera
+	}
+}</pre></div>
+    <p>Um exemplo com números. Com <code>{"taxa_travamento":0.05,"taxa_erro":0.10,"taxa_resposta_perdida":0.15}</code>, um sorteio de 0,03 trava, 0,12 dá erro, 0,20 perde a resposta e 0,71 é normal: 70% das requisições passam. Com limite 5, as 5 primeiras requisições de uma rajada gastam as 5 fichas; a sexta, no mesmo instante, recebe 429; 200 ms depois entrou 1 ficha (5 por segundo × 0,2 s) e mais uma passa.</p>
   </section>
 
   <section>
-    <h2>Ciclo de um pagamento dentro do banco</h2>
+    <h2>A resposta perdida, passo a passo</h2>
+    <p>Este é o cenário que justifica o simulador. O Borealis está com <code>taxa_resposta_perdida</code> ligada e o conector pede o pagamento da Ana. O diagrama compara os dois jeitos de reagir ao timeout: repetir às cegas ou consultar antes. Observe que o banco executa o pagamento nas duas linhas do tempo; o que muda é se ele executa uma ou duas vezes.</p>
+    <figure>
+      <pre class="mermaid">
+sequenceDiagram
+  participant C as Conector 01
+  participant M as comCaos
+  participant B as Borealis
+  C->>M: POST /payments com E2E-ANA-120
+  M->>B: executa o handler
+  B->>B: grava bor-00002 e debita R$ 120,00
+  B-->>M: 202 PENDING
+  Note over M: resposta jogada fora e conexão presa
+  Note over C: timeout do cliente
+  alt repetir às cegas
+    C->>M: POST /payments com E2E-ANA-120 de novo
+    M->>B: executa o handler
+    B->>B: grava bor-00003 e debita mais R$ 120,00
+    B-->>C: 202 PENDING
+    Note over C,B: a Ana pagou duas vezes
+  else consultar antes de repetir
+    C->>M: GET /payments?endToEndId=E2E-ANA-120
+    M->>B: consulta
+    B-->>C: lista com bor-00002
+    Note over C: já existe e não repete
+  end
+      </pre>
+      <figcaption>Do lado do conector, "travou" e "executou e a resposta se perdeu" são indistinguíveis. Só uma consulta pela referência (ou uma chave de idempotência) separa os dois.</figcaption>
+    </figure>
+    <ol>
+      <li><strong>POST com a referência.</strong> O conector manda o <code>endToEndId</code> no pedido. É isso que vai permitir consultar depois; sem referência escolhida pelo cliente, não haveria o que procurar.</li>
+      <li><strong>O banco executa.</strong> <code>registrar</code> grava o pagamento e debita a conta. A partir daqui o dinheiro saiu, aconteça o que acontecer com a resposta.</li>
+      <li><strong>A resposta some.</strong> O middleware descartou o 202 e segura a conexão. O conector não recebe nada.</li>
+      <li><strong>Timeout.</strong> O conector desiste. Ele não sabe se o pedido chegou ao banco.</li>
+      <li><strong>Repetir às cegas.</strong> O Borealis não tem idempotência: o segundo POST, idêntico, vira outro pagamento. O teste <code>TestBorealisDuplicaSemIdempotencia</code> prova que o simulador faz isso de propósito.</li>
+      <li><strong>Consultar antes.</strong> O <code>GET ?endToEndId=</code> devolve o pagamento já existente, e o conector sabe que não deve repetir. Lista vazia quer dizer que o POST não chegou, e aí repetir é seguro. A consulta também passa pelo caos: se ela falhar, o resultado continua desconhecido, e o conector devolve <code>504 resultado-desconhecido</code> para quem chamou.</li>
+    </ol>
+    <p>Na Aurora, o mesmo cenário se resolve repetindo o POST com a mesma <code>Idempotency-Key</code>: a segunda chamada devolve 200 com o pagamento original e não debita de novo. No Cerrado, repetir com o mesmo NSU devolve o código 94 com o protocolo original. A página do <a href="01-conector-bancario.html">conector</a> mostra o lado do cliente deste diagrama.</p>
+    <p>A deduplicação mora em <code>registrar</code>, que os três bancos chamam. Procure duas coisas: a chave é prefixada pelo banco, e tudo (checar a chave, checar o saldo, debitar, guardar) acontece sob uma única trava.</p>
+    <div class="bloco"><span class="rotulo">00-bancos-simulados/simulador/servidor.go</span><pre class="codigo" data-regiao="00-bancos-simulados/simulador/servidor.go#registrar">// registrar cria o pagamento e debita a conta. Devolve o pagamento existente se a chave
+// de deduplicação já foi vista. É aqui que mora a diferença entre os bancos: a Aurora passa
+// a Idempotency-Key, o Cerrado passa o NSU e o Borealis não passa nada.
+// Devolve também uma cópia tirada sob a trava: é ela que o handler usa para responder, porque
+// o original continua sendo alterado pela goroutine que simula o processamento.
+//
+// Tudo acontece sob uma trava só: checar a chave, checar o saldo, debitar e guardar. Se a
+// checagem da chave e o registro ficassem em travas separadas, dois POSTs simultâneos com
+// a mesma Idempotency-Key passariam os dois pela checagem e debitariam duas vezes.
+//
+// O pagamento é gravado mesmo sem saldo (para ser rejeitado depois pelo webhook) e o débito
+// só acontece com saldo; rejeitar, portanto, não precisa devolver nada.
+func (s *Servidor) registrar(banco, chave, conta string, centavos int64, destino, referencia string) (p *Pagamento, copia Pagamento, repetido bool, saldoOk bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// A chave é prefixada pelo banco: a mesma chave em bancos diferentes são pedidos
+	// diferentes. Chave vazia (Borealis, ou Aurora sem o cabeçalho) não deduplica.
+	if chave != "" {
+		if existente, ok := s.porChave[banco+"|"+chave]; ok {
+			// Repetição: devolve o que já existe e não debita de novo. saldoOk=true só
+			// para o handler não tratar a repetição como recusa.
+			return existente, *existente, true, true
+		}
+	}
+	saldo, existe := s.saldos[banco][conta]
+	s.sequencia++
+	p = &amp;Pagamento{
+		// ID do banco: três letras + sequência com 5 dígitos, ex.: aur-00017.
+		ID: fmt.Sprintf("%s-%05d", banco[:3], s.sequencia), Banco: banco, Conta: conta, Centavos: centavos,
+		Destino: destino, Referencia: referencia, Status: StatusRecebido, CriadoEm: time.Now().UTC(),
+	}
+	saldoOk = existe &amp;&amp; saldo &gt;= centavos // conta inexistente conta como "sem saldo"
+	if saldoOk {
+		s.saldos[banco][conta] = saldo - centavos
+	}
+	s.pagamentos = append(s.pagamentos, p)
+	if chave != "" {
+		s.porChave[banco+"|"+chave] = p
+	}
+	return p, *p, false, saldoOk
+}</pre></div>
+    <p>Sem a trava única, dois POSTs simultâneos da Aurora com a mesma chave poderiam ler "chave não vista" ao mesmo tempo, e os dois debitariam. Idempotência que não é atômica só funciona quando os retries chegam espaçados, ou seja, nos testes.</p>
+  </section>
+
+  <section>
+    <h2>Ciclo de um pagamento, visto pelos webhooks</h2>
+    <p>Depois que um pagamento é registrado, o banco avisa a mudança de status por webhook. O diagrama mostra os estados como o receptor (06) os vê, com a versão de cada aviso. Observe que a versão cresce a cada passo: é ela, e não a ordem de chegada, que diz qual aviso é o mais recente.</p>
     <figure>
       <pre class="mermaid">
 stateDiagram-v2
-  [*] --> RECEBIDO: POST aceito (saldo debitado se houver)
+  [*] --> RECEBIDO: POST aceito, versão 1 implícita
   RECEBIDO --> EM_PROCESSAMENTO: webhook versão 2
   EM_PROCESSAMENTO --> LIQUIDADO: webhook versão 3
-  EM_PROCESSAMENTO --> REJEITADO: webhook versão 3 (saldo insuficiente)
+  EM_PROCESSAMENTO --> REJEITADO: webhook versão 3, sem saldo
   LIQUIDADO --> [*]
   REJEITADO --> [*]
       </pre>
       <figcaption>Os webhooks saem com caos próprio: duplicados, fora de ordem e, às vezes, com assinatura inválida. O receptor do exemplo 06 é testado exatamente contra isso.</figcaption>
     </figure>
+    <ol>
+      <li><strong>RECEBIDO.</strong> É o status na resposta do POST. Não há webhook para ele: quem pediu já sabe. Por isso os avisos começam na versão 2.</li>
+      <li><strong>EM_PROCESSAMENTO (v2).</strong> Um aviso intermediário, como bancos reais mandam. Dentro do simulador o status pula direto para o final; este estado existe só no aviso, para haver dois eventos que possam chegar fora de ordem.</li>
+      <li><strong>LIQUIDADO ou REJEITADO (v3).</strong> O final. O saldo já foi debitado (ou não) em <code>registrar</code>, lá no POST; rejeitar não precisa devolver nada porque nada saiu. Na Aurora e no Cerrado, a rejeição por saldo já aparece na resposta do POST (422 ou código 51) e o webhook só confirma; no Borealis, o webhook é o único jeito de saber.</li>
+    </ol>
+  </section>
+
+  <section>
+    <h2>O webhook assinado e o caos da entrega</h2>
+    <p>Qualquer um que descubra a URL do receptor pode mandar um POST dizendo "pagamento liquidado". A assinatura impede isso. O banco calcula um HMAC-SHA256 com um segredo combinado (<code>-segredo</code>, por padrão <code>segredo-de-exemplo</code>) sobre o horário e o corpo, e manda no cabeçalho <code>X-Assinatura</code>. O receptor recalcula com o mesmo segredo e compara. No código, procure o que entra na conta: o timestamp, um ponto e o corpo, nessa ordem.</p>
     <div class="bloco"><span class="rotulo">assinatura dos webhooks: 00-bancos-simulados/simulador/webhooks.go</span><pre class="codigo" data-regiao="00-bancos-simulados/simulador/webhooks.go#assinar">// Assinar calcula a assinatura no formato "t=&lt;unix&gt;,v1=&lt;hex&gt;", o mesmo esquema que vários
 // provedores de pagamento usam. O timestamp entra na conta para impedir replay: um atacante
 // que capture um webhook não consegue reenviá-lo uma hora depois, porque o receptor recusa
 // timestamps antigos, e não consegue trocar o timestamp sem invalidar a assinatura.
+//
+// HMAC-SHA256 é um "carimbo" calculado com um segredo que só o banco e o receptor conhecem:
+// sem o segredo não dá para produzir o carimbo certo, e mudar um único byte do corpo muda o
+// carimbo inteiro. O "." separa o timestamp do corpo sem ambiguidade. hex.EncodeToString
+// escreve os 32 bytes do resultado como 64 caracteres de 0-9a-f.
 func Assinar(segredo string, t time.Time, corpo []byte) string {
 	ts := strconv.FormatInt(t.Unix(), 10)
 	mac := hmac.New(sha256.New, []byte(segredo))
@@ -124,18 +439,168 @@ func Assinar(segredo string, t time.Time, corpo []byte) string {
 	mac.Write(corpo)
 	return fmt.Sprintf("t=%s,v1=%s", ts, hex.EncodeToString(mac.Sum(nil)))
 }</pre></div>
+    <p>Um exemplo concreto, com o segredo padrão e o horário 1799082302 (4 de janeiro de 2027, 17:05:02 UTC):</p>
+    <pre class="saida">corpo:        {"id_evento":"evt-aur-00017-v3","banco":"aurora","pagamento_id":"aur-00017","referencia":"E2E-ANA-120","status":"LIQUIDADO","versao":3,"ocorrido_em":"2027-01-04T17:05:03Z"}
+assinado:     1799082302.{"id_evento":"evt-aur-00017-v3",...}
+X-Assinatura: t=1799082302,v1=5f1ed02d4f7681b8a4c6f11d641155cade28acdb1843b9abb06766a821dc2ab1
+
+mesmo corpo com "REJEITADO" no lugar de "LIQUIDADO":
+              t=1799082302,v1=99077019003e3b79ef3088340091ce36efd80b6feac77a4a5087199a88fef69a</pre>
+    <p>Trocar uma palavra muda o carimbo inteiro, e sem o segredo não há como calcular o novo. Trocar o <code>t=</code> por um horário recente também invalida, porque o horário está dentro do que foi assinado. Sem o horário na conta, um atacante que capturasse um aviso válido poderia reenviá-lo para sempre (replay); com ele, o receptor recusa avisos com mais de 5 minutos.</p>
+    <p>Além de assinar, o banco aplica o caos da entrega. <code>GerarEnvios</code> é uma função pura: recebe o sorteador e o horário de fora, então os testes e a demo do receptor conseguem gerar exatamente os mesmos envios sem rede. Procure a ordem dos sorteios: primeiro "fora de ordem" (troca os dois eventos), depois, para cada evento, "assinatura inválida" e "duplicado".</p>
+    <div class="bloco"><span class="rotulo">00-bancos-simulados/simulador/webhooks.go</span><pre class="codigo" data-regiao="00-bancos-simulados/simulador/webhooks.go#gerar-envios">// GerarEnvios monta os eventos de um pagamento já finalizado, aplicando o caos.
+// É uma função pura (dado o mesmo sorteador, devolve o mesmo resultado) para que a demo do
+// receptor de webhooks e os testes possam usá-la sem rede.
+//
+// Cada pagamento gera dois eventos: EM_PROCESSAMENTO (versão 2) e o status final (versão 3).
+// A ordem dos sorteios importa para a reprodutibilidade: primeiro "fora de ordem" (uma vez
+// por pagamento), depois, para cada evento, "assinatura inválida" e "duplicado".
+func GerarEnvios(p Pagamento, segredo string, caos CaosWebhook, rnd *rand.Rand, agora time.Time) []Envio {
+	eventos := []Evento{
+		{Status: StatusEmProcessamento, Versao: 2},
+		{Status: p.Status, Versao: 3},
+	}
+	for i := range eventos {
+		eventos[i].IDEvento = fmt.Sprintf("evt-%s-v%d", p.ID, eventos[i].Versao)
+		eventos[i].Banco = p.Banco
+		eventos[i].PagamentoID = p.ID
+		eventos[i].Referencia = p.Referencia
+		eventos[i].OcorridoEm = agora.Add(time.Duration(i) * time.Second) // o final 1 s depois
+	}
+	// Fora de ordem: o final chega antes do intermediário. Um receptor ingênuo que aplica
+	// tudo o que chega terminaria em EM_PROCESSAMENTO; o campo Versao permite descartar o 2.
+	if rnd.Float64() &lt; caos.TaxaForaDeOrdem {
+		eventos[0], eventos[1] = eventos[1], eventos[0]
+	}
+	var envios []Envio
+	for _, e := range eventos {
+		corpo, _ := json.Marshal(e) // não falha: Evento só tem campos serializáveis
+		// Assina os bytes exatos que vão na rede. Assinar o struct e serializar de novo
+		// depois poderia mudar espaços ou ordem de campos e invalidar a assinatura.
+		env := Envio{Corpo: corpo, Assinatura: Assinar(segredo, agora, corpo)}
+		if rnd.Float64() &lt; caos.TaxaAssinaturaInvalida {
+			// Formato certo, carimbo errado: só quem confere o HMAC percebe.
+			env.Assinatura = Assinar("segredo-errado", agora, corpo)
+		}
+		envios = append(envios, env)
+		if rnd.Float64() &lt; caos.TaxaDuplicado {
+			envios = append(envios, env) // a cópia é idêntica, inclusive id_evento e assinatura
+		}
+	}
+	return envios
+}</pre></div>
+    <p>O diagrama mostra uma entrega em que o caos trocou a ordem e duplicou o evento final. Observe o que o receptor responde a cada envio e quando o banco insiste.</p>
+    <figure>
+      <pre class="mermaid">
+sequenceDiagram
+  participant S as avancar
+  participant E as Emissor
+  participant R as Receptor 06
+  S->>E: aur-00017 terminou LIQUIDADO
+  E->>E: GerarEnvios sorteia ordem, assinatura e duplicatas
+  E->>R: POST v3 LIQUIDADO com X-Assinatura
+  R-->>E: 202 aceito e depois aplicado
+  E->>R: POST v3 de novo, duplicata
+  R-->>E: 200 já visto
+  E->>R: POST v2 EM_PROCESSAMENTO, atrasado
+  R-->>E: 202 aceito e depois descartado como obsoleto
+  Note over E,R: 5xx ou 429 leva a mais tentativas, até 3. Outros 4xx, como o 401, encerram.
+      </pre>
+      <figcaption>Entrega "pelo menos uma vez": o banco prefere mandar de novo a correr o risco de não avisar. Quem recebe é que precisa ser idempotente e respeitar a versão.</figcaption>
+    </figure>
+    <ol>
+      <li><strong>avancar → Emissor.</strong> Roda numa goroutine criada pelo handler, então a resposta HTTP do pagamento já saiu. Pagamentos diferentes são entregues em paralelo.</li>
+      <li><strong>GerarEnvios.</strong> Aqui o sorteio trocou a ordem (a v3 sai primeiro) e duplicou a v3.</li>
+      <li><strong>v3 primeiro.</strong> O receptor confere o HMAC e a janela de tempo e aplica: o pagamento fica LIQUIDADO.</li>
+      <li><strong>v3 de novo.</strong> Mesmo <code>id_evento</code>: o receptor reconhece a duplicata e responde 200 sem aplicar outra vez.</li>
+      <li><strong>v2 atrasada.</strong> A assinatura é válida e o id é novo, então o receptor aceita o aviso; ao processá-lo, vê que a versão 2 é menor que a 3 já aplicada e o descarta. O status não "volta" para em processamento.</li>
+      <li><strong>Retries do banco.</strong> Se o receptor responder 5xx ou 429 (por exemplo, a fila dele está cheia), o banco espera 200, 400, 600 ms e tenta de novo, até 3 vezes. Um 401 por assinatura inválida é definitivo: insistir não conserta o carimbo. Cada retry também é uma fonte de duplicatas, se o receptor tiver gravado mas a resposta tiver se perdido.</li>
+    </ol>
+    <p>O caos padrão de <code>cmd/bancos</code> é 20% de duplicados, 20% fora de ordem e 300 ms de atraso por envio. A taxa de assinatura inválida começa em zero; a demo do receptor testa assinaturas erradas de outro jeito, chamando <code>GerarEnvios</code> com um segredo "chutado" e com um horário de uma hora atrás.</p>
+  </section>
+
+  <section>
+    <h2>O extrato camt.053</h2>
+    <p>No fim do dia, a reconciliação (07) pede ao banco o extrato da conta e compara com o ledger (05). O simulador monta esse extrato a partir dos pagamentos que tem em memória e acrescenta, de propósito, uma tarifa de R$ 12,90 que ninguém pediu. O diagrama mostra de onde vem cada linha e o que a reconciliação faz com ela.</p>
+    <figure>
+      <pre class="mermaid">
+flowchart LR
+  pg["pagamentos em memória"] --> f{"da conta pedida,<br/>LIQUIDADO e<br/>criado naquele dia?"}
+  f -- "não" --> fora["fica fora do extrato<br/>rejeitados, outros dias"]
+  f -- "sim" --> l1["Ntry DBIT 120.00<br/>EndToEndId E2E-ANA-120"]
+  tar["tarifa fixa do banco<br/>R$ 12,90"] --> l2["Ntry DBIT 12.90<br/>sem EndToEndId"]
+  l1 --> x["camt.053 da conta no dia"]
+  l2 --> x
+  x --> rec{"07 reconciliação<br/>procura no ledger<br/>pelo EndToEndId"}
+  rec -- "achou" --> ok["pagamento conciliado"]
+  rec -- "não há referência" --> div["divergência a explicar<br/>vira ajuste no ledger"]
+      </pre>
+      <figcaption>O EndToEndId é o fio que liga o pedido à linha do extrato. A tarifa, sem ele, é a divergência "só no banco" que a reconciliação precisa classificar.</figcaption>
+    </figure>
+    <ol>
+      <li><strong>Filtro.</strong> Entram só pagamentos liquidados, da conta pedida, criados naquele dia (UTC). Um rejeitado não entra porque o dinheiro nunca saiu.</li>
+      <li><strong>Linha do pagamento.</strong> Valor sempre positivo, com o sinal no campo <code>CdtDbtInd</code> (<code>DBIT</code> = saiu dinheiro). Leva o EndToEndId que o conector mandou no pedido.</li>
+      <li><strong>Linha da tarifa.</strong> Tem referência do banco (<code>TAR-2027-01-04</code>), mas não EndToEndId: nenhum sistema nosso a originou.</li>
+      <li><strong>Reconciliação.</strong> Casa as linhas com os lançamentos do ledger pela referência. O que casa está conciliado; o que sobra de um lado ou de outro vira divergência. A página da <a href="07-reconciliacao.html">reconciliação</a> mostra as categorias.</li>
+    </ol>
+    <p>O extrato da Ana na Aurora, no dia 4, depois do pagamento de R$ 120,00 à loja (o formato é exatamente o que <code>GerarCamt053</code> escreve):</p>
+    <pre class="saida">&lt;?xml version="1.0" encoding="UTF-8"?&gt;
+&lt;Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.08"&gt;
+  &lt;BkToCstmrStmt&gt;
+    &lt;GrpHdr&gt;&lt;MsgId&gt;aurora-2027-01-04&lt;/MsgId&gt;&lt;CreDtTm&gt;2027-01-04T23:59:00Z&lt;/CreDtTm&gt;&lt;/GrpHdr&gt;
+    &lt;Stmt&gt;
+      &lt;Id&gt;aurora-ana-001-2027-01-04&lt;/Id&gt;
+      &lt;Acct&gt;&lt;Id&gt;&lt;Othr&gt;&lt;Id&gt;ana-001&lt;/Id&gt;&lt;/Othr&gt;&lt;/Id&gt;&lt;/Acct&gt;
+      &lt;Ntry&gt;
+        &lt;NtryRef&gt;aur-00017&lt;/NtryRef&gt;
+        &lt;Amt Ccy="BRL"&gt;120.00&lt;/Amt&gt;
+        &lt;CdtDbtInd&gt;DBIT&lt;/CdtDbtInd&gt;
+        &lt;Sts&gt;&lt;Cd&gt;BOOK&lt;/Cd&gt;&lt;/Sts&gt;
+        &lt;BookgDt&gt;&lt;Dt&gt;2027-01-04&lt;/Dt&gt;&lt;/BookgDt&gt;
+        &lt;NtryDtls&gt;&lt;TxDtls&gt;&lt;Refs&gt;&lt;EndToEndId&gt;E2E-ANA-120&lt;/EndToEndId&gt;&lt;/Refs&gt;&lt;/TxDtls&gt;&lt;/NtryDtls&gt;
+        &lt;AddtlNtryInf&gt;PAGAMENTO loja&lt;/AddtlNtryInf&gt;
+      &lt;/Ntry&gt;
+      &lt;Ntry&gt;
+        &lt;NtryRef&gt;TAR-2027-01-04&lt;/NtryRef&gt;
+        &lt;Amt Ccy="BRL"&gt;12.90&lt;/Amt&gt;
+        &lt;CdtDbtInd&gt;DBIT&lt;/CdtDbtInd&gt;
+        &lt;Sts&gt;&lt;Cd&gt;BOOK&lt;/Cd&gt;&lt;/Sts&gt;
+        &lt;BookgDt&gt;&lt;Dt&gt;2027-01-04&lt;/Dt&gt;&lt;/BookgDt&gt;
+        &lt;AddtlNtryInf&gt;TARIFA DE MANUTENCAO&lt;/AddtlNtryInf&gt;
+      &lt;/Ntry&gt;
+    &lt;/Stmt&gt;
+  &lt;/BkToCstmrStmt&gt;
+&lt;/Document&gt;</pre>
+    <div class="tabela"><table>
+      <thead><tr><th>Elemento</th><th>O que é</th></tr></thead>
+      <tbody>
+        <tr><td><code>GrpHdr/MsgId</code>, <code>CreDtTm</code></td><td>Cabeçalho da mensagem: um id e quando foi criada.</td></tr>
+        <tr><td><code>Stmt/Id</code>, <code>Acct</code></td><td>O extrato em si e a conta a que ele se refere.</td></tr>
+        <tr><td><code>Ntry</code></td><td>Um lançamento (<em>entry</em>): uma linha do extrato.</td></tr>
+        <tr><td><code>NtryRef</code></td><td>A referência do lançamento no banco.</td></tr>
+        <tr><td><code>Amt Ccy="BRL"</code></td><td>Valor positivo, com ponto decimal; a moeda no atributo.</td></tr>
+        <tr><td><code>CdtDbtInd</code></td><td><code>CRDT</code> entrou, <code>DBIT</code> saiu. É o sinal do valor.</td></tr>
+        <tr><td><code>Sts/Cd BOOK</code></td><td>Lançamento efetivado, não pendente.</td></tr>
+        <tr><td><code>BookgDt</code></td><td>Data contábil.</td></tr>
+        <tr><td><code>.../Refs/EndToEndId</code></td><td>A referência de ponta a ponta, quando existe.</td></tr>
+        <tr><td><code>AddtlNtryInf</code></td><td>Texto livre, o que apareceria no extrato impresso.</td></tr>
+      </tbody>
+    </table></div>
+    <p>O camt.053 completo tem centenas de elementos possíveis (saldos de abertura e fechamento, dados das partes, lotes). O simulador escreve só o subconjunto que a reconciliação lê, contrato 4.8 da especificação.</p>
   </section>
 
   <section>
     <h2>Dados de partida</h2>
+    <p>As mesmas contas aparecem em todos os exemplos. Os saldos foram escolhidos para provocar casos: o Bruno tem pouco (um pagamento de R$ 120,00 é negado), a Carla tem muito (a demo do conector usa a conta dela para não esgotar o saldo no meio de centenas de pagamentos) e a Ana tem conta nos três bancos.</p>
     <div class="tabela"><table>
       <thead><tr><th>Banco</th><th>Conta</th><th>Saldo inicial</th></tr></thead>
       <tbody>
-        <tr><td>Aurora</td><td><code>ana-001</code> · <code>bruno-002</code> · <code>carla-003</code></td><td>R$ 1.500 · R$ 80 · R$ 12.000</td></tr>
-        <tr><td>Borealis</td><td><code>ana-101</code> · <code>diego-102</code></td><td>R$ 500 · R$ 3.000</td></tr>
-        <tr><td>Cerrado</td><td><code>ana-201</code> · <code>eva-202</code></td><td>R$ 200 · R$ 750</td></tr>
+        <tr><td>Aurora</td><td><code>ana-001</code> · <code>bruno-002</code> · <code>carla-003</code></td><td>R$ 1.500,00 · R$ 80,00 · R$ 12.000,00</td></tr>
+        <tr><td>Borealis</td><td><code>ana-101</code> · <code>diego-102</code></td><td>R$ 500,00 · R$ 3.000,00</td></tr>
+        <tr><td>Cerrado</td><td><code>ana-201</code> · <code>eva-202</code></td><td>R$ 200,00 · R$ 750,00</td></tr>
       </tbody>
     </table></div>
+    <p>O caos inicial de <code>cmd/bancos</code> também dá um "temperamento" a cada banco: a Aurora responde em 40 a 70 ms e não falha; o Borealis leva 120 a 200 ms e falha 5%; o Cerrado leva 300 a 500 ms, falha 10% e aceita só 5 requisições por segundo.</p>
   </section>
 
   <section>
@@ -143,25 +608,55 @@ func Assinar(segredo string, t time.Time, corpo []byte) string {
     <ul>
       <li>Tudo em memória: reiniciar o processo volta às contas iniciais. Para os exemplos, é uma vantagem.</li>
       <li>Um subconjunto de cada "família" de API. Autenticação (OAuth2, mTLS) fica de fora; está nos exercícios.</li>
-      <li>O caos é aleatório com semente, então as demos são reproduzíveis, mas não modela padrões reais como degradação gradual ou janelas de manutenção.</li>
+      <li>O caos é aleatório com semente, então as demos são reproduzíveis (a menos da ordem em que requisições concorrentes sorteiam), mas não modela padrões reais como degradação gradual ou janelas de manutenção.</li>
+      <li>O <code>PUT /admin/caos</code> substitui o caos inteiro: mandar só <code>{"taxa_erro":0.5}</code> zera a latência e as outras taxas daquele banco. Mande todos os campos que quer manter.</li>
+      <li>A Aurora não compara o corpo do pedido com o da chave já vista: a mesma chave com outro valor devolve o pagamento antigo. Uma API real (como a do exemplo 03) recusaria com 422.</li>
+      <li>No Cerrado, repetir com o mesmo NSU diz que o pedido chegou (código 94 e protocolo), mas não se foi aprovado ou recusado.</li>
+      <li>O extrato filtra pela conta, não pelo banco, e não valida nenhum dos dois: funciona porque os nomes de conta não se repetem, mas <code>/borealis/extratos/...?conta=ana-001</code> listaria pagamentos da Aurora. A tarifa aparece em qualquer extrato, até de conta inexistente.</li>
+      <li>Os webhooks são assinados com o horário da geração; os retries reaproveitam a mesma assinatura. Um retry muito atrasado (mais de 5 minutos) seria recusado pelo receptor.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Na vida real</h2>
+    <ul>
+      <li>Simular dependências externas é prática comum. Existem ferramentas prontas para isso, como servidores de mock HTTP (o WireMock é um exemplo conhecido) e proxies que injetam falhas de rede (como o Toxiproxy). Um simulador escrito à mão, como este, ganha quando você precisa de <em>comportamento</em> (saldo, deduplicação, webhooks com estado), não só de respostas gravadas.</li>
+      <li>Injetar falhas de propósito em produção, de forma controlada, é a ideia por trás da "engenharia do caos". O simulador é a versão de laboratório: mesmas perguntas ("o que acontece se o banco travar?"), sem risco.</li>
+      <li>Um simulador só vale enquanto se parece com o banco real. Quando o banco muda a API, o simulador precisa mudar junto; times costumam complementar com testes periódicos contra o sandbox real, ou testes de contrato.</li>
+      <li>Esquemas de assinatura com timestamp e HMAC, no formato <code>t=...,v1=...</code>, são usados por vários provedores de pagamento para webhooks. Os detalhes (nome do cabeçalho, janela de tempo) variam; confira a documentação de cada um.</li>
     </ul>
   </section>
 
   <section>
     <h2>Exercícios para evoluir</h2>
-    <div class="exercicio"><span class="nivel">básico</span><p>Adicione ao <code>Caos</code> uma "janela de manutenção": das 2h às 2h15 (relógio injetado), todas as requisições recebem 503 com <code>Retry-After: 900</code>.</p></div>
-    <div class="exercicio"><span class="nivel">médio</span><p>Crie um quarto banco, "Pampa", que exige OAuth2 client credentials: um <code>POST /token</code> que expira em 60 s. O adaptador do exemplo 01 precisa renovar o token sem tomar 401 em rajada.</p></div>
-    <div class="exercicio"><span class="nivel">avançado</span><p>Troque o sorteio independente por uma cadeia de Markov (saudável → degradado → fora do ar), para que as falhas venham em ondas, como na vida real. Veja como o disjuntor do exemplo 01 se comporta.</p></div>
+    <div class="exercicio"><span class="nivel">básico</span><p>Adicione ao <code>Caos</code> uma "janela de manutenção": das 2h às 2h15 (relógio injetado), todas as requisições recebem 503 com <code>Retry-After: 900</code>.</p><p><strong>Por onde começar:</strong> o relógio hoje é <code>time.Now()</code> direto. Adicione um campo <code>agora func() time.Time</code> em <code>controleDeCaos</code> (ou no <code>Servidor</code>), um novo <code>Efeito</code> e um <code>if</code> no começo de <code>sortear</code>. No <code>comCaos</code>, trate o novo efeito antes do <code>aplicar</code>. O teste injeta um relógio fixo em 2h05.</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>Crie um quarto banco, "Pampa", que exige OAuth2 client credentials: um <code>POST /token</code> que expira em 60 s. O adaptador do exemplo 01 precisa renovar o token sem tomar 401 em rajada.</p><p><strong>Por onde começar:</strong> copie o bloco do Aurora em <code>bancos.go</code>; guarde os tokens emitidos num mapa com a validade, no <code>Servidor</code>; escreva um middleware <code>comToken</code> que responde 401 sem o cabeçalho <code>Authorization: Bearer</code> válido e registre as rotas com <code>s.comCaos(Pampa, s.comToken(...))</code>. Lembre de acrescentar o Pampa no laço de <code>Novo</code> que cria os controles de caos.</p></div>
+    <div class="exercicio"><span class="nivel">avançado</span><p>Troque o sorteio independente por uma cadeia de Markov (saudável → degradado → fora do ar), para que as falhas venham em ondas, como na vida real. Veja como o disjuntor do exemplo 01 se comporta.</p><p><strong>Por onde começar:</strong> uma cadeia de Markov é só um estado atual mais uma tabela de probabilidades de passar de um estado a outro. Guarde o estado em <code>controleDeCaos</code>, sorteie a transição a cada requisição (ou a cada segundo) em <code>sortear</code> e use um <code>Caos</code> diferente por estado. Rode a demo do conector e compare quantas vezes o disjuntor abre com falhas independentes e com ondas.</p></div>
+  </section>
+
+  <section>
+    <h2>Perguntas de entrevista</h2>
+    <details><summary>Por que testar contra um simulador e não só contra o sandbox do banco?</summary><p>Porque o sandbox quase nunca deixa provocar as falhas que importam (travamento, resposta perdida, 429 em rajada), nem de forma reproduzível. Um simulador sob seu controle transforma "esperamos que o retry funcione" em um teste que prova. O sandbox continua útil para conferir que o simulador se parece com o banco real.</p></details>
+    <details><summary>Qual a diferença entre um 503 e um timeout num POST de pagamento?</summary><p>O 503 é uma resposta: o servidor diz que não executou, então repetir é seguro. O timeout é ausência de resposta: o pedido pode não ter chegado, pode estar travado ou pode ter sido executado com a resposta perdida. É uma falha ambígua; só uma chave de idempotência ou uma consulta pela referência resolve.</p></details>
+    <details><summary>Um banco responde HTTP 200 para erros. Como você integra com ele?</summary><p>Com um adaptador que lê o código de negócio no corpo e o traduz para a classificação do seu sistema (sucesso, erro definitivo, erro transitório), antes que qualquer lógica de retry ou disjuntor olhe o resultado. Sem isso, "sistema indisponível" conta como sucesso e o disjuntor nunca abre.</p></details>
+    <details><summary>Por que não guardar dinheiro em float?</summary><p>Porque float binário não representa a maioria das frações decimais: 0,10 é uma aproximação, e somas acumulam erro (0,1 + 0,2 ≠ 0,3). Use inteiros em centavos (ou um tipo decimal) e converta texto para centavos sem passar por float, como faz <code>LerDecimal</code>.</p></details>
+    <details><summary>Como funciona um token bucket e por que ele e não "N por segundo em janelas fixas"?</summary><p>O balde guarda até N fichas e ganha N por segundo; cada requisição gasta uma. Ele permite rajadas curtas até N, mas segura a média. Numa janela fixa, um cliente pode mandar N no fim de um segundo e N no começo do próximo, o dobro do limite num intervalo curto; o balde não tem essa emenda.</p></details>
+    <details><summary>Para que serve o timestamp dentro da assinatura do webhook?</summary><p>Para impedir replay. Sem ele, um aviso capturado teria assinatura válida para sempre. Com o horário dentro do que é assinado, o receptor recusa avisos fora de uma janela (5 minutos aqui), e o atacante não consegue atualizar o horário sem o segredo.</p></details>
+    <details><summary>Webhooks chegam duplicados e fora de ordem. O que o receptor precisa ter?</summary><p>Verificação da assinatura, deduplicação pelo id do evento (uma inbox de ids já processados) e uma versão por entidade para descartar eventos velhos. Com isso, aplicar o mesmo aviso duas vezes, ou um aviso antigo depois do novo, não muda o resultado.</p></details>
+    <details><summary>Se todo o resto é idempotente, por que o banco manda uma tarifa no extrato?</summary><p>Porque no mundo real o banco faz coisas por conta própria: tarifas, estornos, créditos. Nenhum mecanismo do lado do cliente as vê acontecer. Só comparando com o extrato (reconciliação) elas aparecem, e o simulador inclui uma para que o exemplo 07 tenha o que explicar.</p></details>
   </section>
 
   <section>
     <h2>Rodando</h2>
+    <p>Cada linha, na ordem: sobe os bancos; lê um saldo na Aurora; mostra o Cerrado devolvendo erro com HTTP 200; liga 30% de respostas perdidas no Borealis (e zera o resto do caos dele); pede o extrato camt.053 da Ana; roda os testes.</p>
     <pre class="saida">go run ./00-bancos-simulados/cmd/bancos -porta 8081
 curl localhost:8081/aurora/v1/contas/ana-001/saldo
 curl "localhost:8081/cerrado/saldo?conta=nao-existe"        # HTTP 200 com erro no corpo
 curl -X PUT localhost:8081/admin/caos/borealis -d '{"taxa_resposta_perdida":0.3}'
 curl localhost:8081/aurora/extratos/2027-01-04?conta=ana-001  # camt.053
 go test ./00-bancos-simulados/...</pre>
+    <p>Para ver a resposta perdida com os próprios olhos: depois do <code>PUT</code> acima, mande alguns <code>curl -m 2 -X POST localhost:8081/borealis/api/payments -d '{"debtorAccount":"ana-101","amount":"10.00","creditor":"loja","endToEndId":"E2E-T1"}'</code> (o <code>-m 2</code> é o timeout de 2 segundos). Alguns vão estourar o tempo. Depois, <code>curl localhost:8081/admin/pagamentos</code> mostra que todos foram executados, inclusive os que "falharam".</p>
+    <p>Para ver os webhooks, suba o receptor (06) na porta 8086 e passe <code>-webhook http://localhost:8086/webhooks</code> ao simulador.</p>
   </section>
 </main>
 </body>

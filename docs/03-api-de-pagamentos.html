@@ -15,7 +15,7 @@
     <span class="eyebrow">03 · entrada de pagamentos</span>
     <h1>API de pagamentos</h1>
     <p class="lede">A porta de entrada: recebe o pedido do app, consulta a Risk Engine, grava o pagamento e avisa o resto da plataforma. Duas técnicas carregam o exemplo: a chave de idempotência, para o cliente poder repetir sem medo, e a transactional outbox, para o pagamento e o aviso nascerem juntos.</p>
-    <div class="selos"><span class="selo java">Java 25</span><span class="selo">núcleo sem framework</span><span class="selo java">app-spring: Spring Boot 4 · JdbcClient · Kafka · Modulith</span><span class="selo aviso">app-spring não compilado no ambiente de geração</span></div>
+    <div class="selos"><span class="selo java">Java 25</span><span class="selo">núcleo sem framework</span><span class="selo java">app-spring: Spring Boot 4 · JdbcClient · Kafka · Modulith</span><span class="selo">app-spring compilado e testado no CI</span></div>
   </header>
 
   <section>
@@ -23,32 +23,110 @@
     <div class="historia">
       <p><strong>A Ana toca em "pagar" no metrô.</strong> O app manda o POST, o 4G cai, o app não recebe resposta e tenta de novo, duas vezes. Sem idempotência, são três pagamentos. Com ela, o segundo e o terceiro recebem a mesma resposta do primeiro.</p>
       <p>Do lado do servidor, o pagamento foi gravado e o processo reiniciou num deploy antes de publicar o evento no Kafka. Sem outbox, o pagamento existe e ninguém vai enviá-lo ao banco. Com outbox, o evento foi gravado na mesma transação e sai assim que o processo volta.</p>
+      <p>Minutos depois, o banco Aurora avisa que os R$ 120,00 chegaram à loja. A API precisa marcar o pagamento como liquidado e avisar a Risk Engine de que o valor reservado pode ser solto. Esse aviso também pode chegar repetido, e a Risk Engine pode estar fora do ar bem nessa hora.</p>
     </div>
   </section>
 
   <section>
+    <h2>Antes de começar</h2>
+    <p>Esta página usa termos do domínio de pagamentos, de sistemas distribuídos, do Java e do Spring. Se algum for novo, ele está nas tabelas abaixo. A coluna "Onde aparece" diz em que parte do exemplo procurar.</p>
+    <h3>Domínio e técnica</h3>
+    <div class="tabela"><table>
+      <thead><tr><th>Termo</th><th>O que é e que problema resolve</th><th>Onde aparece</th></tr></thead>
+      <tbody>
+        <tr><td>API de pagamentos</td><td>A porta de entrada da plataforma: o app da Ana manda o pedido para cá. Ela não move dinheiro. Ela registra o pagamento, pergunta à Risk Engine se pode aprovar e avisa o resto da plataforma por eventos.</td><td>todo o exemplo</td></tr>
+        <tr><td>Risk Engine</td><td>O serviço do <a href="02-risk-engine.html">exemplo 02</a> que decide se um pagamento pode ser aprovado (saldo suficiente, limites, valor alto) e, se aprovar, reserva o valor.</td><td><code>ClienteDeRisco</code>, <code>ClienteDeRiscoHttp</code></td></tr>
+        <tr><td>Reserva de saldo</td><td>Um "bloqueio" que a Risk Engine anota ao aprovar: até o pagamento terminar, aqueles R$ 120,00 já não contam como disponíveis. Sem ela, dois pagamentos simultâneos poderiam gastar o mesmo dinheiro. Tem que ser <strong>encerrada</strong> no fim, senão o valor fica bloqueado para sempre.</td><td><code>idReservaNoRisco</code>, <code>EncerradorDeReserva</code></td></tr>
+        <tr><td>Liquidação</td><td>O momento em que o dinheiro efetivamente mudou de conta no banco. Antes disso o pagamento está "a caminho"; depois, é definitivo. O contrário é a <strong>rejeição</strong>: o banco recusou (conta de destino encerrada, por exemplo).</td><td>status <code>LIQUIDADO</code> e <code>REJEITADO</code></td></tr>
+        <tr><td>EndToEndId (<code>referencia</code>)</td><td>Um identificador único do pagamento que viaja com ele por todos os sistemas, inclusive os do banco. É por ele que o aviso do banco, dias depois, encontra o pagamento certo. Aqui tem a forma <code>E2E</code> + 16 caracteres.</td><td>coluna <code>referencia</code> (única), <code>porReferencia</code></td></tr>
+        <tr><td>Idempotência</td><td>Fazer a mesma operação duas vezes tem o mesmo efeito que fazer uma. Em rede, o cliente nunca sabe se um pedido sem resposta foi executado, então ele repete. Sem idempotência, cada repetição é um pagamento a mais.</td><td><code>CriarPagamento</code>, <code>RegistrarResultadoDoBanco</code></td></tr>
+        <tr><td>Idempotency-Key</td><td>Um cabeçalho HTTP com um valor único que o <strong>cliente</strong> gera antes do primeiro envio e repete em todas as tentativas do mesmo pedido. O servidor guarda a chave com a resposta; ao ver a chave de novo, devolve a resposta guardada em vez de executar outra vez.</td><td>tabela <code>chave_idempotencia</code></td></tr>
+        <tr><td>Hash do pedido</td><td>Uma "impressão digital" do corpo (SHA-256 de banco, conta, valor e destino), guardada junto da chave. Serve para detectar um cliente que reaproveitou a chave para outro pedido: isso é erro dele (422), não uma repetição.</td><td><code>CriarPagamento.hash</code></td></tr>
+        <tr><td>Status 409, 422, 503</td><td>409 Conflict: "esta chave ainda está sendo processada, tente daqui a pouco" (ou, no aviso do banco, "isso contradiz o que já sei"). 422 Unprocessable Content: "o pedido não faz sentido". 503 Service Unavailable com <code>Retry-After</code>: "falhei por um motivo passageiro, repita em 5 segundos".</td><td>controller, contratos 4.3 e 4.6.1</td></tr>
+        <tr><td>Transação (commit, rollback)</td><td>Um grupo de escritas no banco de dados que vale inteiro ou não vale nada. <strong>Commit</strong> confirma todas juntas; <strong>rollback</strong> desfaz todas. Só vale dentro de um único banco de dados: não existe transação comum entre o Postgres e o Kafka.</td><td><code>UnidadeDeTrabalho</code>, <code>TransactionTemplate</code></td></tr>
+        <tr><td>Escrita dupla (dual write)</td><td>Gravar num sistema e depois publicar em outro, como dois passos independentes. Se o processo cair entre os dois, o primeiro aconteceu e o segundo não, e ninguém percebe.</td><td><code>CriarPagamentoIngenuo</code></td></tr>
+        <tr><td>Transactional outbox</td><td>A correção da escrita dupla: o evento é gravado numa tabela (<code>outbox</code>) do <strong>mesmo</strong> banco e na <strong>mesma</strong> transação do pagamento. Ou os dois existem, ou nenhum. Publicar no broker fica para depois.</td><td>tabela <code>outbox</code>, <code>Outbox</code></td></tr>
+        <tr><td>Relay</td><td>O processo que lê a outbox de tempos em tempos, publica os eventos pendentes no broker e os marca como publicados.</td><td><code>RelayDoOutbox</code></td></tr>
+        <tr><td>Evento</td><td>Um registro de algo que já aconteceu (<code>PagamentoAprovado</code>, <code>PagamentoLiquidado</code>), publicado para quem tiver interesse: a saga, o ledger, notificações. Quem publica não sabe quem consome.</td><td><code>Evento</code>, contrato 4.4</td></tr>
+        <tr><td>Broker, Kafka, Redpanda</td><td>O broker guarda e distribui eventos. Kafka é o mais conhecido; o Redpanda fala o mesmo protocolo e é o que o <code>docker-compose.yml</code> sobe. Um tópico é dividido em <strong>partições</strong>; a ordem só é garantida dentro de uma partição, e mensagens com a mesma <strong>chave</strong> vão sempre para a mesma partição.</td><td><code>PublicadorKafka</code>, tópico <code>pagamentos.eventos</code></td></tr>
+        <tr><td>"Pelo menos uma vez"</td><td>A garantia de entrega que dá para ter de verdade: a mensagem chega, talvez repetida. Com consumidores idempotentes (que descartam repetições pelo id do evento), o efeito final é de uma vez só.</td><td>relay, e o receptor 06 chamando esta API</td></tr>
+        <tr><td>Máquina de estados</td><td>A lista fechada de estados do pagamento e de quais mudanças são permitidas. Impede, por exemplo, que um pagamento rejeitado vire liquidado.</td><td><code>Pagamento</code></td></tr>
+        <tr><td>Controle otimista (versão)</td><td>Cada linha tem um número de versão. Quem grava diz "atualize só se a versão ainda for a que eu li". Se outra operação gravou no meio, nada muda e quem perdeu relê. Chama-se otimista porque não trava nada na leitura: aposta que o conflito é raro.</td><td>coluna <code>versao</code>, <code>ConflitoDeVersao</code></td></tr>
+        <tr><td>Problem Details (RFC 9457)</td><td>Um formato padrão de erro HTTP em JSON, com <code>type</code> (uma URI estável que identifica o tipo do erro), <code>title</code>, <code>status</code> e <code>detail</code>. O cliente decide o que fazer pelo <code>type</code>, não pelo texto.</td><td><code>PagamentoController.problema</code></td></tr>
+        <tr><td>Webhook, receptor</td><td>O banco chama uma URL da plataforma para avisar que algo mudou. Quem recebe é o <a href="06-receptor-de-webhooks.html">exemplo 06</a>, que confere a assinatura, descarta repetições e repassa os resultados finais para esta API.</td><td><code>POST /v1/pagamentos/resultados</code></td></tr>
+        <tr><td>DLQ (dead letter queue)</td><td>A "fila de mensagens mortas": para onde o receptor manda o aviso que não conseguiu entregar, para uma pessoa investigar. Um 404 ou 409 desta API vai direto para lá.</td><td>exemplo 06</td></tr>
+        <tr><td>Núcleo e adaptadores (Ports &amp; Adapters)</td><td>O núcleo (<code>nucleo/</code>) tem toda a regra e só usa o JDK; ele define interfaces (portas) para o que precisa de fora. Os adaptadores implementam essas portas com uma tecnologia: memória na demo, JDBC, HTTP e Kafka no <code>app-spring/</code>. Trocar o framework não mexe na regra.</td><td><code>Portas.java</code>, <code>EmMemoria</code>, <code>app-spring</code></td></tr>
+      </tbody>
+    </table></div>
+    <h3>Recursos do Java</h3>
+    <div class="tabela"><table>
+      <thead><tr><th>Recurso</th><th>O que é</th><th>Onde aparece</th></tr></thead>
+      <tbody>
+        <tr><td><code>record</code></td><td>Uma classe imutável em uma linha: o Java gera construtor, leitores (<code>pedido.banco()</code>), <code>equals</code>, <code>hashCode</code> e <code>toString</code>. O <code>equals</code> por valor é o que deixa o teste comparar duas respostas; o <code>toString</code> é o <code>Aplicado[pagamentoId=..., status=...]</code> da saída da demo.</td><td><code>Modelos</code>, <code>Resultado</code>, adaptadores JDBC</td></tr>
+        <tr><td><code>sealed interface</code></td><td>Uma interface que só aceita as implementações listadas. O compilador conhece todos os casos, e um <code>switch</code> sobre ela não precisa de <code>default</code>: esquecer um caso vira erro de compilação.</td><td><code>DecisaoDeRisco</code>, <code>Situacao</code>, <code>Resultado</code></td></tr>
+        <tr><td><code>switch</code> com padrões</td><td><code>case Situacao.Concluida c -&gt;</code> testa o tipo e já dá nome à variável. Como expressão, cada ramo devolve um valor com <code>yield</code>.</td><td><code>CriarPagamento</code>, controller</td></tr>
+        <tr><td>Virtual threads</td><td>Threads leves (Java 21+): bloquear esperando a rede quase não custa nada, então dá para escrever código síncrono e simples mesmo com muitos pedidos simultâneos.</td><td>demo, cenário 3; Tomcat do app-spring</td></tr>
+        <tr><td><code>volatile</code>, <code>ThreadLocal</code></td><td><code>volatile</code>: uma escrita fica visível para as outras threads na hora. <code>ThreadLocal</code>: cada thread tem a sua cópia da variável (a pilha de "como desfazer" da transação em memória).</td><td><code>EmMemoria</code>, demo</td></tr>
+      </tbody>
+    </table></div>
+    <h3>As peças do Spring</h3>
+    <p>O Spring é o framework Java mais usado para serviços web. O Spring Boot é a camada que configura tudo sozinha a partir do que está no classpath e do <code>application.yml</code>. Aqui ele só aparece no módulo <code>app-spring</code>, e só para implementar as portas do núcleo.</p>
+    <div class="tabela"><table>
+      <thead><tr><th>Peça</th><th>O que é e que problema resolve</th><th>Onde aparece</th></tr></thead>
+      <tbody>
+        <tr><td>Bean, <code>@Configuration</code>, <code>@Bean</code></td><td>Um bean é um objeto que o Spring cria e guarda. Cada método <code>@Bean</code> de uma classe <code>@Configuration</code> diz como criar um; os parâmetros do método são outros beans, que o Spring encontra pelo tipo e passa (injeção de dependência). Troca o <code>new</code> espalhado por um lugar só de montagem.</td><td><code>Composicao</code></td></tr>
+        <tr><td><code>@RestController</code>, <code>@PostMapping</code></td><td>Marcam uma classe cujos métodos respondem HTTP e ligam cada método a um verbo e caminho. <code>@RequestBody</code> converte o JSON num record; <code>@RequestHeader</code> lê um cabeçalho; <code>ResponseEntity</code> escolhe status, cabeçalhos e corpo.</td><td><code>PagamentoController</code></td></tr>
+        <tr><td><code>JdbcClient</code></td><td>Uma fachada do Spring sobre o JDBC: você escreve o SQL com parâmetros nomeados (<code>:id</code>), passa os valores com <code>.param</code> e termina com <code>.update()</code> ou <code>.query(...)</code>. Ele pega a conexão, entra na transação aberta e traduz erros do banco em exceções como <code>DuplicateKeyException</code>. Sem ORM: o SQL fica à vista.</td><td><code>Jdbc.java</code></td></tr>
+        <tr><td><code>TransactionTemplate</code></td><td>Abre uma transação, roda um bloco de código e faz commit; se o bloco lançar exceção, faz rollback. Todo acesso pelo <code>JdbcClient</code> dentro do bloco, na mesma thread, usa a mesma conexão. É a versão programática do <code>@Transactional</code>, que aqui não serve porque o caso de uso está no núcleo, sem Spring.</td><td><code>Jdbc.Transacao</code></td></tr>
+        <tr><td><code>RestClient</code></td><td>O cliente HTTP síncrono do Spring (6.1+). <code>post().uri(...).body(...).retrieve().body(Tipo.class)</code> envia JSON e converte a resposta. Por padrão, 4xx e 5xx viram exceção; <code>onStatus</code> muda isso para os status escolhidos. O timeout (500 ms) fica na fábrica de conexões.</td><td><code>ClienteDeRiscoHttp</code>, <code>Composicao</code></td></tr>
+        <tr><td><code>KafkaTemplate</code></td><td>O produtor de mensagens do Spring para o Kafka. <code>send(topico, chave, valor)</code> é assíncrono e devolve um futuro; o <code>.get(5, SECONDS)</code> espera o broker confirmar, para o relay só marcar como publicado o que chegou.</td><td><code>PublicadorKafka</code> (perfil <code>kafka</code>)</td></tr>
+        <tr><td><code>@Scheduled(fixedDelay)</code></td><td>Faz o Spring chamar um método de tempos em tempos (precisa de <code>@EnableScheduling</code>). <code>fixedDelay</code> conta o intervalo a partir do <strong>fim</strong> do ciclo anterior, então dois ciclos do relay nunca rodam ao mesmo tempo. (<code>fixedRate</code> contaria do início.)</td><td><code>AgendadorDoRelay</code></td></tr>
+        <tr><td><code>ProblemDetail</code></td><td>A classe do Spring que representa um erro no formato Problem Details (RFC 9457); devolvida pelo controller, vira o JSON padrão.</td><td><code>PagamentoController.problema</code></td></tr>
+        <tr><td><code>@Profile</code>, <code>@Value</code>, <code>application.yml</code></td><td>O <code>application.yml</code> guarda a configuração; <code>@Value("${...}")</code> lê uma propriedade. Um perfil (<code>postgres</code>, <code>kafka</code>) liga blocos de configuração e beans marcados com <code>@Profile</code>: sem o perfil <code>kafka</code>, os eventos vão para o log.</td><td><code>Composicao</code>, <code>application.yml</code></td></tr>
+        <tr><td>Spring Modulith</td><td>Uma biblioteca que trata cada subpacote da aplicação como um módulo e, num teste, verifica que não há ciclos entre eles nem acesso ao interior de outro módulo. Evita que o código vire uma bola de dependências sem ninguém perceber.</td><td><code>PagamentosSpringTest.modulosSemCiclos</code></td></tr>
+        <tr><td><code>@SpringBootTest</code>, <code>MockRestServiceServer</code></td><td>O primeiro sobe a aplicação inteira num teste (aqui com H2, um banco em memória que imita o Postgres). O segundo intercepta as chamadas de um <code>RestClient</code> e devolve respostas roteirizadas, sem servidor de verdade.</td><td>testes do <code>app-spring</code></td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <section>
     <h2>Onde fica</h2>
+    <p>O diagrama mostra as peças de dentro da API e os serviços com que ela conversa. Repare em duas coisas: as três tabelas estão no mesmo banco de dados, e nenhuma seta sai de dentro de uma transação para a rede. A Risk Engine é chamada antes de gravar (ao criar) ou depois do commit (ao encerrar a reserva).</p>
     <figure>
       <pre class="mermaid">
 flowchart LR
-  app(["app"]) -->|POST + Idempotency-Key| ctrl
+  app(["app da Ana"]) -->|"POST /v1/pagamentos + Idempotency-Key"| ctrl
+  wh["06 Receptor de webhooks"] -->|"POST /v1/pagamentos/resultados"| ctrl
   subgraph api["API de pagamentos"]
     ctrl["controller<br/>Problem Details"] --> uc["CriarPagamento<br/>núcleo, sem Spring"]
+    ctrl --> reg["RegistrarResultadoDoBanco<br/>núcleo, sem Spring"]
     uc --> idem[("chave_idempotencia")]
     uc --> pg[("pagamento")]
     uc --> ob[("outbox")]
+    reg --> pg
+    reg --> ob
     relay["RelayDoOutbox<br/>@Scheduled"] --> ob
   end
-  uc -->|antes da transação| risk["02 Risk Engine"]
-  relay -->|pelo menos uma vez| kafka[("Redpanda")]
+  uc -->|"1. decidir, antes da transação"| risk["02 Risk Engine"]
+  reg -->|"2. encerrar reserva, depois do commit"| risk
+  relay -->|pelo menos uma vez| kafka[("Redpanda / Kafka")]
   kafka --> saga["04 Saga"]
       </pre>
-      <figcaption>As três tabelas ficam no mesmo banco de dados, e é isso que permite gravar as três numa transação só.</figcaption>
+      <figcaption>As três tabelas ficam no mesmo banco de dados, e é isso que permite gravar pagamento, evento e resposta da chave numa transação só. As chamadas à Risk Engine ficam sempre fora da transação.</figcaption>
     </figure>
+    <p>Como ler:</p>
+    <ol>
+      <li><strong>Duas entradas.</strong> O app da Ana cria pagamentos; o receptor de webhooks (06) avisa como eles terminaram. As duas chegam pelo mesmo controller, que só traduz HTTP para chamadas do núcleo e resultados do núcleo para HTTP.</li>
+      <li><strong>Dois casos de uso no núcleo.</strong> <code>CriarPagamento</code> e <code>RegistrarResultadoDoBanco</code> não importam nada do Spring. Eles só conhecem as portas; o <code>app-spring</code> entrega implementações com SQL, HTTP e Kafka.</li>
+      <li><strong>Três tabelas, um banco.</strong> <code>chave_idempotencia</code> lembra cada tentativa do cliente; <code>pagamento</code> guarda o pagamento e sua versão; <code>outbox</code> guarda os eventos a publicar. Como estão juntas, uma transação cobre as três.</li>
+      <li><strong>A Risk Engine fica de fora da transação.</strong> A seta 1 acontece antes de abrir a transação: uma chamada de rede lenta com a transação aberta seguraria travas e conexões do banco. A seta 2 acontece depois do commit: se viesse antes e o commit falhasse, a reserva estaria solta com o pagamento ainda aprovado.</li>
+      <li><strong>O relay é um processo à parte.</strong> Ele lê a outbox a cada 500 ms e publica no broker. Se o broker estiver fora, os eventos esperam na tabela. A saga (04) consome <code>PagamentoAprovado</code> e move o dinheiro.</li>
+    </ol>
   </section>
 
   <section>
     <h2>Idempotência: os quatro destinos de uma chave</h2>
+    <p>O app da Ana gera uma chave (por exemplo, um UUID) <strong>antes</strong> de mandar o primeiro POST e reusa a mesma chave em todas as repetições daquele pagamento. O servidor guarda cada chave numa tabela, e a vida dela é uma pequena máquina de estados. O diagrama mostra essa vida; observe que a chave só chega a "concluída" junto com o pagamento, e que uma falha antes disso a devolve ao começo.</p>
     <figure>
       <pre class="mermaid">
 stateDiagram-v2
@@ -56,12 +134,26 @@ stateDiagram-v2
   EmAndamento --> Concluida: transação do pagamento commitou (resposta guardada junto)
   EmAndamento --> [*]: falhou antes de ter efeito (chave liberada)
   EmAndamento --> EmAndamento: outro pedido com a mesma chave recebe 409
-  EmAndamento --> Abandonada: passou o prazo sem concluir (o processo morreu)
+  EmAndamento --> Abandonada: passou o prazo de 30 s sem concluir (o processo morreu)
   Abandonada --> EmAndamento: próximo pedido assume a chave
   Concluida --> Concluida: repetição recebe a resposta guardada
+  note right of Concluida
+    Em qualquer estado, a mesma chave
+    com outro corpo recebe 422
+  end note
       </pre>
       <figcaption>O hash do pedido vai junto da chave. A mesma chave com outro corpo é 422: é erro do cliente, não repetição.</figcaption>
     </figure>
+    <p>Passo a passo:</p>
+    <ol>
+      <li><strong>Início: o INSERT da chave.</strong> O primeiro pedido tenta inserir a chave na tabela <code>chave_idempotencia</code>, onde ela é a chave primária. O banco garante que, de dez INSERTs simultâneos da mesma chave, só um dá certo. É esse vencedor que processa o pagamento.</li>
+      <li><strong>Em andamento → 409.</strong> Quem perde o INSERT lê a linha: se ainda não há resposta, recebe 409 ("ainda em processamento"). O app espera um pouco e repete. Sem esse estado, dois pedidos simultâneos processariam os dois.</li>
+      <li><strong>Em andamento → concluída.</strong> A resposta (201, id, status) é gravada na linha da chave <strong>na mesma transação</strong> do pagamento e do evento. Se a resposta fosse gravada depois, uma queda entre os dois deixaria um pagamento criado com a chave ainda "em andamento".</li>
+      <li><strong>Concluída → concluída.</strong> Toda repetição, segundos ou horas depois, recebe a resposta guardada e nada mais é executado.</li>
+      <li><strong>Em andamento → liberada.</strong> Se algo falhar antes do commit (a Risk Engine não responde, o banco recusa o INSERT), a transação não gravou nada e a chave é apagada. O app pode repetir, e a repetição começa do zero.</li>
+      <li><strong>Abandonada → assumida.</strong> Se o processo morrer no meio (um deploy, por exemplo), ninguém libera a chave. Depois de 30 s sem conclusão, o próximo pedido com essa chave a assume com um UPDATE condicional (só um consegue) e processa de novo.</li>
+    </ol>
+    <p>A porta que o núcleo usa para tudo isso é pequena. Procure no trecho os quatro casos de <code>Situacao</code>, que correspondem aos destinos acima (<code>CorpoDiferente</code> é o 422), e o <code>liberar</code>, que é a seta de volta ao começo.</p>
     <div class="bloco"><span class="rotulo">aplicacao/Portas.java</span><pre class="codigo" data-regiao="03-api-de-pagamentos/nucleo/src/main/java/exemplos/pagamentos/aplicacao/Portas.java#porta-idempotencia">/**
  * Guarda as chaves de idempotência. O ciclo de uma chave:
  * &lt;pre&gt;  (não existe) ──iniciar──▶ EM_ANDAMENTO ──concluir──▶ CONCLUIDA(resposta)&lt;/pre&gt;
@@ -70,6 +162,10 @@ stateDiagram-v2
  * outro pagamento achando que é a do seu.
  */
 public interface ArmazemDeIdempotencia {
+    /**
+     * O que {@code iniciar} encontrou. {@code sealed}: só estes quatro records existem, e o
+     * {@code switch} de CriarPagamento trata todos sem {@code default}.
+     */
     sealed interface Situacao {
         record Nova() implements Situacao {}
         record EmAndamento() implements Situacao {}
@@ -80,6 +176,7 @@ public interface ArmazemDeIdempotencia {
     /** Tenta registrar a chave como em andamento. Tem que ser atômico (INSERT com chave única). */
     Situacao iniciar(String chave, String hashDoPedido);
 
+    /** Guarda a resposta junto da chave. Chamado dentro da transação do pagamento, para os dois nascerem juntos. */
     void concluir(String chave, Resposta resposta);
 
     /** Desfaz o "em andamento" quando a operação falhou antes de ter efeito, para permitir nova tentativa. */
@@ -89,6 +186,13 @@ public interface ArmazemDeIdempotencia {
 
   <section>
     <h2>O caso de uso inteiro</h2>
+    <p>À esquerda, a versão ingênua: gera um id aleatório, grava o pagamento (commit) e só então publica o evento. Procure os comentários <code>1. grava</code> e <code>2. publica</code>: o espaço entre as duas linhas é a janela em que uma queda perde o evento. À direita, a versão com as técnicas. Leia-a nesta ordem:</p>
+    <ol>
+      <li>o <code>switch</code> sobre <code>idempotencia.iniciar</code>: repetição, 409 ou 422 voltam antes de qualquer trabalho;</li>
+      <li>o id derivado da chave (<code>hash(chaveDeIdempotencia)</code>) e a chamada à Risk Engine, ainda fora da transação;</li>
+      <li>o bloco <code>transacao.executar</code>: INSERT do pagamento, evento na outbox e conclusão da chave, juntos;</li>
+      <li>o <code>catch</code>, que libera a chave quando nada foi gravado.</li>
+    </ol>
     <div class="codigo-par">
       <div class="bloco"><span class="rotulo antes">antes: CriarPagamentoIngenuo.java</span><pre class="codigo" data-regiao="03-api-de-pagamentos/nucleo/src/main/java/exemplos/pagamentos/aplicacao/CriarPagamentoIngenuo.java#ingenuo">/**
  * A versão "antes", com os dois defeitos mais comuns em APIs de pagamento:
@@ -105,7 +209,10 @@ public final class CriarPagamentoIngenuo {
     private final RepositorioDePagamentos repositorio;
     private final Publicador publicador;
     private final Clock relogio;
-    /** Para a demo: simula o processo morrendo entre o INSERT e o publish. */
+    /**
+     * Para a demo: simula o processo morrendo entre o INSERT e o publish. {@code volatile}: a
+     * escrita feita por uma thread fica visível para as outras na hora, sem cache.
+     */
     public volatile boolean cairDepoisDeGravar;
 
     public CriarPagamentoIngenuo(RepositorioDePagamentos repositorio, Publicador publicador, Clock relogio) {
@@ -114,17 +221,21 @@ public final class CriarPagamentoIngenuo {
         this.relogio = relogio;
     }
 
+    /** Cria, grava e publica. Sem chave: duas chamadas iguais são dois pagamentos. */
     public Resposta executar(PedidoDePagamento pedido) {
-        String id = "pg-" + UUID.randomUUID().toString().substring(0, 8);
+        String id = "pg-" + UUID.randomUUID().toString().substring(0, 8); // id aleatório: cada repetição ganha um novo
         var p = new Pagamento(id, pedido.banco(), pedido.conta(), pedido.valorCentavos(), pedido.destino(), "E2E" + id, relogio.instant());
-        p.aprovar(null);
-        repositorio.inserir(p);                                  // 1. grava (commit)
-        if (cairDepoisDeGravar) throw new IllegalStateException("processo caiu");
+        p.aprovar(null);                                         // nem pergunta à Risk Engine: não é o foco aqui
+        repositorio.inserir(p);                                  // 1. grava (commit): o pagamento já existe
+        if (cairDepoisDeGravar) throw new IllegalStateException("processo caiu"); // a janela da escrita dupla
         publicador.publicar(new Evento("PagamentoAprovado:" + id, "PagamentoAprovado", id, Map.of(), relogio.instant())); // 2. publica
         return new Resposta(201, id, p.status().name(), null);
     }
 }</pre></div>
-      <div class="bloco"><span class="rotulo depois">depois: CriarPagamento.java</span><pre class="codigo" data-regiao="03-api-de-pagamentos/nucleo/src/main/java/exemplos/pagamentos/aplicacao/CriarPagamento.java#criar-pagamento">public Resposta executar(String chaveDeIdempotencia, PedidoDePagamento pedido) {
+      <div class="bloco"><span class="rotulo depois">depois: CriarPagamento.java</span><pre class="codigo" data-regiao="03-api-de-pagamentos/nucleo/src/main/java/exemplos/pagamentos/aplicacao/CriarPagamento.java#criar-pagamento">// Devolve sempre uma Resposta (201, 400, 409, 422). Só lança exceção quando algo falhou de
+// verdade (Risk Engine fora, banco de dados fora): no app-spring, o Spring responde 500.
+// O switch abaixo é "switch com padrões": cada case testa o tipo e já dá nome à variável.
+public Resposta executar(String chaveDeIdempotencia, PedidoDePagamento pedido) {
     if (chaveDeIdempotencia == null || chaveDeIdempotencia.isBlank()) {
         return new Resposta(400, null, null, "cabeçalho Idempotency-Key é obrigatório");
     }
@@ -138,12 +249,14 @@ public final class CriarPagamentoIngenuo {
         // O id é derivado da chave: se esta execução morrer no meio e o cliente repetir,
         // a nova execução pede à Risk Engine a decisão da MESMA transação, e a Risk Engine
         // (que também é idempotente) devolve a mesma reserva em vez de criar outra.
-        String id = "pg-" + hash(chaveDeIdempotencia).substring(0, 16);
+        String id = "pg-" + hash(chaveDeIdempotencia).substring(0, 16); // 16 hexa = 64 bits: colisão improvável
         DecisaoDeRisco decisao = risco.decidir(id, pedido.banco(), pedido.conta(), pedido.valorCentavos(), pedido.destino());
 
+        // Daqui para baixo, só escritas locais: nenhuma chamada de rede segura a transação aberta.
         return transacao.executar(() -&gt; {
             var p = new Pagamento(id, pedido.banco(), pedido.conta(), pedido.valorCentavos(), pedido.destino(),
-                    "E2E" + id.substring(3).toUpperCase(), relogio.instant());
+                    "E2E" + id.substring(3).toUpperCase(), relogio.instant()); // EndToEndId: viaja até o banco e volta no webhook
+            // switch como expressão sobre um tipo sealed: sem default, e yield devolve o valor de cada ramo.
             String tipoDeEvento = switch (decisao) {
                 case DecisaoDeRisco.Aprovada a -&gt; { p.aprovar(a.idReserva()); yield "PagamentoAprovado"; }
                 case DecisaoDeRisco.Negada n -&gt; { p.negar(n.motivo()); yield "PagamentoNegado"; }
@@ -156,14 +269,50 @@ public final class CriarPagamentoIngenuo {
             return resposta;
         });
     } catch (RuntimeException e) {
+        // Nada foi gravado aqui: liberar a chave deixa o cliente tentar de novo. Se a Risk Engine
+        // chegou a reservar e o cliente nunca repetir, a reserva fica aberta (limite do exemplo).
         idempotencia.liberar(chaveDeIdempotencia); // nada foi gravado: o cliente pode tentar de novo
         throw e;
     }
 }</pre></div>
     </div>
+    <p>Por que o id vem da chave? Imagine o processo morrendo depois de a Risk Engine aprovar e antes do commit. A Risk Engine já reservou R$ 120,00. O app repete; se o id fosse aleatório, a nova execução pediria outra decisão, com outro id, e a Risk Engine reservaria mais R$ 120,00. Com o id derivado da chave, a repetição pergunta sobre a <strong>mesma</strong> transação, e a Risk Engine, que também é idempotente, devolve a mesma reserva.</p>
+    <h3>Antes e depois de uma queda</h3>
+    <p>O diagrama compara os dois códigos no cenário do caso de uso: o processo cai logo depois de gravar o pagamento. Siga cada lado de cima para baixo e compare o que sobra no fim.</p>
+    <figure>
+      <pre class="mermaid">
+flowchart TB
+  subgraph antes["Antes: escrita dupla"]
+    direction TB
+    a1["INSERT pagamento + COMMIT"] --> a2["o processo cai"]
+    a2 -.->|nunca acontece| a3["publicar PagamentoAprovado"]
+    a2 --> a4["pagamento existe, evento não existe<br/>a saga nunca envia ao banco"]
+  end
+  subgraph depois["Depois: transactional outbox"]
+    direction TB
+    d1["BEGIN"] --> d2["INSERT pagamento<br/>INSERT outbox<br/>UPDATE chave concluída"]
+    d2 --> d3["COMMIT"]
+    d3 --> d4["o processo cai"]
+    d4 --> d5["o processo volta"]
+    d5 --> d6["relay lê a outbox e publica"]
+    d6 --> d7["pagamento e evento existem<br/>a saga envia ao banco"]
+  end
+      </pre>
+      <figcaption>Na escrita dupla, a queda cai entre dois sistemas. Na outbox, as duas escritas estão no mesmo banco e na mesma transação; a publicação vira trabalho pendente, que ninguém esquece.</figcaption>
+    </figure>
+    <p>Como ler:</p>
+    <ol>
+      <li><strong>Antes.</strong> O commit confirma o pagamento sozinho. A queda acontece com o evento ainda na memória do processo, que some com ele. A seta tracejada é o passo que nunca roda. Resultado: R$ 120,00 aprovados e reservados que nenhum serviço vai enviar ao banco (cenário 4 da demo: "1 pagamento no banco, 0 evento no broker").</li>
+      <li><strong>Depois.</strong> Pagamento, evento e resposta da chave entram na mesma transação. Se a queda viesse antes do COMMIT, o banco desfaria os três; vindo depois, os três estão gravados. Não existe meio-termo.</li>
+      <li><strong>A volta.</strong> Quando o processo sobe, o relay encontra o evento com <code>publicado_em</code> vazio e o publica. A publicação atrasou alguns segundos, mas aconteceu.</li>
+      <li><strong>E se a queda for depois de publicar e antes de marcar?</strong> O relay publica de novo na volta. Por isso a garantia é "pelo menos uma vez", e o consumidor descarta a repetição pelo <code>id</code> do evento.</li>
+    </ol>
+    <h3>A sequência completa</h3>
+    <p>Agora o caminho feliz no tempo, com uma repetição do app no meio. Cada coluna é um participante; setas cheias são chamadas e tracejadas, respostas. Observe onde fica a chamada à Risk Engine (antes da transação) e que o relay roda num laço próprio, sem relação com o pedido do app.</p>
     <figure>
       <pre class="mermaid">
 sequenceDiagram
+  autonumber
   participant App
   participant API as CriarPagamento
   participant Idem as chave_idempotencia
@@ -188,6 +337,16 @@ sequenceDiagram
       </pre>
       <figcaption>Nenhuma chamada remota dentro da transação: a Risk Engine é consultada antes, e é idempotente pelo id da transação, que aqui é derivado da chave.</figcaption>
     </figure>
+    <p>Passo a passo:</p>
+    <ol>
+      <li><strong>1 e 2.</strong> O app manda o POST com a chave K1; a API insere K1 como "em andamento". Dali em diante, qualquer outro pedido com K1 recebe 409 ou a resposta guardada.</li>
+      <li><strong>3 e 4.</strong> A API pergunta à Risk Engine, com o id <code>pg-</code> + hash de K1. A Risk Engine aprova e reserva o valor. Nenhuma transação está aberta: se a Risk Engine demorar os 500 ms do timeout, nenhuma trava do banco fica presa esperando.</li>
+      <li><strong>5.</strong> Uma transação só grava o pagamento, o evento na outbox e a resposta na linha de K1. Os três nascem juntos.</li>
+      <li><strong>6.</strong> O app recebe 201. Se essa resposta se perder no 4G, o app não sabe que deu certo e repete.</li>
+      <li><strong>7 a 9.</strong> A repetição encontra K1 concluída e recebe a resposta guardada. Nada é executado de novo: nenhuma nova decisão de risco, nenhum novo pagamento.</li>
+      <li><strong>10 a 12 (o laço).</strong> Independente dos pedidos, o relay acorda a cada 500 ms, lê os eventos pendentes em ordem de <code>posicao</code>, publica cada um esperando a confirmação do broker (<code>.get()</code>) e só então grava <code>publicado_em</code>. A chave da mensagem é o id do pagamento, para os eventos de um mesmo pagamento caírem na mesma partição e chegarem em ordem.</li>
+    </ol>
+    <p>O relay inteiro cabe em poucas linhas. Procure o <code>break</code>: quando uma publicação falha, ele para e deixa o resto para o próximo ciclo, em vez de pular o evento com problema. Se pulasse, um <code>PagamentoLiquidado</code> poderia chegar ao consumidor antes do <code>PagamentoAprovado</code> do mesmo pagamento. E repare que <code>marcarPublicado</code> vem <strong>depois</strong> de <code>publicar</code>: na ordem inversa, uma queda entre as duas linhas perderia o evento.</p>
     <div class="bloco"><span class="rotulo">aplicacao/RelayDoOutbox.java</span><pre class="codigo" data-regiao="03-api-de-pagamentos/nucleo/src/main/java/exemplos/pagamentos/aplicacao/RelayDoOutbox.java#relay">/**
  * Lê a outbox e publica no broker. Roda em laço (no Spring, um {@code @Scheduled}).
  *
@@ -208,6 +367,7 @@ public final class RelayDoOutbox {
     private final Outbox outbox;
     private final Publicador publicador;
 
+    /** A outbox de onde lê e o broker para onde publica. */
     public RelayDoOutbox(Outbox outbox, Publicador publicador) {
         this.outbox = outbox;
         this.publicador = publicador;
@@ -216,12 +376,14 @@ public final class RelayDoOutbox {
     /** Publica o que estiver pendente. Devolve quantos eventos saíram. */
     public int executarUmaVez() {
         int publicados = 0;
-        for (Evento e : outbox.pendentes(100)) {
+        for (Evento e : outbox.pendentes(100)) { // lote de 100 por ciclo: o resto fica para o próximo
             try {
                 publicador.publicar(e);
             } catch (RuntimeException falha) {
                 break; // tenta de novo no próximo ciclo, a partir deste evento
             }
+            // Marca DEPOIS de publicar. Na ordem inversa, uma queda entre as duas linhas perderia o
+            // evento (marcado e nunca enviado); nesta ordem, o pior caso é enviar duas vezes.
             outbox.marcarPublicado(e.id());
             publicados++;
         }
@@ -240,7 +402,73 @@ public final class RelayDoOutbox {
     </ol>
     <p>Repetir o mesmo aviso é seguro: o status não muda, a outbox não ganha um segundo evento e encerrar uma reserva já encerrada não faz nada (a Risk Engine responde 404, que o cliente HTTP trata como feito). Um aviso que contradiz o anterior, como LIQUIDADO depois de REJEITADO, é recusado com 409: isso não se resolve repetindo, alguém precisa olhar.</p>
     <div class="nota">O pagamento vai direto de <code>APROVADO</code> para <code>LIQUIDADO</code>: ninguém marca <code>ENVIADO</code> neste exemplo, porque quem fala com o banco é a saga (<a href="04-saga-de-transferencia.html">exemplo 04</a>), e a regra de transição aceita os dois caminhos.</div>
-    <div class="bloco"><span class="rotulo">aplicacao/RegistrarResultadoDoBanco.java</span><pre class="codigo" data-regiao="03-api-de-pagamentos/nucleo/src/main/java/exemplos/pagamentos/aplicacao/RegistrarResultadoDoBanco.java#registrar-resultado">public Resultado executar(ResultadoDoBanco aviso) {
+    <h3>Os estados do pagamento</h3>
+    <p>Quem decide se um aviso "faz sentido" é a máquina de estados do <code>Pagamento</code>. O diagrama mostra todos os estados e as únicas mudanças permitidas; qualquer outra lança <code>TransicaoInvalida</code>, que o caso de uso transforma em 409. Observe que três estados não têm saída: são os finais.</p>
+    <figure>
+      <pre class="mermaid">
+stateDiagram-v2
+  [*] --> CRIADO: new Pagamento, só em memória
+  CRIADO --> APROVADO: Risk Engine aprova e reserva
+  CRIADO --> NEGADO: Risk Engine nega
+  CRIADO --> EM_REVISAO: Risk Engine pede análise
+  APROVADO --> ENVIADO: conector aceitou, ninguém marca aqui
+  APROVADO --> LIQUIDADO: aviso do banco
+  APROVADO --> REJEITADO: aviso do banco
+  ENVIADO --> LIQUIDADO: aviso do banco
+  ENVIADO --> REJEITADO: aviso do banco
+  NEGADO --> [*]
+  LIQUIDADO --> [*]
+  REJEITADO --> [*]
+      </pre>
+      <figcaption>A máquina de estados de <code>Pagamento.java</code>. Cada mudança gravada também confere a versão da linha (controle otimista).</figcaption>
+    </figure>
+    <p>Como ler:</p>
+    <ol>
+      <li><strong>CRIADO nunca é gravado.</strong> <code>CriarPagamento</code> cria o objeto e, na mesma transação, já o move conforme a decisão de risco. Na tabela, todo pagamento começa aprovado, negado ou em revisão.</li>
+      <li><strong>Só APROVADO tem reserva.</strong> NEGADO e EM_REVISAO não reservaram nada. Um aviso LIQUIDADO para um pagamento negado não tem caminho no diagrama: é conflito (409), e o receptor manda para a DLQ.</li>
+      <li><strong>O aviso do banco leva ao fim.</strong> De APROVADO (ou ENVIADO) para LIQUIDADO ou REJEITADO. O caminho direto existe porque, num banco assíncrono, o aviso de liquidação pode chegar antes de alguém registrar que o pedido foi aceito.</li>
+      <li><strong>Os finais não têm saída.</strong> LIQUIDADO depois de REJEITADO não é permitido: se o banco mandar isso, algo está muito errado, e uma pessoa precisa olhar.</li>
+      <li><strong>EM_REVISAO espera.</strong> Neste exemplo, ninguém tira o pagamento da revisão; numa plataforma real, haveria uma tela para um analista aprovar ou negar.</li>
+    </ol>
+    <h3>Uma falha e a recuperação</h3>
+    <p>O caso mais interessante é a Risk Engine fora do ar justamente quando o aviso chega. O diagrama mostra a primeira entrega, que grava o status e falha ao encerrar a reserva, e a repetição, que só termina o trabalho. Observe que a segunda entrega não abre transação nenhuma.</p>
+    <figure>
+      <pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant WH as Receptor 06
+  participant API as RegistrarResultadoDoBanco
+  participant DB as pagamento + outbox
+  participant Risk as Risk Engine
+  WH->>API: LIQUIDADO, referencia E2E97770...
+  API->>DB: lê pelo EndToEndId: APROVADO, versão 1
+  API->>DB: BEGIN, UPDATE ... WHERE versao = 1, INSERT outbox PagamentoLiquidado, COMMIT
+  API->>Risk: POST /v1/reservas/rsv-0/encerrar
+  Risk--xAPI: sem resposta, fora do ar
+  API-->>WH: 503 reserva-pendente, Retry-After 5
+  Note over WH: o receptor tenta de novo mais tarde
+  WH->>API: LIQUIDADO, a mesma referencia
+  API->>DB: lê: já LIQUIDADO, nada a gravar
+  API->>Risk: POST /v1/reservas/rsv-0/encerrar
+  Risk-->>API: 200, ou 404 se já estava encerrada
+  API-->>WH: 200, efeito ja-aplicado
+      </pre>
+      <figcaption>O status é gravado uma vez só; o encerramento da reserva é repetido até dar certo. É o cenário 7 da demo, na linha "Risk Engine fora do ar".</figcaption>
+    </figure>
+    <p>Passo a passo:</p>
+    <ol>
+      <li><strong>1 e 2.</strong> O aviso chega com o EndToEndId. A API encontra o pagamento por ele e guarda a versão que leu.</li>
+      <li><strong>3.</strong> Uma transação muda o status e grava o evento na outbox. O <code>WHERE versao = 1</code> garante que ninguém mudou o pagamento entre a leitura e a escrita; se mudou, nenhuma linha é afetada, e o caso de uso relê e tenta de novo (até 3 vezes).</li>
+      <li><strong>4 a 6.</strong> Só depois do commit a API pede à Risk Engine para encerrar a reserva. Ela não responde. O status já está certo, mas o saldo da Ana continua com R$ 120,00 bloqueados. A API responde 503: "tente de novo".</li>
+      <li><strong>7 e 8.</strong> O receptor entrega o mesmo aviso de novo. O pagamento já está LIQUIDADO: nada é gravado, e a outbox continua com um evento só.</li>
+      <li><strong>9 e 10.</strong> O caso de uso chama o encerramento de novo, agora com sucesso. Se a primeira chamada tivesse funcionado e só a resposta tivesse se perdido, a Risk Engine responderia 404 ("essa reserva não existe mais"), que o cliente trata como feito.</li>
+      <li><strong>11.</strong> 200 com <code>efeito: ja-aplicado</code>. O receptor marca o aviso como entregue.</li>
+    </ol>
+    <p>E se a Risk Engine ficar fora mais tempo do que as tentativas do receptor (5 no exemplo 06)? O aviso vai para a DLQ e a reserva fica aberta até alguém reprocessar. Esse é o primeiro exercício desta página.</p>
+    <p>No código, procure três coisas: o <code>for</code> sem condição de parada, que só sai por <code>return</code> ou depois de 3 conflitos de versão; a variável <code>jaEstava</code>, que separa o aviso novo do repetido; e o encerramento da reserva <strong>fora</strong> do <code>transacao.executar</code>, rodando nos dois casos.</p>
+    <div class="bloco"><span class="rotulo">aplicacao/RegistrarResultadoDoBanco.java</span><pre class="codigo" data-regiao="03-api-de-pagamentos/nucleo/src/main/java/exemplos/pagamentos/aplicacao/RegistrarResultadoDoBanco.java#registrar-resultado">// Nunca lança para os casos esperados: cada um vira um Resultado. Só um conflito de versão
+// que persiste depois de 3 tentativas sobe como exceção.
+public Resultado executar(ResultadoDoBanco aviso) {
     if (aviso.referencia() == null || aviso.referencia().isBlank()) {
         return new Resultado.Invalido("referencia é obrigatória");
     }
@@ -253,15 +481,16 @@ public final class RelayDoOutbox {
     if (alvo == null) {
         return new Resultado.Invalido("só LIQUIDADO e REJEITADO mudam o pagamento; recebido: " + aviso.status());
     }
-    for (int tentativa = 1; ; tentativa++) {
+    for (int tentativa = 1; ; tentativa++) { // sem condição de parada: sai por return ou throw
         Optional&lt;Pagamento&gt; lido = repositorio.porReferencia(aviso.referencia());
         if (lido.isEmpty()) {
             return new Resultado.NaoEncontrado(aviso.referencia());
         }
         Pagamento p = lido.get();
-        boolean jaEstava = p.status() == alvo;
+        boolean jaEstava = p.status() == alvo; // aviso repetido: não grava nada, só encerra a reserva de novo
         if (!jaEstava) {
             try {
+                // Só muda o objeto em memória; a máquina de estados recusa, por exemplo, LIQUIDADO depois de REJEITADO.
                 if (alvo == Status.LIQUIDADO) p.liquidar(); else p.rejeitar(aviso.motivo());
             } catch (TransicaoInvalida e) {
                 return new Resultado.Conflito(p.id(), e.getMessage());
@@ -279,7 +508,9 @@ public final class RelayDoOutbox {
         }
         // Fora da transação, e também quando o aviso é repetido: é assim que uma queda entre o
         // commit e esta chamada se resolve sozinha na próxima entrega.
-        if (p.idReservaNoRisco() != null) {
+        // Se esta chamada viesse antes do commit e a transação falhasse, a reserva estaria
+        // encerrada com o pagamento ainda APROVADO: o saldo ficaria livre para gastar de novo.
+        if (p.idReservaNoRisco() != null) { // NEGADO e EM_REVISAO não têm reserva (e aqui viram Conflito antes)
             try {
                 reservas.encerrar(p.idReservaNoRisco());
             } catch (RuntimeException e) {
@@ -290,7 +521,11 @@ public final class RelayDoOutbox {
                         : new Resultado.Aplicado(p.id(), p.status().name());
     }
 }</pre></div>
-    <div class="bloco"><span class="rotulo">PagamentosDemo.java: cenário 7</span><pre class="codigo" data-regiao="03-api-de-pagamentos/nucleo/src/main/java/exemplos/pagamentos/PagamentosDemo.java#demo-resultado">static void resultadoDoBanco() {
+    <p>Sem o <code>jaEstava</code>, a repetição tentaria mover LIQUIDADO para LIQUIDADO, a máquina de estados recusaria, e o aviso repetido viraria um 409 falso, mandado para a DLQ. Sem o encerramento também no caminho repetido, uma queda entre o commit e a chamada à Risk Engine deixaria a reserva aberta para sempre, porque a repetição acharia que não havia nada a fazer.</p>
+    <p>O cenário 7 da demo percorre todos os casos com a Risk Engine falsa de <code>EmMemoria</code>. Procure as linhas <code>risco.falharAoEncerrar = true</code> e <code>= false</code>: elas ligam e desligam a "Risk Engine fora do ar" em volta do mesmo aviso, e <code>risco.abertas()</code> conta as reservas que ainda bloqueiam saldo.</p>
+    <div class="bloco"><span class="rotulo">PagamentosDemo.java: cenário 7</span><pre class="codigo" data-regiao="03-api-de-pagamentos/nucleo/src/main/java/exemplos/pagamentos/PagamentosDemo.java#demo-resultado">// Cenário 7: o aviso do banco chega pelo receptor (06). Mostra o antes (reserva aberta), o
+// aviso aplicado, repetido, contraditório e a Risk Engine fora do ar no encerramento.
+static void resultadoDoBanco() {
     titulo("7. O banco avisa como o pagamento terminou (webhook, exemplo 06)");
     var db = new EmMemoria(RELOGIO);
     var risco = new EmMemoria.RiscoFalso(1_000_000);
@@ -325,6 +560,13 @@ public final class RelayDoOutbox {
 
   <section>
     <h2>Simulador</h2>
+    <p>O simulador reproduz os cenários 1 e 4 da demo. Os dois botões de cima ligam e desligam as técnicas (ligar ou desligar zera o estado). O placar mostra quantos pagamentos existem, quantos eventos esperam na outbox, quantos chegaram ao Kafka e, em vermelho, quantos pagamentos ninguém vai avisar. Experimente nesta ordem:</p>
+    <ol>
+      <li>Com as duas técnicas desligadas, clique em "app manda o POST" e depois duas vezes em "app repete": três pagamentos para um pedido só.</li>
+      <li>Ligue "idempotência" e repita: um pagamento, e as repetições recebem a resposta guardada.</li>
+      <li>Com a outbox desligada, clique em "processo cai depois do INSERT" e em "processo volta": o pagamento existe e o contador de "sem aviso" fica em 1 para sempre.</li>
+      <li>Ligue "outbox" e repita: o evento espera na outbox enquanto o processo está fora e o relay o publica quando ele volta.</li>
+    </ol>
     <div class="sim">
       <div class="controles">
         <div><span class="hint">Técnicas</span><div class="botoes">
@@ -351,10 +593,25 @@ public final class RelayDoOutbox {
 
   <section>
     <h2>O app-spring: só adaptadores</h2>
-    <p>O núcleo não importa nada do Spring. O módulo <code>app-spring</code> implementa as portas com <code>JdbcClient</code>, <code>TransactionTemplate</code>, <code>RestClient</code> e <code>KafkaTemplate</code>, expõe o controller e agenda o relay. O teste do Spring Modulith confere que os pacotes <code>api</code>, <code>persistencia</code>, <code>integracao</code> e <code>configuracao</code> não têm ciclos.</p>
+    <p>O núcleo não importa nada do Spring. O módulo <code>app-spring</code> implementa as portas com <code>JdbcClient</code>, <code>TransactionTemplate</code>, <code>RestClient</code> e <code>KafkaTemplate</code>, expõe o controller e agenda o relay. O teste do Spring Modulith confere que os pacotes <code>api</code>, <code>persistencia</code>, <code>integracao</code> e <code>configuracao</code> não têm ciclos. Se alguma dessas peças for nova, a tabela "As peças do Spring", no começo da página, explica cada uma.</p>
+    <p>O módulo tem poucos arquivos, um por papel:</p>
+    <div class="tabela"><table>
+      <thead><tr><th>Arquivo</th><th>Papel</th><th>Porta do núcleo que implementa</th></tr></thead>
+      <tbody>
+        <tr><td><code>PagamentosApplication</code></td><td>sobe o Spring Boot e liga o agendamento</td><td>nenhuma</td></tr>
+        <tr><td><code>api/PagamentoController</code></td><td>HTTP para o núcleo e de volta, erros em Problem Details</td><td>nenhuma: é quem chama os casos de uso</td></tr>
+        <tr><td><code>persistencia/Jdbc</code></td><td>SQL das três tabelas e a transação</td><td><code>RepositorioDePagamentos</code>, <code>ArmazemDeIdempotencia</code>, <code>Outbox</code>, <code>UnidadeDeTrabalho</code></td></tr>
+        <tr><td><code>integracao/Integracoes</code></td><td>Risk Engine por HTTP, eventos no Kafka ou no log</td><td><code>ClienteDeRisco</code>, <code>EncerradorDeReserva</code>, <code>Publicador</code></td></tr>
+        <tr><td><code>configuracao/Composicao</code></td><td>cria os beans, monta os casos de uso, agenda o relay</td><td>nenhuma: é quem liga tudo</td></tr>
+        <tr><td><code>schema.sql</code>, <code>application.yml</code></td><td>as tabelas; portas, timeouts, perfis</td><td>—</td></tr>
+      </tbody>
+    </table></div>
     <div class="nota">O CI compila e testa este módulo com <code>./mvnw -Pframeworks verify</code>: o teste sobe o contexto com H2, cria um pagamento, registra o resultado do banco pelo controller e confere a tabela e a outbox. Outro teste usa <code>MockRestServiceServer</code> para conferir que o cliente da Risk Engine trata 404 ao encerrar como feito e 503 como erro.</div>
+    <p>Os dois trechos abaixo são o SQL que sustenta as garantias. À esquerda, a idempotência: procure o <code>catch (DuplicateKeyException)</code>, que é o "perdi o INSERT, vamos ver em que estado a chave está", e o UPDATE com <code>AND iniciada_em = :antes</code>, que deixa só um pedido assumir uma chave abandonada. À direita, o controle otimista: o <code>WHERE id = :id AND versao = :versao</code> e o teste de <code>linhas == 0</code>.</p>
     <div class="codigo-par">
-      <div class="bloco"><span class="rotulo">app-spring: Jdbc.java</span><pre class="codigo" data-regiao="03-api-de-pagamentos/app-spring/src/main/java/exemplos/pagamentos/spring/persistencia/Jdbc.java#idempotencia-jdbc">public record Idempotencia(JdbcClient jdbc, Clock relogio, Duration prazoDeAndamento) implements ArmazemDeIdempotencia {
+      <div class="bloco"><span class="rotulo">app-spring: Jdbc.java</span><pre class="codigo" data-regiao="03-api-de-pagamentos/app-spring/src/main/java/exemplos/pagamentos/spring/persistencia/Jdbc.java#idempotencia-jdbc">// A tabela chave_idempotencia. iniciar roda FORA de transação (autocommit): o INSERT da chave
+// precisa ficar visível para os outros pedidos na hora, antes de a Risk Engine ser chamada.
+public record Idempotencia(JdbcClient jdbc, Clock relogio, Duration prazoDeAndamento) implements ArmazemDeIdempotencia {
     @Override
     public Situacao iniciar(String chave, String hash) {
         try {
@@ -362,12 +619,15 @@ public final class RelayDoOutbox {
             jdbc.sql("INSERT INTO chave_idempotencia (chave, hash_pedido, iniciada_em) VALUES (:c, :h, :t)")
                     .param("c", chave).param("h", hash).param("t", ts(relogio.instant())).update();
             return new Situacao.Nova();
-        } catch (DuplicateKeyException jaExiste) {
+        } catch (DuplicateKeyException jaExiste) { // outro pedido já tinha a chave: ver em que estado ela está
+            // single(): exatamente uma linha. Se o dono da chave a liberou neste meio-tempo, não há
+            // linha, single() lança exceção e o cliente recebe 500 (raro; repetir resolve).
             return jdbc.sql("SELECT * FROM chave_idempotencia WHERE chave = :c").param("c", chave)
                     .query((rs, i) -&gt; situacao(rs, chave, hash)).single();
         }
     }
 
+    /** Decide a Situacao a partir da linha lida: corpo diferente, concluída, abandonada ou em andamento. */
     private Situacao situacao(ResultSet rs, String chave, String hash) throws SQLException {
         if (!rs.getString("hash_pedido").equals(hash)) return new Situacao.CorpoDiferente();
         if (rs.getObject("status_http") != null) {
@@ -377,6 +637,8 @@ public final class RelayDoOutbox {
         Instant iniciada = rs.getObject("iniciada_em", OffsetDateTime.class).toInstant();
         if (Duration.between(iniciada, relogio.instant()).compareTo(prazoDeAndamento) &gt; 0) {
             // Abandonada (o processo que a pegou morreu): assume, se ninguém assumiu antes.
+            // O "AND iniciada_em = :antes" faz deste UPDATE um compare-and-set: de dois pedidos
+            // que chegam juntos, só um muda a linha (assumiu == 1); o outro recebe 409.
             int assumiu = jdbc.sql("UPDATE chave_idempotencia SET iniciada_em = :agora WHERE chave = :c AND iniciada_em = :antes AND status_http IS NULL")
                     .param("agora", ts(relogio.instant())).param("c", chave).param("antes", ts(iniciada)).update();
             if (assumiu == 1) return new Situacao.Nova();
@@ -397,6 +659,8 @@ public void atualizar(Pagamento p) {
     p.versaoGravada(p.versao() + 1);
 }</pre></div>
     </div>
+    <p>Sem a chave primária, a idempotência precisaria de um <code>SELECT</code> seguido de <code>INSERT</code>, e dois pedidos simultâneos passariam os dois pelo <code>SELECT</code> antes de qualquer um inserir. Sem a versão no <code>WHERE</code>, dois avisos simultâneos gravariam os dois e o último sobrescreveria o primeiro em silêncio: um LIQUIDADO e um REJEITADO chegando juntos deixariam os dois eventos na outbox e só um dos status na tabela.</p>
+    <p>Agora as saídas para a rede. À esquerda, o cliente da Risk Engine com <code>RestClient</code>: procure o <code>onStatus(s -&gt; s.value() == 404, ...)</code> com o tratador vazio, que transforma "reserva não existe" em sucesso, e o <code>default</code> do <code>switch</code>, que trata qualquer decisão desconhecida como revisão, nunca como aprovação. À direita, o publicador Kafka: a chave da mensagem é <code>e.pagamentoId()</code> e o <code>.get(5, TimeUnit.SECONDS)</code> espera a confirmação do broker.</p>
     <div class="codigo-par">
       <div class="bloco"><span class="rotulo">app-spring: Integracoes.java</span><pre class="codigo" data-regiao="03-api-de-pagamentos/app-spring/src/main/java/exemplos/pagamentos/spring/integracao/Integracoes.java#cliente-risco">/**
  * Cliente da Risk Engine (exemplo 02) com {@link RestClient}, o cliente HTTP síncrono do
@@ -406,11 +670,20 @@ public void atualizar(Pagamento p) {
  * &lt;p&gt;Se a Risk Engine não responder, a exceção sobe, o caso de uso libera a chave de
  * idempotência e o cliente recebe 500 e pode repetir. Não aprovamos "por via das dúvidas":
  * a decisão de falhar aberto ou fechado é da Risk Engine, não de quem a chama.
+ *
+ * &lt;p&gt;Como se lê uma chamada do {@code RestClient}: {@code post().uri(...)} monta o pedido,
+ * {@code body(...)} define o corpo (o Spring converte o Map em JSON), {@code retrieve()} envia e
+ * {@code body(Tipo.class)} converte o JSON da resposta. Por padrão, qualquer 4xx ou 5xx vira
+ * exceção ({@code RestClientException}); {@code onStatus} muda isso para os status escolhidos.
+ * O timeout de 500 ms é configurado na fábrica de conexões, na Composicao.
  */
 public record ClienteDeRiscoHttp(RestClient http) implements ClienteDeRisco, EncerradorDeReserva {
+    // O formato da resposta da Risk Engine (seção 4.2). Campos em snake_case para casar com o
+    // JSON sem configuração extra; o resto do código só vê a DecisaoDeRisco traduzida.
     record Motivo(String codigo, String descricao) {}
     record RespostaRisco(String id_transacao, String decisao, String id_reserva, List&lt;Motivo&gt; motivos) {}
 
+    /** POST /v1/decisoes e tradução da resposta para os três casos que o núcleo conhece. */
     @Override
     public DecisaoDeRisco decidir(String idTransacao, String banco, String conta, long valor, String destino) {
         RespostaRisco r = http.post().uri("/v1/decisoes").contentType(MediaType.APPLICATION_JSON)
@@ -421,7 +694,7 @@ public record ClienteDeRiscoHttp(RestClient http) implements ClienteDeRisco, Enc
         return switch (r.decisao()) {
             case "APROVADA" -&gt; new DecisaoDeRisco.Aprovada(r.id_reserva());
             case "NEGADA" -&gt; new DecisaoDeRisco.Negada(motivo);
-            default -&gt; new DecisaoDeRisco.EmRevisao(motivo);
+            default -&gt; new DecisaoDeRisco.EmRevisao(motivo); // EM_REVISAO ou algo novo: na dúvida, ninguém aprova
         };
     }
 
@@ -432,8 +705,8 @@ public record ClienteDeRiscoHttp(RestClient http) implements ClienteDeRisco, Enc
     @Override
     public void encerrar(String idReserva) {
         http.post().uri("/v1/reservas/{id}/encerrar", idReserva).retrieve()
-                .onStatus(s -&gt; s.value() == 404, (pedido, resposta) -&gt; { })
-                .toBodilessEntity();
+                .onStatus(s -&gt; s.value() == 404, (pedido, resposta) -&gt; { }) // 404: handler vazio, nenhuma exceção
+                .toBodilessEntity(); // envia e ignora o corpo; 5xx e outros 4xx continuam virando exceção
     }
 }</pre></div>
       <div class="bloco"><span class="rotulo">app-spring: Integracoes.java</span><pre class="codigo" data-regiao="03-api-de-pagamentos/app-spring/src/main/java/exemplos/pagamentos/spring/integracao/Integracoes.java#publicador-kafka">/**
@@ -441,14 +714,20 @@ public record ClienteDeRiscoHttp(RestClient http) implements ClienteDeRisco, Enc
  * dentro de uma partição, e a mesma chave sempre cai na mesma partição, então os eventos de
  * um pagamento chegam em ordem. O envio espera a confirmação do broker ({@code get}) para o
  * relay só marcar como publicado o que o broker de fato guardou.
+ *
+ * &lt;p&gt;{@code KafkaTemplate} é o cliente do Spring para produzir mensagens no Kafka. O
+ * {@code send} é assíncrono: devolve na hora um {@code CompletableFuture} que completa quando o
+ * broker confirma. Sem o {@code get}, o relay marcaria o evento como publicado antes de saber se
+ * ele chegou, e uma falha do broker o perderia.
  */
 public record PublicadorKafka(KafkaTemplate&lt;String, String&gt; kafka, String topico) implements Publicador {
+    /** Envia e espera a confirmação por até 5 s. Qualquer falha vira exceção, e o relay para neste evento. */
     @Override
     public void publicar(Evento e) {
         try {
-            kafka.send(topico, e.pagamentoId(), envelope(e)).get(5, TimeUnit.SECONDS);
+            kafka.send(topico, e.pagamentoId(), envelope(e)).get(5, TimeUnit.SECONDS); // (tópico, chave, valor)
         } catch (InterruptedException ie) {
-            Thread.currentThread().interrupt();
+            Thread.currentThread().interrupt(); // devolve o sinal de interrupção para quem está acima (ex.: o desligamento)
             throw new IllegalStateException(ie);
         } catch (ExecutionException | TimeoutException falha) {
             throw new IllegalStateException("falha ao publicar " + e.id(), falha);
@@ -456,6 +735,8 @@ public record PublicadorKafka(KafkaTemplate&lt;String, String&gt; kafka, String 
     }
 }</pre></div>
     </div>
+    <p>Sem o <code>.get</code>, o <code>send</code> voltaria na hora, antes de o broker confirmar; o relay marcaria o evento como publicado e, se o broker recusasse a mensagem, ela estaria perdida. Sem a chave da mensagem, os eventos de um pagamento poderiam cair em partições diferentes e chegar fora de ordem.</p>
+    <p>Por fim, o endpoint que o receptor chama. O núcleo devolve um <code>Resultado</code> selado, e o controller só escolhe o status HTTP de cada caso. Repare que a escolha é pensada para quem chama: 503 com <code>Retry-After</code> quer dizer "repita", 404 e 409 querem dizer "não adianta repetir", e o receptor age de acordo.</p>
     <div class="bloco"><span class="rotulo">app-spring: PagamentoController.java</span><pre class="codigo" data-regiao="03-api-de-pagamentos/app-spring/src/main/java/exemplos/pagamentos/spring/api/PagamentoController.java#endpoint-resultado">/**
  * O banco avisou como o pagamento terminou. Quem chama é o receptor de webhooks, que repete
  * enquanto não recebe 2xx e manda para a DLQ o que esgotar as tentativas. Por isso cada
@@ -466,6 +747,8 @@ public record PublicadorKafka(KafkaTemplate&lt;String, String&gt; kafka, String 
  *      -d '{"referencia":"E2E97770EA47A5C66D0","status":"LIQUIDADO"}'
  * &lt;/pre&gt;
  */
+// O switch sobre o Resultado sealed não tem default: se alguém criar um sétimo caso no núcleo,
+// este arquivo para de compilar até alguém decidir qual status HTTP ele merece.
 @PostMapping("/resultados")
 public ResponseEntity&lt;?&gt; registrarResultado(@RequestBody ResultadoJson corpo) {
     return switch (registrarResultado.executar(new ResultadoDoBanco(corpo.referencia(), corpo.status(), corpo.motivo()))) {
@@ -483,6 +766,16 @@ public ResponseEntity&lt;?&gt; registrarResultado(@RequestBody ResultadoJson cor
 
   <section>
     <h2>Saída da demo do núcleo</h2>
+    <p>A demo roda os sete cenários no mesmo processo, com os adaptadores em memória. Em cada cenário, compare a linha "sem" (ou "escrita dupla") com a linha "com" (ou "outbox"):</p>
+    <ol>
+      <li><strong>1.</strong> Três POSTs iguais: 3 pagamentos sem chave, 1 com chave, e as três respostas idênticas.</li>
+      <li><strong>2.</strong> A chave <code>chave-1</code> reaproveitada para R$ 990,00: 422, e não a resposta do pagamento de R$ 120,00.</li>
+      <li><strong>3.</strong> Dez threads com a mesma chave, com a Risk Engine levando 100 ms: uma ganha (201) e nove recebem 409. Um pagamento só.</li>
+      <li><strong>4.</strong> A queda depois do INSERT: a escrita dupla deixa 1 pagamento e 0 evento; com a outbox, o relay publica o evento ao reiniciar.</li>
+      <li><strong>5.</strong> O broker fora: a API responde 201 mesmo assim, porque não depende dele; o relay publica 0 e, quando o broker volta, 1.</li>
+      <li><strong>6.</strong> A gravação na outbox falha dentro da transação: o rollback desfaz também o INSERT do pagamento, e a repetição com a mesma chave funciona.</li>
+      <li><strong>7.</strong> O aviso do banco: veja as reservas abertas caírem para 0 a cada aviso aplicado, o contador de eventos ficar em 1 apesar das repetições, o conflito, e a reserva pendente que a repetição resolve.</li>
+    </ol>
     <pre class="saida" data-saida="03-pagamentos">1. O app do cliente repete o POST 3 vezes (timeout no 4G)
   sem idempotência: 3 pagamentos criados (cliente cobrado 3 vezes)
   com Idempotency-Key: 1 pagamento, respostas iguais: sim (pg-a1ee72a9f4f2d989)
@@ -522,6 +815,15 @@ public ResponseEntity&lt;?&gt; registrarResultado(@RequestBody ResultadoJson cor
       <li><strong>Outbox sem broker.</strong> Se ninguém consome eventos, a outbox é só uma tabela a mais. Comece quando houver um consumidor de verdade.</li>
       <li><strong>Chave de idempotência gerada no servidor.</strong> Não protege nada: a repetição do cliente gera outra. A chave tem que nascer no cliente, antes do primeiro envio.</li>
       <li><strong>Guardar a chave para sempre.</strong> Defina uma retenção (24 h a 7 dias é comum) e documente; depois disso, a mesma chave cria um pagamento novo.</li>
+      <li><strong>Idempotência em operação que já é idempotente.</strong> Um <code>GET</code>, ou um <code>PUT</code> que grava um valor absoluto, não muda nada se for repetido. A chave só vale a pena em operações que criam algo ou movem dinheiro.</li>
+    </ul>
+    <h3>Limites deste exemplo</h3>
+    <ul>
+      <li><strong>Reserva órfã.</strong> Se a Risk Engine aprovar e a transação falhar, a chave é liberada, mas a reserva continua aberta na Risk Engine. Ela só é reaproveitada se o app repetir com a mesma chave. Um app que desiste deixa o valor bloqueado; a defesa comum é a Risk Engine expirar sozinha reservas sem pagamento depois de um prazo.</li>
+      <li><strong>Reserva pendente além das tentativas.</strong> Se a Risk Engine ficar fora mais do que as 5 tentativas do receptor, o aviso vai para a DLQ e a reserva fica aberta até alguém reprocessar (exercício básico abaixo).</li>
+      <li><strong>O corpo da repetição no app-spring.</strong> O controller relê o pagamento para montar o corpo do 201. Uma repetição horas depois recebe o mesmo status e o mesmo id, mas o estado atual (por exemplo, <code>LIQUIDADO</code>), e não o corpo exato da primeira resposta. O núcleo guarda a resposta original; só o controller não a usa.</li>
+      <li><strong>Um relay só.</strong> Dois relays rodando juntos publicariam os mesmos eventos duas vezes. O exercício com <code>FOR UPDATE SKIP LOCKED</code> resolve.</li>
+      <li><strong>O aviso não traz o motivo.</strong> O receptor (06) não envia o campo <code>motivo</code>, porque o webhook do banco não o traz; um REJEITADO chega com motivo vazio. E o receptor ignora o <code>Retry-After</code>: repete no seu próprio ritmo.</li>
     </ul>
   </section>
 
@@ -530,16 +832,18 @@ public ResponseEntity&lt;?&gt; registrarResultado(@RequestBody ResultadoJson cor
     <div class="grade">
       <div class="caixa"><h3>CDC em vez de relay</h3><p>Debezium lê o log de transações do Postgres e publica a outbox sem consultas periódicas. Menos carga e menor latência; mais uma peça para operar.</p></div>
       <div class="caixa"><h3>Spring Modulith</h3><p>Além de verificar fronteiras, ele tem um "event publication registry" que é uma outbox pronta para eventos entre módulos.</p></div>
-      <div class="caixa"><h3>Padrões de mercado</h3><p>O cabeçalho <code>Idempotency-Key</code> tem rascunho de padrão no IETF e é usado por Stripe, Adyen e várias APIs de Open Finance.</p></div>
+      <div class="caixa"><h3>Padrões de mercado</h3><p>O cabeçalho <code>Idempotency-Key</code> tem um rascunho de padrão no IETF, e o mesmo mecanismo (às vezes com outro nome de cabeçalho) aparece em APIs públicas de pagamento, como a da Stripe, e em APIs de open finance.</p></div>
+      <div class="caixa"><h3>Problem Details</h3><p>A RFC 9457 substituiu a RFC 7807, com o mesmo formato. O Spring 6 tem suporte nativo com <code>ProblemDetail</code>, e o tipo de conteúdo registrado para esse formato é <code>application/problem+json</code>.</p></div>
     </div>
   </section>
 
   <section>
     <h2>Exercícios para evoluir</h2>
-    <div class="exercicio"><span class="nivel">básico</span><p>Hoje, se a Risk Engine ficar fora do ar por mais tempo que as tentativas do receptor, a reserva fica aberta e o aviso vai para a DLQ do receptor. Grave um pedido de encerramento na outbox, junto com a mudança de status, e deixe um relay encerrar as reservas pendentes.</p></div>
-    <div class="exercicio"><span class="nivel">médio</span><p>Faça dois relays rodarem juntos sem publicar o mesmo evento duas vezes, com <code>SELECT ... FOR UPDATE SKIP LOCKED</code> no Postgres.</p></div>
-    <div class="exercicio"><span class="nivel">médio</span><p>Troque o <code>schema.sql</code> por migrações Flyway e adicione um teste com Testcontainers (Postgres e Redpanda).</p></div>
-    <div class="exercicio"><span class="nivel">avançado</span><p>Publique o contrato com OpenAPI (springdoc) e gere um teste de contrato consumidor com Pact para a saga.</p></div>
+    <div class="exercicio"><span class="nivel">básico</span><p>Hoje, se a Risk Engine ficar fora do ar por mais tempo que as tentativas do receptor, a reserva fica aberta e o aviso vai para a DLQ do receptor. Grave um pedido de encerramento na outbox, junto com a mudança de status, e deixe um relay encerrar as reservas pendentes.</p><p><strong>Por onde começar:</strong> em <code>RegistrarResultadoDoBanco.executar</code>, dentro do <code>transacao.executar</code>, grave um segundo evento (por exemplo, tipo <code>EncerrarReserva</code> com o id da reserva). Crie um <code>Publicador</code> que, para esse tipo, chama o <code>EncerradorDeReserva</code> em vez do Kafka. Teste copiando <code>riscoForaDoAr</code> em <code>RegistrarResultadoDoBancoTest</code>: com a Risk Engine de volta, basta rodar o relay, sem nova entrega do receptor.</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>Faça dois relays rodarem juntos sem publicar o mesmo evento duas vezes, com <code>SELECT ... FOR UPDATE SKIP LOCKED</code> no Postgres.</p><p><strong>Por onde começar:</strong> o comentário em <code>Jdbc.TabelaOutbox.pendentes</code>. O <code>FOR UPDATE</code> só trava dentro de uma transação, então <code>executarUmaVez</code> precisa rodar inteiro dentro de uma (ou em lotes, um por transação). Cuidado: publicar com a transação aberta é chamada de rede dentro de transação; meça quanto tempo o lote leva. Teste com Testcontainers, porque o H2 não se comporta igual.</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>Troque o <code>schema.sql</code> por migrações Flyway e adicione um teste com Testcontainers (Postgres e Redpanda).</p><p><strong>Por onde começar:</strong> mova o conteúdo de <code>schema.sql</code> para <code>db/migration/V1__inicial.sql</code>, adicione a dependência do Flyway e desligue <code>spring.sql.init.mode</code>. Depois copie <code>PagamentosSpringTest</code> para um teste que sobe os contêineres com <code>@ServiceConnection</code> e ativa o perfil <code>kafka</code>.</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>Faça a repetição no app-spring devolver exatamente o corpo da primeira resposta, e não o estado atual do pagamento.</p><p><strong>Por onde começar:</strong> no método <code>criar</code> do <code>PagamentoController</code>, o trecho que relê o pagamento. A <code>Resposta</code> guardada tem id e estado; decida se guarda o corpo JSON inteiro na tabela <code>chave_idempotencia</code> (uma coluna a mais) ou se monta o corpo só com o que a <code>Resposta</code> tem.</p></div>
+    <div class="exercicio"><span class="nivel">avançado</span><p>Publique o contrato com OpenAPI (springdoc) e gere um teste de contrato consumidor com Pact para a saga.</p><p><strong>Por onde começar:</strong> adicione o springdoc ao <code>app-spring</code> e confira em <code>/v3/api-docs</code> se o contrato gerado bate com a seção 4.3 da especificação. Para o Pact, o consumidor é quem escreve o contrato: comece pelo lado da saga, descrevendo o evento <code>PagamentoAprovado</code> que ela espera (seção 4.4).</p></div>
   </section>
 
   <section>
@@ -547,6 +851,11 @@ public ResponseEntity&lt;?&gt; registrarResultado(@RequestBody ResultadoJson cor
     <details><summary>Por que não publicar no Kafka dentro da transação do banco?</summary><p>Porque são dois sistemas sem transação em comum. Se o commit do banco falhar depois do envio, há um evento de um pagamento que não existe; se o envio falhar depois do commit, há um pagamento sem evento. A outbox troca duas escritas em sistemas diferentes por duas escritas no mesmo banco, numa transação só.</p></details>
     <details><summary>A outbox garante "exatamente uma vez"?</summary><p>Não: garante "pelo menos uma vez". Se o relay cair depois de publicar e antes de marcar, publica de novo. O efeito de "uma vez" vem do consumidor idempotente (inbox, chave natural).</p></details>
     <details><summary>Dois pedidos simultâneos com a mesma chave: o que acontece?</summary><p>Um ganha o INSERT da chave (chave primária) e processa; o outro recebe 409 e tenta de novo depois, quando recebe a resposta guardada. A atomicidade vem do banco, não de um <code>if</code> no código.</p></details>
+    <details><summary>Por que a chave de idempotência é gerada pelo cliente e não pelo servidor?</summary><p>Porque o problema é justamente a resposta que se perdeu: o cliente não sabe se o pedido foi executado. Se o servidor gerasse a chave, ela viria na resposta perdida, e a repetição chegaria sem ela, como um pedido novo. Gerada no cliente antes do primeiro envio, ela é a mesma em todas as tentativas.</p></details>
+    <details><summary>Qual a diferença entre 409 e 422 aqui?</summary><p>409 quer dizer "a mesma chave, o mesmo pedido, mas o primeiro ainda não terminou": repetir daqui a pouco resolve. 422 quer dizer "a mesma chave com outro corpo": é um erro do cliente, e repetir nunca vai resolver. Misturar os dois faria o cliente repetir para sempre um pedido errado, ou desistir de um que ia dar certo.</p></details>
+    <details><summary>Por que encerrar a reserva depois do commit, e não antes ou dentro da transação?</summary><p>Dentro da transação, uma chamada de rede lenta seguraria a conexão e as travas do banco, e um rollback depois da chamada não desfaria o encerramento. Antes do commit, uma falha no commit deixaria a reserva solta com o pagamento ainda aprovado: o saldo ficaria livre para outro pagamento. Depois do commit, o pior caso é a reserva ficar aberta um pouco mais, e a repetição do aviso termina o trabalho, porque encerrar é idempotente.</p></details>
+    <details><summary>Controle otimista ou pessimista para o pagamento?</summary><p>Pessimista (<code>SELECT ... FOR UPDATE</code>) trava a linha na leitura, e quem chega depois espera. Otimista não trava: confere a versão na escrita e, se alguém gravou no meio, quem perdeu relê e tenta de novo. Aqui o conflito é raro (dois avisos do mesmo pagamento ao mesmo tempo), então o otimista é mais barato. Com muita disputa pela mesma linha, as repetições custariam mais que a espera, e o pessimista ganharia.</p></details>
+    <details><summary>Por que o relay para no primeiro evento que falha, em vez de pular?</summary><p>Para preservar a ordem. Se o <code>PagamentoAprovado</code> falhar e o relay seguir, o <code>PagamentoLiquidado</code> do mesmo pagamento pode chegar primeiro, e o consumidor veria um pagamento liquidado que nunca foi aprovado. O custo é que um evento com problema permanente trava a fila inteira; em produção, depois de N falhas, ele iria para uma tabela de eventos com erro e um alerta.</p></details>
   </section>
 
   <section>

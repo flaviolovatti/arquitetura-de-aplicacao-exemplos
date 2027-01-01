@@ -1,3 +1,6 @@
+// Papel no exemplo: tradução entre texto JSON e Map/List/String/Number/Boolean do Java. Http
+// usa para ler os corpos das requisições e escrever as respostas; os testes usam para montar
+// pedidos. Fica nos adaptadores porque é formato de fio: o domínio nunca vê JSON.
 package exemplos.risco.adaptadores;
 
 import java.util.ArrayList;
@@ -14,20 +17,27 @@ import java.util.Map;
  * depender de nada e para mostrar que um parser de JSON é uma descida recursiva simples.
  */
 public final class Json {
-    private final String s;
-    private int i;
+    private final String s; // o texto inteiro
+    private int i;          // posição atual da leitura: cada método consome caracteres a partir daqui
 
+    /** Cada leitura cria seu próprio objeto (com sua posição), então o parser não é compartilhado entre threads. */
     private Json(String s) {
         this.s = s;
     }
 
-    @SuppressWarnings("unchecked")
+    /**
+     * Lê um texto que precisa ser um objeto JSON. Números inteiros viram {@code Long}, com
+     * ponto ou expoente viram {@code Double}. Erro de sintaxe vira {@code IllegalArgumentException}
+     * (que a API HTTP responde como 400).
+     */
+    @SuppressWarnings("unchecked") // a conversão para Map<String, Object> é segura: objeto() só cria esse tipo
     public static Map<String, Object> objeto(String texto) {
         Object v = new Json(texto).valor();
         if (!(v instanceof Map)) throw new IllegalArgumentException("esperava um objeto JSON");
         return (Map<String, Object>) v;
     }
 
+    /** Descida recursiva: olha o primeiro caractere e decide qual tipo de valor vem a seguir. */
     private Object valor() {
         espacos();
         if (i >= s.length()) throw erro("fim inesperado");
@@ -43,6 +53,7 @@ public final class Json {
         };
     }
 
+    /** {@code { "chave": valor, ... }}. LinkedHashMap mantém a ordem das chaves como vieram. */
     private Map<String, Object> objeto() {
         Map<String, Object> m = new LinkedHashMap<>();
         i++;
@@ -61,6 +72,7 @@ public final class Json {
         }
     }
 
+    /** {@code [ valor, ... ]}. */
     private List<Object> lista() {
         List<Object> l = new ArrayList<>();
         i++;
@@ -75,6 +87,12 @@ public final class Json {
         }
     }
 
+    /**
+     * {@code "..."} com os escapes mais comuns. Simplificações: {@code \r}, {@code \b} e
+     * {@code \f} viram a própria letra, e os pares substitutos (um emoji escrito como dois escapes
+     * Unicode seguidos) não são tratados. Um texto sem aspas de fechamento estoura com
+     * {@code StringIndexOutOfBoundsException}, que a API responde como 500, não 400.
+     */
     private String texto() {
         esperar('"');
         StringBuilder b = new StringBuilder();
@@ -86,7 +104,7 @@ public final class Json {
                     case 'n' -> b.append('\n');
                     case 't' -> b.append('\t');
                     case 'u' -> { b.append((char) Integer.parseInt(s.substring(i, i + 4), 16)); i += 4; }
-                    default -> b.append(e);
+                    default -> b.append(e); // \" \\ \/ viram o próprio caractere
                 }
             } else {
                 b.append(c);
@@ -96,6 +114,7 @@ public final class Json {
         return b.toString();
     }
 
+    /** Aceita qualquer sequência de dígitos, sinais, ponto e expoente; quem valida é o parseLong/parseDouble. */
     private Object numero() {
         int inicio = i;
         while (i < s.length() && "+-0123456789.eE".indexOf(s.charAt(i)) >= 0) i++;
@@ -104,21 +123,25 @@ public final class Json {
         return n.contains(".") || n.contains("e") || n.contains("E") ? (Object) Double.parseDouble(n) : (Object) Long.parseLong(n);
     }
 
+    /** {@code true}, {@code false} ou {@code null}. */
     private Object literal(String palavra, Object v) {
         if (!s.startsWith(palavra, i)) throw erro("esperava " + palavra);
         i += palavra.length();
         return v;
     }
 
+    /** Consome o caractere {@code c} ou falha dizendo a posição. */
     private void esperar(char c) {
         if (i >= s.length() || s.charAt(i) != c) throw erro("esperava '" + c + "'");
         i++;
     }
 
+    /** Pula espaços, tabs e quebras de linha. */
     private void espacos() {
         while (i < s.length() && Character.isWhitespace(s.charAt(i))) i++;
     }
 
+    /** Erro com a posição, para o 400 dizer onde o JSON quebrou. */
     private IllegalArgumentException erro(String msg) {
         return new IllegalArgumentException("JSON inválido na posição " + i + ": " + msg);
     }
@@ -131,6 +154,9 @@ public final class Json {
     }
 
     private static void escrever(StringBuilder b, Object v) {
+        // switch com padrões sobre Object: "case null" trata o nulo sem NullPointerException,
+        // "case String t" testa o tipo e já dá a variável. Aqui precisa de default, porque
+        // Object não é selado. Map e List usam <?, ?> e <?> (tipo genérico desconhecido).
         switch (v) {
             case null -> b.append("null");
             case String t -> {
@@ -167,7 +193,7 @@ public final class Json {
                 }
                 b.append(']');
             }
-            default -> escrever(b, v.toString());
+            default -> escrever(b, v.toString()); // qualquer outro objeto vira texto (ex.: Instant)
         }
     }
 }

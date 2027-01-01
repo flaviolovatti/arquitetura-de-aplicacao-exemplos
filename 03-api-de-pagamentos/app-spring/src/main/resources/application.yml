@@ -1,3 +1,6 @@
+# Configuração do app-spring. O Spring Boot lê este arquivo ao subir; as chaves "spring.*" configuram
+# o framework (banco, Kafka, threads) e as "exemplos.*" são nossas, lidas com @Value na Composicao.
+# Os blocos separados por "---" só valem quando o perfil deles está ativo.
 # Padrão: H2 em memória, Risk Engine em localhost:8083 e eventos só no log.
 # Com o docker-compose no ar:  ./mvnw -pl 03-api-de-pagamentos/app-spring spring-boot:run -Dspring-boot.run.profiles=postgres,kafka
 server:
@@ -7,10 +10,10 @@ spring:
   application:
     name: api-de-pagamentos
   datasource:
-    url: jdbc:h2:mem:pagamentos;MODE=PostgreSQL;DB_CLOSE_DELAY=-1
+    url: jdbc:h2:mem:pagamentos;MODE=PostgreSQL;DB_CLOSE_DELAY=-1   # banco em memória que imita o Postgres; some ao desligar
   sql:
     init:
-      mode: always
+      mode: always   # roda o schema.sql em todo start, inclusive contra o Postgres (por isso o IF NOT EXISTS)
   threads:
     virtual:
       enabled: true   # Tomcat e @Scheduled em virtual threads (Java 21+)
@@ -18,10 +21,10 @@ spring:
 exemplos:
   risk-engine:
     url: http://localhost:8083
-    timeout: 500ms
+    timeout: 500ms   # conexão e leitura; mais que isso, o pedido falha e o app pode repetir com a mesma chave
   outbox:
     topico: pagamentos.eventos
-    intervalo-ms: 500
+    intervalo-ms: 500   # pausa entre o fim de um ciclo do relay e o início do próximo (fixedDelay)
 
 management:
   endpoints:
@@ -49,4 +52,4 @@ spring:
     producer:
       acks: all            # só considera publicado quando as réplicas confirmaram
       properties:
-        enable.idempotence: true
+        enable.idempotence: true   # o produtor numera as mensagens, e o broker descarta o reenvio de uma repetição interna

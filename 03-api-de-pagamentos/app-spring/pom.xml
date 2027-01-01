@@ -3,8 +3,9 @@
   API de pagamentos com Spring Boot: adaptadores (HTTP, JDBC, Kafka, cliente da Risk Engine)
   em volta do núcleo (módulo pagamentos-nucleo), que não conhece Spring.
 
-  ATENÇÃO: este módulo foi escrito num ambiente sem acesso ao Maven Central e NÃO foi
-  compilado antes da entrega. O CI do GitHub compila com: ./mvnw -B -Pframeworks verify
+  Fica no perfil Maven "frameworks" do POM raiz: os núcleos compilam mesmo se uma versão do
+  Spring mudar de API. Compilado e testado no CI (job java-frameworks) com:
+  ./mvnw -B -Pframeworks verify
 -->
 <project xmlns="http://maven.apache.org/POM/4.0.0"
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"

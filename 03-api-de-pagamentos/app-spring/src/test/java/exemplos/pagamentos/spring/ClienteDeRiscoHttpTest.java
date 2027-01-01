@@ -1,3 +1,6 @@
+// Papel no exemplo: testa o adaptador HTTP da Risk Engine (Integracoes.ClienteDeRiscoHttp) sem
+// subir servidor: o MockRestServiceServer do Spring intercepta as chamadas do RestClient e devolve
+// respostas roteirizadas.
 package exemplos.pagamentos.spring;
 
 import exemplos.pagamentos.spring.integracao.Integracoes.ClienteDeRiscoHttp;
@@ -18,10 +21,13 @@ import static org.springframework.test.web.client.response.MockRestResponseCreat
 /** O cliente da Risk Engine trata "reserva não encontrada" como trabalho já feito, e só isso. */
 class ClienteDeRiscoHttpTest {
 
+    // Garantia: encerrar é idempotente do lado do cliente, sem esconder falha de verdade. Prova:
+    // o servidor falso espera três chamadas, nesta ordem; 200 e 404 não lançam, 503 lança (e o caso
+    // de uso transforma em ReservaPendente). verify() falha se alguma chamada esperada não veio.
     @Test
     void encerrarReserva() {
         var builder = RestClient.builder().baseUrl("http://risk");
-        var servidor = MockRestServiceServer.bindTo(builder).build();
+        var servidor = MockRestServiceServer.bindTo(builder).build(); // liga o servidor falso ao builder antes do build() do cliente
         var cliente = new ClienteDeRiscoHttp(builder.build());
 
         servidor.expect(requestTo("http://risk/v1/reservas/rsv-1/encerrar")).andExpect(method(HttpMethod.POST))

@@ -1,3 +1,9 @@
+// bancos.go: os três adaptadores, um por banco simulado (00-bancos-simulados). Cada seção
+// mostra um jeito diferente de um banco ser "difícil": a Aurora é moderna e idempotente, o
+// Borealis tem dois saldos e nenhuma idempotência (e por isso oferece ConsultarPagamento), e o
+// Cerrado é legado e responde HTTP 200 até para erro. Todos usam base (comum.go) para a
+// chamada HTTP e devolvem os tipos e as falhas de conector/conector.go.
+
 package adaptadores
 
 import (
@@ -15,16 +21,24 @@ import (
 // ================================================================ Aurora
 // API moderna: centavos inteiros, códigos HTTP corretos e Idempotency-Key.
 
+// Aurora é o adaptador do banco Aurora.
 type Aurora struct{ base }
 
+// NovoAurora cria o adaptador; url é a raiz do simulador (as rotas da Aurora ficam em /aurora/).
 func NovoAurora(url string, c *http.Client) *Aurora {
 	return &Aurora{base{nome: "aurora", url: url, cliente: c}}
 }
 
-func (a *Aurora) Nome() string               { return a.nome }
+// Nome devolve "aurora".
+func (a *Aurora) Nome() string { return a.nome }
+
+// PagamentoIdempotente é verdadeiro: a Aurora aceita Idempotency-Key e, ao receber a mesma
+// chave de novo, devolve o pagamento já criado em vez de criar outro.
 func (a *Aurora) PagamentoIdempotente() bool { return true }
 
+// LerSaldo lê o saldo em centavos inteiros, que é o formato interno: nada a converter.
 func (a *Aurora) LerSaldo(ctx context.Context, conta string) (conector.Saldo, error) {
+	// Struct anônima: o formato da resposta só existe aqui dentro, e é assim que ele não vaza.
 	var r struct {
 		SaldoCentavos int64     `json:"saldo_centavos"`
 		AtualizadoEm  time.Time `json:"atualizado_em"`
@@ -39,6 +53,8 @@ func (a *Aurora) LerSaldo(ctx context.Context, conta string) (conector.Saldo, er
 	return conector.Saldo{Banco: a.nome, Conta: conta, DisponivelCentavos: r.SaldoCentavos, LidoEm: r.AtualizadoEm}, nil
 }
 
+// Pagar cria o pagamento com a referência como Idempotency-Key. 201 é "criado agora", 200 é
+// "já existia com esta chave" (uma repetição): os dois são sucesso para nós.
 func (a *Aurora) Pagar(ctx context.Context, p conector.PedidoDePagamento) (conector.Recibo, error) {
 	var r struct {
 		ID     string `json:"id"`
@@ -57,6 +73,7 @@ func (a *Aurora) Pagar(ctx context.Context, p conector.PedidoDePagamento) (conec
 	case http.StatusCreated, http.StatusOK:
 		return conector.Recibo{Banco: a.nome, IDNoBanco: r.ID, Status: r.Status}, nil
 	case http.StatusUnprocessableEntity:
+		// 422: o banco entendeu o pedido e recusou (saldo insuficiente, conta inexistente).
 		return conector.Recibo{}, &conector.Falha{Tipo: conector.Definitiva, Banco: a.nome, Motivo: r.Erro}
 	default:
 		return conector.Recibo{}, a.falhaPorStatus(status, h, r.Erro)
@@ -66,15 +83,26 @@ func (a *Aurora) Pagar(ctx context.Context, p conector.PedidoDePagamento) (conec
 // ================================================================ Borealis
 // Valores em texto com ponto, dois saldos diferentes e NENHUMA idempotência.
 
+// Borealis é o adaptador do banco Borealis. Além de conector.Banco, implementa
+// conector.Consultavel: é o único que permite procurar um pagamento pela referência.
 type Borealis struct{ base }
 
+// NovoBorealis cria o adaptador; as rotas do Borealis ficam em /borealis/ no simulador.
 func NovoBorealis(url string, c *http.Client) *Borealis {
 	return &Borealis{base{nome: "borealis", url: url, cliente: c}}
 }
 
-func (b *Borealis) Nome() string               { return b.nome }
+// Nome devolve "borealis".
+func (b *Borealis) Nome() string { return b.nome }
+
+// PagamentoIdempotente é falso: o Borealis cria um pagamento novo a cada POST, mesmo com a
+// mesma endToEndId. É esta resposta que faz o Retry não repetir um POST ambíguo e o
+// ResolverAmbiguidade entrar em ação.
 func (b *Borealis) PagamentoIdempotente() bool { return false }
 
+// LerSaldo lê a lista de saldos e devolve o disponível, convertido de "500.00" para centavos.
+// O Borealis informa dois: "booked" (contábil: o que já foi lançado) e "available"
+// (disponível: o contábil menos bloqueios e pagamentos em andamento). Só o segundo pode ser gasto.
 func (b *Borealis) LerSaldo(ctx context.Context, conta string) (conector.Saldo, error) {
 	var r struct {
 		Balances []struct {
@@ -95,6 +123,7 @@ func (b *Borealis) LerSaldo(ctx context.Context, conta string) (conector.Saldo, 
 	for _, bal := range r.Balances {
 		if bal.Type == "available" {
 			c, err := centavos(bal.Amount, '.')
+			// Valor que não se converte é definitivo: repetir traria o mesmo texto.
 			if err != nil {
 				return conector.Saldo{}, &conector.Falha{Tipo: conector.Definitiva, Banco: b.nome, Motivo: "valor ilegível", Causa: err}
 			}
@@ -104,6 +133,8 @@ func (b *Borealis) LerSaldo(ctx context.Context, conta string) (conector.Saldo, 
 	return conector.Saldo{}, &conector.Falha{Tipo: conector.Definitiva, Banco: b.nome, Motivo: "resposta sem saldo disponível"}
 }
 
+// Pagar cria o pagamento. O valor vai em texto ("15.00") e a referência no campo endToEndId,
+// que o Borealis guarda e deixa consultar depois (mas não usa para deduplicar).
 func (b *Borealis) Pagar(ctx context.Context, p conector.PedidoDePagamento) (conector.Recibo, error) {
 	var r struct {
 		PaymentID string `json:"paymentId"`
@@ -135,6 +166,7 @@ func (b *Borealis) ConsultarPagamento(ctx context.Context, referencia string) (c
 	if status != http.StatusOK {
 		return conector.Recibo{}, false, b.falhaPorStatus(status, cab, "consulta")
 	}
+	// Lista vazia é uma resposta válida e valiosa: "não recebi". É ela que torna seguro repetir.
 	if len(r) == 0 {
 		return conector.Recibo{}, false, nil
 	}
@@ -144,18 +176,25 @@ func (b *Borealis) ConsultarPagamento(ctx context.Context, referencia string) (c
 // ================================================================ Cerrado
 // Legado: HTTP 200 para tudo, erro num código do corpo, vírgula decimal e deduplicação por NSU.
 
+// Cerrado é o adaptador do banco legado Cerrado.
 type Cerrado struct{ base }
 
+// NovoCerrado cria o adaptador; as rotas do Cerrado ficam em /cerrado/ no simulador.
 func NovoCerrado(url string, c *http.Client) *Cerrado {
 	return &Cerrado{base{nome: "cerrado", url: url, cliente: c}}
 }
 
+// Nome devolve "cerrado".
 func (c *Cerrado) Nome() string { return c.nome }
 
 // PagamentoIdempotente é verdadeiro porque o Cerrado deduplica pelo NSU, e nós mandamos a
 // referência como NSU. A idempotência não é do banco nem nossa: é do contrato entre os dois.
+// NSU (número sequencial único) é o identificador que sistemas bancários legados usam para
+// reconhecer uma transação repetida: o mesmo NSU duas vezes volta com o código 94.
 func (c *Cerrado) PagamentoIdempotente() bool { return true }
 
+// respostaCerrado é o envelope único do Cerrado: toda rota devolve estes campos, e o que
+// importa é Codigo ("00" = sucesso). Saldo vem com vírgula decimal ("750,00").
 type respostaCerrado struct {
 	Codigo    string `json:"codigo"`
 	Mensagem  string `json:"mensagem"`
@@ -182,6 +221,8 @@ func (c *Cerrado) falhaCerrado(r respostaCerrado) error {
 
 // </regiao cerrado-codigos>
 
+// LerSaldo lê o saldo. Checa duas coisas, nesta ordem: o status HTTP (um proxy na frente do
+// Cerrado ainda pode devolver 429 ou 5xx) e depois o código do corpo.
 func (c *Cerrado) LerSaldo(ctx context.Context, conta string) (conector.Saldo, error) {
 	var r respostaCerrado
 	status, cab, err := c.chamar(ctx, http.MethodGet, "/cerrado/saldo?conta="+url.QueryEscape(conta), nil, nil, &r)
@@ -202,6 +243,10 @@ func (c *Cerrado) LerSaldo(ctx context.Context, conta string) (conector.Saldo, e
 	return conector.Saldo{Banco: c.nome, Conta: conta, DisponivelCentavos: v, LidoEm: time.Now().UTC()}, nil
 }
 
+// Pagar faz a transferência mandando a referência como NSU. Se for uma repetição, o Cerrado
+// responde 94 com o protocolo original e falhaCerrado trata como sucesso. Limite: o 94 diz
+// que o pedido "chegou", não que "pagou" (o original pode ter sido recusado por saldo); o
+// resultado final vem pelo webhook (exemplo 06), como em qualquer pagamento RECEBIDO.
 func (c *Cerrado) Pagar(ctx context.Context, p conector.PedidoDePagamento) (conector.Recibo, error) {
 	var r respostaCerrado
 	corpo := map[string]string{"conta": p.Conta, "valor": texto(p.Centavos, ","), "favorecido": p.Destino, "nsu": p.Referencia}
@@ -220,12 +265,18 @@ func (c *Cerrado) Pagar(ctx context.Context, p conector.PedidoDePagamento) (cone
 
 // ================================================================ dinheiro em texto
 
+// centavos converte dinheiro em texto ("1234,56" ou "1234.56") para centavos inteiros. Dinheiro
+// nunca passa por float64 aqui: 0,1 + 0,2 em ponto flutuante não dá exatamente 0,3, e em
+// milhões de lançamentos esses restos viram diferenças na reconciliação.
+//
+// Aceita até duas casas ("12" vira 1200, "12,5" vira 1250) e recusa mais ("12,345"). Valores
+// negativos são tratados à parte porque "-0,50" tem parte inteira "-0", que vale 0.
 func centavos(s string, sep byte) (int64, error) {
 	inteiro, frac, _ := strings.Cut(strings.TrimSpace(s), string(sep))
 	if len(frac) > 2 {
 		return 0, fmt.Errorf("mais de duas casas: %q", s)
 	}
-	frac = (frac + "00")[:2]
+	frac = (frac + "00")[:2] // completa à direita: "5" vira "50" (meio real), não "05"
 	i, err := strconv.ParseInt(inteiro, 10, 64)
 	if err != nil {
 		return 0, err
@@ -237,6 +288,8 @@ func centavos(s string, sep byte) (int64, error) {
 	return i*100 + f, nil
 }
 
+// texto faz o caminho inverso: 1500 centavos viram "15,00" ou "15.00". %02d garante dois
+// dígitos nos centavos (5 vira "05"). Só serve para valores positivos, que é o que Pagar manda.
 func texto(c int64, sep string) string {
 	return fmt.Sprintf("%d%s%02d", c/100, sep, c%100)
 }

@@ -1,3 +1,5 @@
+// Papel no exemplo: o "antes". Só a demo usa (cenários 1 e 4), para mostrar os dois defeitos
+// lado a lado com CriarPagamento, o "depois". Nunca use este código como modelo.
 package exemplos.pagamentos.aplicacao;
 
 import exemplos.pagamentos.aplicacao.Portas.Publicador;
@@ -27,7 +29,10 @@ public final class CriarPagamentoIngenuo {
     private final RepositorioDePagamentos repositorio;
     private final Publicador publicador;
     private final Clock relogio;
-    /** Para a demo: simula o processo morrendo entre o INSERT e o publish. */
+    /**
+     * Para a demo: simula o processo morrendo entre o INSERT e o publish. {@code volatile}: a
+     * escrita feita por uma thread fica visível para as outras na hora, sem cache.
+     */
     public volatile boolean cairDepoisDeGravar;
 
     public CriarPagamentoIngenuo(RepositorioDePagamentos repositorio, Publicador publicador, Clock relogio) {
@@ -36,12 +41,13 @@ public final class CriarPagamentoIngenuo {
         this.relogio = relogio;
     }
 
+    /** Cria, grava e publica. Sem chave: duas chamadas iguais são dois pagamentos. */
     public Resposta executar(PedidoDePagamento pedido) {
-        String id = "pg-" + UUID.randomUUID().toString().substring(0, 8);
+        String id = "pg-" + UUID.randomUUID().toString().substring(0, 8); // id aleatório: cada repetição ganha um novo
         var p = new Pagamento(id, pedido.banco(), pedido.conta(), pedido.valorCentavos(), pedido.destino(), "E2E" + id, relogio.instant());
-        p.aprovar(null);
-        repositorio.inserir(p);                                  // 1. grava (commit)
-        if (cairDepoisDeGravar) throw new IllegalStateException("processo caiu");
+        p.aprovar(null);                                         // nem pergunta à Risk Engine: não é o foco aqui
+        repositorio.inserir(p);                                  // 1. grava (commit): o pagamento já existe
+        if (cairDepoisDeGravar) throw new IllegalStateException("processo caiu"); // a janela da escrita dupla
         publicador.publicar(new Evento("PagamentoAprovado:" + id, "PagamentoAprovado", id, Map.of(), relogio.instant())); // 2. publica
         return new Resposta(201, id, p.status().name(), null);
     }

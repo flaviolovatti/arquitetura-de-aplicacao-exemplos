@@ -1,3 +1,6 @@
+// Papel no exemplo: o teste de integração do app-spring. Sobe a aplicação inteira com H2 em memória
+// (o schema.sql roda de verdade) e confere que os adaptadores JDBC e o controller cumprem o que os
+// testes do núcleo provam com EmMemoria. Também roda a verificação de módulos do Spring Modulith.
 package exemplos.pagamentos.spring;
 
 import exemplos.pagamentos.aplicacao.Portas.EncerradorDeReserva;
@@ -25,10 +28,18 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 /**
  * Sobe o contexto Spring com H2 e uma Risk Engine falsa, e confere que os adaptadores JDBC
  * cumprem o que o núcleo espera (idempotência e outbox de verdade, com SQL de verdade).
+ *
+ * <p>{@code @SpringBootTest} sobe o contexto completo, como em produção, mas sem abrir porta
+ * HTTP; os testes chamam os beans direto, injetados com {@code @Autowired}. O contexto é
+ * compartilhado entre os testes, por isso cada um usa chaves diferentes.
  */
 @SpringBootTest(properties = "exemplos.outbox.intervalo-ms=3600000") // o teste roda o relay na mão
 class PagamentosSpringTest {
 
+    /**
+     * Beans extras só para o teste. {@code @Primary}: quando há dois beans do mesmo tipo (o de
+     * verdade, da Composicao, e este), o Spring injeta este. Assim ninguém chama a Risk Engine.
+     */
     @TestConfiguration
     static class RiscoFalso {
         @Bean
@@ -61,6 +72,9 @@ class PagamentosSpringTest {
     @Autowired PagamentoController controller;
     @Autowired EncerradorQueAnota encerrador;
 
+    // Garantia: o aviso do banco pelo controller, com SQL de verdade (seção 4.6.1). Prova: 200 e 200
+    // na repetição, status LIQUIDADO lido do banco, encerrar chamado 2 vezes, 1 evento na outbox;
+    // REJEITADO depois disso dá 409 e uma referência inexistente dá 404.
     @Test
     void resultadoDoBancoComJdbc() {
         var criado = criarPagamento.executar("chave-spring-2", new PedidoDePagamento("aurora", "ana-001", 5_000, "loja"));
@@ -79,6 +93,9 @@ class PagamentosSpringTest {
                 .getStatusCode().value());
     }
 
+    // Garantia: idempotência e outbox valem com as tabelas reais (chave primária, identidade da
+    // outbox). Prova: duas chamadas com a mesma chave dão a mesma Resposta, 1 pagamento e 1 evento
+    // pendente; uma rodada do relay publica 1 e deixa 0 pendentes.
     @Test
     void idempotenciaEOutboxComJdbc() {
         var pedido = new PedidoDePagamento("aurora", "ana-001", 12_000, "loja");
@@ -92,6 +109,8 @@ class PagamentosSpringTest {
         assertEquals(0, outbox.pendentes(10).size());
     }
 
+    // Garantia: as fronteiras entre api, persistencia, integracao e configuracao. Prova: o Spring
+    // Modulith analisa as dependências entre pacotes e verify() lança se achar ciclo ou violação.
     @Test
     void modulosSemCiclos() {
         // Spring Modulith: cada subpacote de exemplos.pagamentos.spring é um módulo, e a

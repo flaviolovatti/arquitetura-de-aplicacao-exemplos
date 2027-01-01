@@ -24,10 +24,93 @@
       <p><strong>A auditoria pergunta: quanto a plataforma devia à Ana no dia 4 às 15h, e por quê?</strong> Um sistema que guarda só "saldo = 1.028,60" não responde. Um ledger responde: mostra cada lançamento, com data, referência e as contas de cada lado, e recalcula o saldo de qualquer momento a partir deles.</p>
       <p>E ele se recusa a errar: um lançamento em que os débitos não batem com os créditos nem chega a existir, um evento repetido não entra duas vezes, e dois processos gastando o mesmo saldo ao mesmo tempo não conseguem gravar os dois.</p>
     </div>
+    <p>No fluxo completo (<a href="ponta-a-ponta.html">ponta a ponta</a>), o ledger fica entre a saga e a reconciliação. Quando o banco confirma que o dinheiro saiu, a saga de transferência (<a href="04-saga-de-transferencia.html">exemplo 04</a>) executa o passo 4, "lançar no ledger". No fim do dia, o ledger exporta os lançamentos da conta do banco num CSV, e a reconciliação (<a href="07-reconciliacao.html">exemplo 07</a>) cruza esse arquivo com o extrato oficial que o banco manda.</p>
+    <p>O diagrama abaixo mostra essas duas ligações. O que importa nele: o ledger recebe pedidos que podem chegar repetidos e devolve um arquivo que outro sistema vai conferir linha a linha.</p>
+    <figure>
+      <pre class="mermaid">
+flowchart LR
+  saga["04 · Saga de transferência<br/>passo 4: lançar no ledger"] -->|"lançamento + chave de idempotência<br/>pode chegar repetido"| led["05 · Ledger<br/>este exemplo"]
+  led -->|"CSV do dia da conta do banco<br/>data;referencia;descricao;valor_centavos"| rec["07 · Reconciliação"]
+  banco[("Banco Aurora")] -->|"extrato camt.053"| rec
+      </pre>
+      <figcaption>O ledger entre a saga, que escreve nele, e a reconciliação, que confere o que ele registrou contra o banco.</figcaption>
+    </figure>
+    <ol>
+      <li><strong>Saga → Ledger.</strong> O passo 4 da saga é "repetível": se o ledger não responder a tempo, a saga tenta de novo com a mesma chave. Por isso o ledger precisa reconhecer a repetição e não lançar duas vezes (idempotência, cenário 4 da demo).</li>
+      <li><strong>Ledger → Reconciliação.</strong> O ledger não manda saldos, manda as movimentações do dia, cada uma com o EndToEndId (<code>referencia</code>). É esse identificador que permite à reconciliação achar a linha correspondente no extrato do banco.</li>
+      <li><strong>Banco → Reconciliação.</strong> O extrato é a versão do banco da mesma história. Se as duas versões não baterem, alguém tem de investigar, e o ledger precisa conseguir explicar cada centavo: daí a obsessão com auditabilidade.</li>
+    </ol>
+  </section>
+
+  <section>
+    <h2>Antes de começar</h2>
+    <p>Esta página mistura três vocabulários: contabilidade, arquitetura de software e a linguagem Rust. Leia as tabelas uma vez por cima e volte a elas quando um termo aparecer mais adiante.</p>
+
+    <h3>Contabilidade e pagamentos</h3>
+    <div class="tabela"><table>
+      <thead><tr><th>Termo</th><th>O que é e que problema resolve</th><th>Onde aparece neste exemplo</th></tr></thead>
+      <tbody>
+        <tr><td>Ledger (livro-razão)</td><td>O registro oficial de todas as movimentações de dinheiro, uma por uma. Resolve a pergunta "de onde veio este saldo?": o saldo deixa de ser um número solto e passa a ser a soma de movimentações que se podem mostrar.</td><td>O exemplo inteiro; o tipo <code>Ledger</code> em <code>src/ledger.rs</code>.</td></tr>
+        <tr><td>Conta contábil</td><td>Um "balde" com nome onde se conta dinheiro. Não é uma conta bancária: <code>clientes:ana</code> representa o que a plataforma deve à Ana, <code>bancos:aurora</code> o dinheiro que a plataforma tem depositado no banco Aurora, e <code>receitas:tarifas</code> o que ela ganhou cobrando tarifas.</td><td>Evento <code>ContaAberta</code>; cenário 1 da demo.</td></tr>
+        <tr><td>Natureza da conta</td><td>Diz o que a conta representa: <strong>ativo</strong> (algo que a plataforma tem, como o dinheiro no banco), <strong>passivo</strong> (algo que ela deve a alguém, como o saldo da Ana) ou <strong>receita</strong> (o que ela ganhou). A natureza define se o saldo cresce com débito ou com crédito.</td><td><code>enum Natureza</code> em <code>src/eventos.rs</code>.</td></tr>
+        <tr><td>Débito e crédito</td><td>Os dois lados de toda movimentação. Não querem dizer "tirar" e "pôr": por convenção, débito aumenta ativo, e crédito aumenta passivo e receita. Quando a Ana deposita R$ 1.500, o banco é debitado (a plataforma tem mais dinheiro) e a Ana é creditada (a plataforma deve mais a ela).</td><td><code>enum Lado</code> em <code>src/lancamento.rs</code>.</td></tr>
+        <tr><td>Lançamento e partida</td><td>Um lançamento é um fato contábil (um depósito, um pagamento). Cada linha dele é uma partida: qual conta, de que lado e quanto. Um pagamento simples tem duas partidas; com tarifa, três.</td><td><code>LancamentoBalanceado</code> e <code>Partida</code>.</td></tr>
+        <tr><td>Dupla entrada</td><td>A regra de que, em todo lançamento, a soma dos débitos é igual à soma dos créditos. Dinheiro não nasce nem some, só muda de conta. Um erro de digitação em um dos lados (R$ 100 de um lado, R$ 10 do outro) é pego na hora, em vez de aparecer semanas depois como uma diferença sem explicação.</td><td><code>LancamentoBalanceado::novo</code>; cenário 3.</td></tr>
+        <tr><td>Soma de controle</td><td>Consequência da dupla entrada: somando "débitos menos créditos" de todas as contas, o resultado é sempre zero. Se der qualquer outra coisa, há um bug. É um alarme barato, que se confere a qualquer momento.</td><td><code>Estado::soma_de_controle</code>; cenário 7; teste <code>a_soma_de_controle_e_sempre_zero</code>.</td></tr>
+        <tr><td>Saldo no sentido da conta</td><td>Internamente, o ledger guarda tudo como "débitos menos créditos" (o saldo bruto). Para passivos e receitas esse número é negativo quando a conta está "cheia", então, na hora de mostrar, o sinal é invertido: a Ana aparece com R$ 1.028,60, e não −R$ 1.028,60.</td><td><code>Estado::saldo</code> e <code>no_sentido_da_conta</code>.</td></tr>
+        <tr><td>Tarifa</td><td>Valor cobrado pela plataforma por um serviço. No pagamento de R$ 49,90 com tarifa de R$ 1,50, a Ana paga R$ 51,40: R$ 49,90 saem do banco para o destinatário e R$ 1,50 viram receita.</td><td>Função <code>pagamento</code> em <code>src/ledger.rs</code>; cenário 2.</td></tr>
+        <tr><td>EndToEndId (referência)</td><td>O identificador único de um pagamento, gerado por quem pede e repassado ao banco, ao webhook, ao ledger e ao extrato. Resolve o problema de cruzar registros de sistemas diferentes: sem ele, a reconciliação teria de adivinhar qual linha do banco corresponde a qual lançamento.</td><td>Campo <code>referencia</code> (<code>"E2EPG1"</code>); coluna do CSV.</td></tr>
+        <tr><td>Estorno</td><td>A forma contábil de corrigir um erro: em vez de apagar ou editar o lançamento errado, registra-se um lançamento novo com os lados trocados. Os dois ficam na história e a auditoria vê o erro e a correção.</td><td>Não há estorno pronto no código; é a razão de os eventos nunca serem alterados.</td></tr>
+        <tr><td>Reconciliação e extrato camt.053</td><td>Conferência periódica entre o que o ledger registrou e o que o banco diz que aconteceu. O extrato chega no formato ISO 20022 camt.053, um padrão internacional de mensagens bancárias em XML.</td><td>Método <code>exportar_csv</code>; cenário 8; <a href="07-reconciliacao.html">exemplo 07</a>.</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>Arquitetura</h3>
+    <div class="tabela"><table>
+      <thead><tr><th>Termo</th><th>O que é e que problema resolve</th><th>Onde aparece neste exemplo</th></tr></thead>
+      <tbody>
+        <tr><td>Event sourcing</td><td>Guardar a sequência de fatos (eventos) em vez do estado atual. O estado (saldos, extratos) é calculado aplicando os eventos em ordem. Resolve auditoria ("por que este saldo?"), viagem no tempo ("quanto era na quinta?") e correção de bugs de cálculo (corrige o código e recalcula).</td><td><code>src/eventos.rs</code>, <code>Estado::aplicar</code>.</td></tr>
+        <tr><td>Evento</td><td>Um fato que já aconteceu, com nome no particípio: <code>ContaAberta</code>, <code>LancamentoRegistrado</code>. Por ser passado, não se valida nem se altera; só se registra e se lê.</td><td><code>enum Evento</code>.</td></tr>
+        <tr><td>Log só de acréscimo (append-only)</td><td>Um armazenamento em que só se escreve no fim. Nada é sobrescrito ou apagado, então nenhuma gravação nova pode estragar uma antiga, e a história inteira fica disponível.</td><td><code>ArmazemDeEventos</code>, <code>Arquivo</code> em <code>src/armazem.rs</code>.</td></tr>
+        <tr><td>Replay</td><td>Reconstruir o estado lendo todos os eventos desde o início e aplicando um por um. É o que acontece toda vez que o ledger é carregado.</td><td><code>Estado::de_eventos</code>, <code>Ledger::carregar</code>; cenário 7.</td></tr>
+        <tr><td>Projeção</td><td>Uma visão calculada a partir dos eventos para facilitar a leitura: o saldo de cada conta, o extrato, o CSV. Pode-se criar uma projeção nova a qualquer momento e preenchê-la com o replay.</td><td>Campos <code>brutos</code> e <code>extratos</code> de <code>Estado</code>; <code>exportar_csv</code>.</td></tr>
+        <tr><td>Comando e agregado</td><td>Um comando é um pedido que pode ser recusado ("registre este pagamento"). O agregado é o objeto que decide: confere as regras contra o estado atual e, se aceitar, produz eventos.</td><td><code>Ledger::registrar</code>, <code>Estado::decidir_lancamento</code>.</td></tr>
+        <tr><td>Idempotência e chave de idempotência</td><td>Idempotente é a operação que, repetida, tem o mesmo efeito de uma vez só. A chave identifica a operação: o ledger anota as chaves já vistas e responde "já registrado" à repetição. Resolve mensagens duplicadas, que toda rede produz (a saga repetindo o passo depois de um timeout).</td><td>Chave <code>"pg-1"</code>, <code>Registro::JaRegistrado</code>; cenário 4.</td></tr>
+        <tr><td>Controle de concorrência otimista e versão</td><td>Em vez de travar os dados enquanto alguém decide (pessimista), deixa todos lerem à vontade e confere na hora de gravar se ninguém gravou desde a leitura. Aqui a versão é o número de eventos no log: quem leu com 3 grava "esperando 3"; se já houver 4, recebe um conflito, relê e decide de novo.</td><td><code>ArmazemDeEventos::anexar</code>, <code>ConflitoDeVersao</code>; cenário 6.</td></tr>
+        <tr><td>fsync</td><td>Chamada ao sistema operacional que só volta quando os bytes estão de fato no disco. Sem ela, "gravei" pode significar "está num cache de memória" e sumir numa queda de energia, depois de o ledger já ter respondido que registrou.</td><td><code>sync_data</code> em <code>Arquivo::anexar</code>.</td></tr>
+        <tr><td>"Parse, don't validate"</td><td>Em vez de validar os dados e seguir com o mesmo tipo (e torcer para ninguém esquecer de validar), a validação devolve um tipo novo, que só existe se os dados forem válidos. A garantia viaja com o valor.</td><td><code>LancamentoBalanceado</code>.</td></tr>
+        <tr><td>Estouro (overflow)</td><td>Quando uma conta passa do maior número que o tipo comporta. Um <code>i64</code> vai até cerca de 9,2 quintilhões; passando disso, num build de produção, ele "dá a volta" e vira um número negativo enorme, sem erro nenhum.</td><td><code>Centavos::somar</code> com <code>checked_add</code>.</td></tr>
+        <tr><td>Teste baseado em propriedades</td><td>Em vez de conferir um exemplo escolhido à mão, o teste afirma uma regra geral ("a soma de controle é sempre zero") e gera centenas de entradas aleatórias tentando quebrá-la. A semente do gerador torna a falha reproduzível.</td><td><code>tests/propriedades.rs</code>.</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>Rust para quem nunca programou em Rust</h3>
+    <p>Rust é uma linguagem compilada, sem coletor de lixo, em que o compilador confere muito mais coisas do que em Java ou Go. Este exemplo usa poucos recursos, mas todos eles aparecem; os comentários do código explicam cada um na primeira vez que surge em cada arquivo.</p>
+    <div class="tabela"><table>
+      <thead><tr><th>Recurso</th><th>O que faz e por que importa aqui</th><th>Onde ver</th></tr></thead>
+      <tbody>
+        <tr><td>Ownership (posse)</td><td>Todo valor tem exatamente um dono. Passar um valor sem <code>&amp;</code> "move" a posse: quem passou não pode mais usá-lo. Quando o dono sai de escopo, o valor é liberado. É assim que Rust gerencia memória sem coletor de lixo.</td><td><code>LancamentoBalanceado::novo</code> toma posse do <code>Vec&lt;Partida&gt;</code> e o guarda sem copiar; <code>Ledger::carregar(armazem)</code> passa a ser o dono do armazém; <code>drop(l)</code> na demo.</td></tr>
+        <tr><td>Empréstimo (borrow): <code>&amp;</code> e <code>&amp;mut</code></td><td>Uma referência ao valor sem tomar posse. A regra: muitos empréstimos de leitura (<code>&amp;</code>) <em>ou</em> um único de escrita (<code>&amp;mut</code>), nunca os dois ao mesmo tempo. O "borrow checker" confere isso na compilação.</td><td><code>decidir_lancamento(&amp;self, ...)</code> não consegue alterar o estado; <code>aplicar(&amp;mut self, ...)</code> consegue; o comentário "Calcula antes" em <code>Estado::aplicar</code>.</td></tr>
+        <tr><td><code>String</code> e <code>&amp;str</code></td><td><code>String</code> é um texto com dono (alocado, pode crescer); <code>&amp;str</code> é um texto emprestado. Funções recebem <code>&amp;str</code> e fazem <code>to_string()</code> quando precisam guardar.</td><td><code>Partida::debito(conta: &amp;str, ...)</code>.</td></tr>
+        <tr><td><code>Option&lt;T&gt;</code></td><td>"Talvez haja um valor": <code>Some(valor)</code> ou <code>None</code>. Não existe <code>null</code> em Rust; o compilador obriga a tratar o caso vazio.</td><td><code>Centavos::somar</code> devolve <code>None</code> no estouro.</td></tr>
+        <tr><td><code>Result&lt;T, E&gt;</code> e <code>?</code></td><td>"Deu certo com T" (<code>Ok</code>) ou "deu errado com E" (<code>Err</code>). O erro faz parte do tipo de retorno; não há exceções escondidas. O <code>?</code> depois de uma chamada diz: se for <code>Err</code>, devolva o erro agora para quem me chamou (convertendo o tipo, se houver um <code>From</code>); se for <code>Ok</code>, tire o valor de dentro e siga.</td><td><code>LancamentoBalanceado::novo</code>; <code>Ledger::gravar</code> (o <code>ConflitoDeVersao</code> vira <code>ErroDoLedger</code> pelo <code>From</code>); <code>main</code>.</td></tr>
+        <tr><td><code>enum</code> com dados</td><td>Um tipo com um conjunto fechado de variantes, e cada variante pode carregar campos próprios. É mais que o enum de Java: parece mais com uma hierarquia selada de classes.</td><td><code>Evento</code> (dois formatos de fato), <code>ErroDeLancamento</code>, <code>ErroDoLedger</code>.</td></tr>
+        <tr><td><code>match</code></td><td>Compara um valor com padrões e desmonta os campos de dentro. É exaustivo: se faltar uma variante, não compila. Se um dia surgir um terceiro tipo de evento, todo <code>match</code> que o ignora vira erro de compilação.</td><td><code>Partida::efeito</code>, <code>Estado::aplicar</code>; padrões de fatia em <code>Evento::de_linha</code>.</td></tr>
+        <tr><td><code>struct</code>, <code>impl</code> e privacidade</td><td>Dados em <code>struct</code>, métodos em <code>impl</code>. Campos sem <code>pub</code> são privados ao módulo: é exatamente isso que impede criar um <code>LancamentoBalanceado</code> fora de <code>novo</code>.</td><td><code>LancamentoBalanceado</code>, <code>Centavos</code>.</td></tr>
+        <tr><td>Traits</td><td>Contrato de comportamento, parecido com uma interface. <code>impl Trait for Tipo</code> é onde o tipo cumpre o contrato. Várias traits da biblioteca padrão ligam operadores e formatação: <code>Neg</code> (o <code>-x</code>), <code>Display</code> (o <code>{}</code>), <code>From</code> (conversões usadas pelo <code>?</code>).</td><td><code>ArmazemDeEventos</code> (duas implementações); <code>Display</code> de <code>Centavos</code>.</td></tr>
+        <tr><td>Genéricos com restrição</td><td><code>Ledger&lt;A: ArmazemDeEventos&gt;</code> funciona com qualquer tipo <code>A</code> que implemente a trait. O compilador gera uma versão para cada tipo usado.</td><td><code>Ledger&lt;Arquivo&gt;</code> na demo, <code>Ledger&lt;EmMemoria&gt;</code> nos testes.</td></tr>
+        <tr><td>Newtype</td><td>Uma <code>struct</code> com um campo só, que embrulha um tipo existente para o compilador tratar como outro. Custo zero em execução.</td><td><code>struct Centavos(i64)</code>: não se soma centavos com um <code>i64</code> qualquer.</td></tr>
+        <tr><td><code>#[derive(...)]</code></td><td>Pede ao compilador que gere sozinho a implementação de traits comuns: <code>Debug</code> (imprimir com <code>{:?}</code>), <code>Clone</code> (cópia explícita com <code>.clone()</code>), <code>Copy</code> (cópia automática, para tipos pequenos), <code>PartialEq</code> (<code>==</code>), <code>Default</code> (valor inicial).</td><td>Em quase todo tipo; <code>Centavos</code> é <code>Copy</code>, <code>Partida</code> só <code>Clone</code> (tem uma <code>String</code>).</td></tr>
+        <tr><td>Closures e iteradores</td><td><code>|p| expressão</code> é uma função anônima. <code>.iter().map(...).filter(...).collect()</code> encadeia transformações sobre uma coleção.</td><td><code>Evento::para_linha</code>, <code>exportar_csv</code>, <code>soma_de_controle</code> (<code>fold</code>).</td></tr>
+        <tr><td><code>mut</code></td><td>Variáveis são imutáveis por padrão; <code>let mut</code> permite alterar. Quem lê o código sabe de relance o que muda.</td><td><code>let mut l = Ledger::carregar(...)</code> na demo.</td></tr>
+        <tr><td><code>#[cfg(test)]</code>, <code>#[test]</code> e <code>tests/</code></td><td>Testes unitários ficam dentro do módulo, num <code>mod testes</code> compilado só em <code>cargo test</code>. Arquivos em <code>tests/</code> são testes de integração que só veem a API pública.</td><td>Fim de cada <code>src/*.rs</code>; <code>tests/propriedades.rs</code>.</td></tr>
+      </tbody>
+    </table></div>
   </section>
 
   <section>
     <h2>Dupla entrada: o dinheiro só muda de conta</h2>
+    <p>Cada linha da tabela é um lançamento. Leia as colunas "Débito" e "Crédito" como "de que lado cada conta entra"; a última coluna traduz o efeito para linguagem comum. Repare que, na segunda linha, um débito de R$ 51,40 é equilibrado por dois créditos que somam o mesmo valor.</p>
     <div class="tabela"><table>
       <thead><tr><th>Lançamento</th><th>Débito</th><th>Crédito</th><th>Em palavras</th></tr></thead>
       <tbody>
@@ -36,27 +119,76 @@
       </tbody>
     </table></div>
     <p>Em todo lançamento, débitos = créditos. Consequência: a soma de "débitos menos créditos" de todas as contas do ledger é sempre zero. É a prova dos nove que o teste de propriedade confere em 300 sequências aleatórias.</p>
+    <p>Veja a conta com os números da demo: um depósito de R$ 1.500,00 e pagamentos de R$ 120,00, R$ 49,90 (mais R$ 1,50 de tarifa) e R$ 300,00. A coluna "bruto" é o que o ledger guarda; a última é o que ele mostra.</p>
+    <div class="tabela"><table>
+      <thead><tr><th>Conta</th><th>Natureza</th><th>Débitos</th><th>Créditos</th><th>Bruto (débitos − créditos)</th><th>Saldo mostrado</th></tr></thead>
+      <tbody>
+        <tr><td><code>bancos:aurora</code></td><td>ativo</td><td>1.500,00</td><td>120,00 + 49,90 + 300,00 = 469,90</td><td>+1.030,10</td><td>R$ 1.030,10 (mesmo sinal)</td></tr>
+        <tr><td><code>clientes:ana</code></td><td>passivo</td><td>120,00 + 51,40 + 300,00 = 471,40</td><td>1.500,00</td><td>−1.028,60</td><td>R$ 1.028,60 (sinal invertido)</td></tr>
+        <tr><td><code>receitas:tarifas</code></td><td>receita</td><td>0,00</td><td>1,50</td><td>−1,50</td><td>R$ 1,50 (sinal invertido)</td></tr>
+        <tr><td><strong>Total</strong></td><td></td><td>1.971,40</td><td>1.971,40</td><td><strong>0,00</strong></td><td></td></tr>
+      </tbody>
+    </table></div>
+    <p>A Ana depositou R$ 1.500,00 e gastou R$ 471,40 (R$ 469,90 em pagamentos mais R$ 1,50 de tarifa). Sobram R$ 1.028,60, que a plataforma deve a ela. O banco tem R$ 1,50 a mais do que a Ana tem na plataforma (R$ 1.030,10 contra R$ 1.028,60): é exatamente a tarifa, que é da plataforma. Tudo fecha.</p>
   </section>
 
   <section>
     <h2>Estrutura</h2>
+    <p>Este diagrama acompanha um comando "registrar lançamento" do começo ao fim, incluindo todas as saídas possíveis. Observe duas coisas: há três lugares onde o pedido pode parar sem gravar nada, e o estado em memória só muda depois que o evento foi gravado no log.</p>
     <figure>
       <pre class="mermaid">
 flowchart LR
   cmd(["comando: registrar lançamento"]) --> tipo["LancamentoBalanceado::novo<br/>valida ou devolve Err"]
+  tipo -->|Err| erro1["ErroDeLancamento<br/>nada chega ao ledger"]
   tipo -->|só um tipo validado passa| decidir["Estado::decidir_lancamento<br/>idempotência + contas + saldo"]
+  decidir -->|chave já vista| ja["Registro::JaRegistrado<br/>nada é gravado"]
+  decidir -->|regra violada| erro2["ErroDoLedger<br/>ex.: SaldoFicariaNegativo"]
   decidir -->|eventos| anexar["Armazém::anexar<br/>versão esperada"]
+  anexar -->|versão mudou| conflito["ConflitoDeVersao<br/>quem chamou relê e decide de novo"]
+  anexar -->|acrescenta no fim| log[("log de eventos<br/>uma linha por evento")]
   anexar -->|ok| aplicar["Estado::aplicar"]
-  anexar -->|versão mudou| conflito["ConflitoDeVersao<br/>relê e decide de novo"]
-  log[("log de eventos<br/>uma linha por evento")] --> replay["Estado::de_eventos"] --> aplicar
-  anexar --> log
+  log -->|na carga| replay["Estado::de_eventos<br/>replay"] --> aplicar
       </pre>
       <figcaption>Comando decide, evento registra, estado é consequência. O estado nunca é gravado: é recalculado a partir do log.</figcaption>
     </figure>
+    <p>Como ler:</p>
+    <ol>
+      <li><strong>Comando → <code>LancamentoBalanceado::novo</code>.</strong> Antes de falar com o ledger, quem chama monta as partidas e pede o tipo validado. Se débitos e créditos não baterem, sai um <code>ErroDeLancamento</code> e o fluxo acaba aqui, sem tocar em nada.</li>
+      <li><strong>Tipo validado → <code>decidir_lancamento</code>.</strong> Agora vêm as regras que dependem do estado, e que o tipo sozinho não consegue garantir: a chave já foi vista? as contas existem? algum saldo ficaria negativo?</li>
+      <li><strong>Chave já vista → <code>JaRegistrado</code>.</strong> A idempotência vem antes de tudo. Uma repetição responde "já registrado" e não grava nada, mesmo que o saldo de hoje não permitisse mais o lançamento.</li>
+      <li><strong>Regra violada → <code>ErroDoLedger</code>.</strong> Conta inexistente ou saldo insuficiente. Também sem gravar nada.</li>
+      <li><strong>Eventos → <code>anexar</code>.</strong> A decisão produziu um evento <code>LancamentoRegistrado</code>. O armazém só o aceita se a versão do log ainda for a que o estado leu.</li>
+      <li><strong>Versão mudou → <code>ConflitoDeVersao</code>.</strong> Outro comando gravou no meio. A decisão foi tomada olhando um estado velho, então não vale: quem chamou relê e decide de novo (o <code>Ledger</code> não repete sozinho).</li>
+      <li><strong>Ok → log e <code>aplicar</code>.</strong> O evento vai para o fim do log e, só depois, o estado em memória o incorpora. Se a ordem fosse inversa e a gravação falhasse, a memória mostraria um saldo que o log não tem.</li>
+      <li><strong>Log → replay → <code>aplicar</code>.</strong> Ao carregar, o ledger lê o log desde o início e passa cada evento pelo mesmo <code>aplicar</code>. Como é o mesmo código, o estado reconstruído é igual ao que havia antes.</li>
+    </ol>
   </section>
 
   <section>
     <h2>A invariante que o compilador cobra</h2>
+    <p>Uma invariante é uma regra que vale sempre; aqui, "todo lançamento no ledger está balanceado". O comum é conferir isso com um <code>if</code> dentro do método que grava. O problema: basta outro método, escrito meses depois, esquecer o <code>if</code>. Compare as duas abordagens (código ilustrativo):</p>
+    <div class="codigo-par">
+      <div class="bloco"><span class="rotulo antes">antes: validar e seguir com o mesmo tipo</span><pre class="codigo">fn registrar(&amp;mut self, partidas: Vec&lt;Partida&gt;) -&gt; Result&lt;(), Erro&gt; {
+    validar(&amp;partidas)?;   // e se alguém esquecer esta linha?
+    self.gravar(partidas)
+}
+
+// meses depois, em outro arquivo:
+fn importar_lote(&amp;mut self, lote: Vec&lt;Vec&lt;Partida&gt;&gt;) {
+    for p in lote {
+        self.gravar(p);    // compila, e o ledger fica desbalanceado
+    }
+}</pre></div>
+      <div class="bloco"><span class="rotulo depois">depois: a validação produz um tipo novo</span><pre class="codigo">// a única porta de entrada:
+let l = LancamentoBalanceado::novo("pagamento", "E2EPG1", partidas)?;
+ledger.registrar("pg-1", DIA, &amp;l)?;
+
+// qualquer atalho é erro de compilação:
+ledger.registrar("pg-1", DIA, &amp;partidas);
+//                            ^^^^^^^^^ esperava &amp;LancamentoBalanceado,
+//                                      recebeu &amp;Vec&lt;Partida&gt;</pre></div>
+    </div>
+    <p>No trecho real abaixo, procure três coisas: os campos de <code>LancamentoBalanceado</code> não têm <code>pub</code> (ninguém de fora monta um à mão); <code>novo</code> devolve <code>Result</code>, então quem chama é obrigado a tratar a recusa; e o <code>Ok(...)</code> só aparece na última linha, depois de todas as conferências. O <code>?</code> depois de <code>ok_or(ErroDeLancamento::Estouro)</code> devolve o erro de estouro na hora, sem precisar de um <code>if</code>.</p>
     <div class="bloco"><span class="rotulo">src/lancamento.rs</span><pre class="codigo" data-regiao="05-ledger/src/lancamento.rs#balanceado">/// Um lançamento que JÁ foi validado. Os campos são privados e o único jeito de criar um é
 /// [`LancamentoBalanceado::novo`], que confere as regras. Como o ledger só aceita este tipo,
 /// um lançamento desbalanceado não compila como argumento de `Ledger::registrar`: ele
@@ -73,16 +205,24 @@ pub struct LancamentoBalanceado {
 }
 
 impl LancamentoBalanceado {
+    // `Result&lt;T, E&gt;` é "deu certo com T" (`Ok`) ou "deu errado com E" (`Err`). Em Rust o erro
+    // faz parte do tipo de retorno: não há exceção escondida, e quem chama tem de tratar.
+    // `partidas: Vec&lt;Partida&gt;` sem `&amp;`: a função recebe a posse do vetor (ownership). Se ele
+    // for válido, é guardado sem cópia dentro do lançamento; quem chamou não pode mais usá-lo.
     pub fn novo(descricao: &amp;str, referencia: &amp;str, partidas: Vec&lt;Partida&gt;) -&gt; Result&lt;Self, ErroDeLancamento&gt; {
         if partidas.len() &lt; 2 {
             return Err(ErroDeLancamento::MenosDeDuasPartidas);
         }
         let mut debitos = Centavos::ZERO;
         let mut creditos = Centavos::ZERO;
+        // `&amp;partidas`: percorre emprestando, sem tirar a posse; o vetor ainda é usado no fim.
         for p in &amp;partidas {
             if !p.valor.eh_positivo() {
                 return Err(ErroDeLancamento::ValorNaoPositivo { conta: p.conta.clone() });
             }
+            // `ok_or(...)` transforma o Option da soma num Result (None vira Err(Estouro)), e
+            // o `?` no fim devolve esse erro na hora para quem chamou `novo`; se for Ok, tira
+            // o valor de dentro e segue.
             match p.lado {
                 Lado::Debito =&gt; debitos = debitos.somar(p.valor).ok_or(ErroDeLancamento::Estouro)?,
                 Lado::Credito =&gt; creditos = creditos.somar(p.valor).ok_or(ErroDeLancamento::Estouro)?,
@@ -91,27 +231,46 @@ impl LancamentoBalanceado {
         if debitos != creditos {
             return Err(ErroDeLancamento::Desbalanceado { debitos, creditos });
         }
+        // Só aqui, com tudo conferido, o tipo validado passa a existir.
         Ok(LancamentoBalanceado { descricao: descricao.to_string(), referencia: referencia.to_string(), partidas })
     }</pre></div>
+    <p>Sem essa técnica, a garantia dependeria da disciplina de cada pessoa que mexe no código. Com ela, depende do compilador, que não esquece. Repare que o tipo garante só o que dá para conferir olhando o próprio lançamento (balanceado, valores positivos, pelo menos duas partidas). O que depende do estado do ledger (a conta existe? há saldo?) fica para <code>decidir_lancamento</code>, mais abaixo.</p>
     <div class="nota ok">Experimente no código: tente chamar <code>ledger.registrar("x", dia, &amp;vec![Partida::debito(...)])</code>. Não compila: <code>registrar</code> pede <code>&amp;LancamentoBalanceado</code>, e o único caminho até ele passa pela validação.</div>
   </section>
 
   <section>
     <h2>Eventos, estado e concorrência</h2>
+    <p>O ledger não guarda saldos: guarda eventos. Concretamente, depois dos cenários 1 e 2 da demo, o arquivo de eventos tem estas 7 linhas (os campos são separados por TAB, mostrado aqui como <code>→</code>; cada partida é <code>conta:lado:centavos</code>, com <code>D</code> para débito e <code>C</code> para crédito):</p>
+    <pre class="saida">ContaAberta→bancos:aurora→Ativo→false
+ContaAberta→clientes:ana→Passivo→false
+ContaAberta→receitas:tarifas→Receita→false
+LancamentoRegistrado→dep-1→2027-01-04→depósito→DEP-1→bancos:aurora:D:150000;clientes:ana:C:150000
+LancamentoRegistrado→pg-1→2027-01-04→pagamento→E2EPG1→clientes:ana:D:12000;bancos:aurora:C:12000
+LancamentoRegistrado→pg-2→2027-01-04→pagamento→E2EPG2→clientes:ana:D:5140;bancos:aurora:C:4990;receitas:tarifas:C:150
+LancamentoRegistrado→pg-3→2027-01-04→pagamento→E2EPG3→clientes:ana:D:30000;bancos:aurora:C:30000</pre>
+    <p>Nenhuma linha diz "saldo". Os saldos são calculados pelo <code>Estado</code>, à esquerda abaixo: procure o <code>match</code> em <code>aplicar</code>, que trata cada tipo de evento, e repare que ele não devolve erro nem confere regra nenhuma (um evento é um fato, não um pedido). À direita, <code>decidir_lancamento</code> faz o oposto: só confere regras e devolve eventos, sem alterar nada (recebe <code>&amp;self</code>, empréstimo só de leitura). Separar "decidir" de "aplicar" é o que permite usar o mesmo <code>aplicar</code> no replay.</p>
     <div class="codigo-par">
       <div class="bloco"><span class="rotulo">src/ledger.rs</span><pre class="codigo" data-regiao="05-ledger/src/ledger.rs#estado">/// O estado reconstruído a partir dos eventos. Nada aqui é gravado diretamente: se este
 /// código mudar (uma projeção nova, um bug corrigido), basta reprocessar os eventos.
 #[derive(Debug, Default, Clone)]
 pub struct Estado {
+    // Para cada conta aberta: a natureza e se pode ficar negativa. A tupla `(A, B)` é um
+    // par de valores sem nome.
     contas: HashMap&lt;String, (Natureza, bool)&gt;,
     /// Saldo bruto de cada conta como "débitos menos créditos".
+    // BTreeMap (ordenado pelo nome) em vez de HashMap: a listagem de contas sai sempre na
+    // mesma ordem, e a saída da demo e os testes ficam estáveis.
     brutos: BTreeMap&lt;String, Centavos&gt;,
+    // Chaves de idempotência já registradas.
     chaves: HashSet&lt;String&gt;,
+    // Projeção de leitura: as linhas de extrato de cada conta, na ordem dos eventos.
     extratos: HashMap&lt;String, Vec&lt;LinhaDeExtrato&gt;&gt;,
+    // Quantos eventos já foram aplicados; é a versão "lida" que vai para `anexar`.
     versao: u64,
 }
 
 impl Estado {
+    /// Replay: parte do estado vazio e aplica cada evento, em ordem.
     pub fn de_eventos(eventos: &amp;[Evento]) -&gt; Estado {
         let mut e = Estado::default();
         for ev in eventos {
@@ -121,16 +280,23 @@ impl Estado {
     }
 
     /// Aplica um evento. Não valida nada: eventos são fatos, já aconteceram.
+    // `&amp;mut self`: empréstimo exclusivo, com permissão de alterar o estado.
     pub fn aplicar(&amp;mut self, ev: &amp;Evento) {
         match ev {
             Evento::ContaAberta { conta, natureza, pode_ficar_negativa } =&gt; {
+                // `clone()` faz uma cópia própria do texto: o evento continua dono do dele.
                 self.contas.insert(conta.clone(), (*natureza, *pode_ficar_negativa));
+                // `entry(...).or_default()`: pega o saldo da conta, criando com zero se não
+                // existir. A conta aparece nas listagens mesmo antes do primeiro lançamento.
                 self.brutos.entry(conta.clone()).or_default();
             }
             Evento::LancamentoRegistrado { chave, data, descricao, referencia, partidas } =&gt; {
                 self.chaves.insert(chave.clone());
                 for p in partidas {
                     let bruto = self.brutos.entry(p.conta.clone()).or_default();
+                    // Se a soma estourasse, o saldo ficaria como estava. Na prática não
+                    // acontece: `decidir_lancamento` já recusou qualquer estouro antes de
+                    // gravar, e aqui não cabe erro porque o evento já é fato.
                     *bruto = bruto.somar(p.efeito()).unwrap_or(*bruto);
                     // Calcula antes: o borrow checker não deixa ler `self` enquanto `self.extratos` está emprestado para escrita.
                     let efeito = self.no_sentido_da_conta(&amp;p.conta, p.efeito());
@@ -147,11 +313,21 @@ impl Estado {
     }</pre></div>
       <div class="bloco"><span class="rotulo">src/ledger.rs</span><pre class="codigo" data-regiao="05-ledger/src/ledger.rs#decidir">/// Decide um lançamento: devolve os eventos a gravar, `None` se a chave já foi vista
 /// (idempotência), ou o erro de regra. Não muda nada; quem grava é o `Ledger`.
+// `&amp;self` (e não `&amp;mut self`): o compilador garante que decidir não altera o estado.
+// O tipo de retorno tem três saídas: Ok(Some(eventos)), Ok(None) e Err(erro).
 pub fn decidir_lancamento(&amp;self, chave: &amp;str, data: &amp;str, l: &amp;LancamentoBalanceado) -&gt; Result&lt;Option&lt;Vec&lt;Evento&gt;&gt;, ErroDoLedger&gt; {
+    // Idempotência vem primeiro: um evento duplicado (a saga repetindo o passo depois
+    // de um timeout) responde "já registrado" mesmo que o saldo agora não desse mais.
+    // A chave identifica a operação; o conteúdo não é comparado.
     if self.chaves.contains(chave) {
         return Ok(None);
     }
+    // Cada partida é conferida contra o saldo atual da sua conta. Limite: se a mesma
+    // conta aparecesse em duas partidas do mesmo lançamento, cada uma seria conferida
+    // sozinha, e não a soma das duas.
     for p in l.partidas() {
+        // `ok_or_else(|| ...)`: None vira Err com o erro montado só se precisar; o `?`
+        // devolve esse erro para quem chamou.
         let (_, pode_negativa) = self.contas.get(&amp;p.conta).ok_or_else(|| ErroDoLedger::ContaInexistente(p.conta.clone()))?;
         let atual = self.saldo(&amp;p.conta);
         let efeito = self.no_sentido_da_conta(&amp;p.conta, p.efeito());
@@ -169,49 +345,110 @@ pub fn decidir_lancamento(&amp;self, chave: &amp;str, data: &amp;str, l: &amp;La
     }]))
 }</pre></div>
     </div>
+    <p>Agora o armazém. O trecho é só a trait, o contrato que qualquer armazém cumpre; as duas implementações (<code>EmMemoria</code> e <code>Arquivo</code>) ficam no mesmo arquivo. Procure o parâmetro <code>versao_esperada</code> de <code>anexar</code>: é ele que transforma "acrescente este evento" em "acrescente este evento <em>se ninguém tiver gravado desde que eu li</em>". E repare que <code>anexar</code> pede <code>&amp;mut self</code> (acesso exclusivo), enquanto <code>ler_tudo</code> e <code>versao</code> pedem só <code>&amp;self</code>.</p>
     <div class="bloco"><span class="rotulo">src/armazem.rs</span><pre class="codigo" data-regiao="05-ledger/src/armazem.rs#armazem">/// O contrato de qualquer armazém de eventos. `anexar` só grava se a versão atual for a
 /// esperada: dois comandos concorrentes que leram a mesma versão não conseguem gravar os dois.
 /// O perdedor recebe `ConflitoDeVersao`, relê o estado e tenta de novo (ou desiste).
+// `trait`: um contrato de métodos, como uma interface. Qualquer tipo que implemente os três
+// métodos pode ser usado como armazém pelo `Ledger`.
+// `&amp;mut self` em `anexar`: gravar exige empréstimo exclusivo (de escrita); `&amp;self` nos
+// outros dois: ler só precisa de empréstimo compartilhado. O compilador garante que ninguém
+// lê o armazém enquanto outro trecho o modifica.
 pub trait ArmazemDeEventos {
     fn anexar(&amp;mut self, versao_esperada: u64, eventos: &amp;[Evento]) -&gt; Result&lt;u64, ConflitoDeVersao&gt;;
     fn ler_tudo(&amp;self) -&gt; Vec&lt;Evento&gt;;
     fn versao(&amp;self) -&gt; u64;
 }</pre></div>
+    <p>Sem a versão esperada, o "ler, decidir, gravar" teria uma janela: entre a leitura e a gravação, outro processo pode gastar o mesmo dinheiro. O diagrama a seguir mostra essa janela e como a versão a fecha. É o cenário 6 da demo: a Ana tem R$ 1.018,60, e dois processos tentam gastar R$ 900,00 cada ao mesmo tempo. Na demo, os "dois processos" são duas cópias do <code>Estado</code> no mesmo programa, lendo o mesmo armazém em memória; o efeito é o mesmo.</p>
     <figure>
       <pre class="mermaid">
 sequenceDiagram
+  autonumber
   participant A as Processo A
   participant B as Processo B
-  participant L as Log de eventos (versão 3)
-  A->>L: lê tudo (versão 3, saldo da Ana R$ 1.018,60)
-  B->>L: lê tudo (versão 3, saldo da Ana R$ 1.018,60)
+  participant L as Log de eventos
+  A->>L: lê tudo: versão 3, saldo da Ana R$ 1.018,60
+  B->>L: lê tudo: versão 3, saldo da Ana R$ 1.018,60
   A->>A: decide gastar R$ 900: ok
   B->>B: decide gastar R$ 900: ok
-  A->>L: anexar(versão esperada 3)
-  L-->>A: ok, versão 4
-  B->>L: anexar(versão esperada 3)
-  L-->>B: ConflitoDeVersao (atual 4)
-  B->>L: relê (saldo R$ 118,60) e decide de novo
-  B-->>B: recusado: ficaria negativo
+  A->>L: anexar com versão esperada 3
+  L-->>A: ok, agora versão 4
+  B->>L: anexar com versão esperada 3
+  L-->>B: ConflitoDeVersao, esperada 3, atual 4
+  B->>L: relê: versão 4, saldo R$ 118,60
+  B->>B: decide de novo: recusado, ficaria negativo
       </pre>
       <figcaption>Controle de concorrência otimista: ninguém trava nada na leitura; a gravação confere se o mundo ainda é o que foi lido.</figcaption>
     </figure>
+    <ol>
+      <li><strong>1 e 2, as leituras.</strong> Os dois leem o log na mesma versão. Ninguém trava nada: ler é livre.</li>
+      <li><strong>3 e 4, as decisões.</strong> Cada um confere o saldo na sua cópia do estado: R$ 1.018,60 cobre R$ 900,00. As duas checagens passam, e estão certas para o que cada um viu.</li>
+      <li><strong>5 e 6, A grava primeiro.</strong> A versão do log ainda é 3, igual à esperada: o evento entra e o log vai para a versão 4.</li>
+      <li><strong>7 e 8, B tenta gravar.</strong> B também espera a versão 3, mas o log já está em 4. A gravação é recusada com <code>ConflitoDeVersao</code>. Sem essa conferência, os dois gastos entrariam e a Ana ficaria com −R$ 781,40, numa conta que não pode ficar negativa.</li>
+      <li><strong>9 e 10, B relê e decide de novo.</strong> Agora com o gasto de A incluído: sobram R$ 118,60, e o segundo gasto de R$ 900,00 é recusado pela regra de saldo. O conflito não é um erro final; é um "decida de novo com os dados atuais".</li>
+    </ol>
+    <p>O outro mecanismo central é a durabilidade: o que acontece quando o processo cai. O diagrama seguinte acompanha uma gravação no armazém em arquivo, a queda do processo e a carga de um processo novo. Observe em que momento o ledger passa a considerar o evento gravado.</p>
+    <figure>
+      <pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant Led as Ledger
+  participant Arq as Arquivo
+  participant D as Disco
+  participant N as Processo novo
+  Led->>Arq: anexar com versão esperada 6
+  Arq->>Arq: versão do cache é 6: confere
+  Arq->>D: acrescenta a linha no fim e faz fsync
+  D-->>Arq: bytes gravados no disco
+  Arq->>Arq: cache recebe o evento, versão 7
+  Arq-->>Led: ok, versão 7
+  Led->>Led: Estado::aplicar
+  Note over Led,Arq: o processo cai: a memória some, o arquivo fica
+  N->>D: Arquivo::abrir lê linha por linha
+  D-->>N: 7 linhas válidas, linha cortada seria pulada
+  N->>N: Estado::de_eventos: mesmos saldos, soma de controle zero
+      </pre>
+      <figcaption>Gravar primeiro, confirmar depois: o evento só conta como registrado quando está no disco, e a memória pode sempre ser refeita a partir dele.</figcaption>
+    </figure>
+    <ol>
+      <li><strong>1 e 2.</strong> Mesma conferência de versão de antes, agora contra o cache em memória do <code>Arquivo</code>.</li>
+      <li><strong>3 e 4, append e fsync.</strong> A linha vai para o fim do arquivo (nada é sobrescrito) e o <code>fsync</code> só volta quando ela está no disco. Se o processo cair antes disso, a gravação não foi confirmada a ninguém e o ledger não a aplicou: nada se perde que alguém julgue gravado.</li>
+      <li><strong>5 a 7, só então a memória.</strong> O cache e o <code>Estado</code> são atualizados depois do disco. Na ordem inversa, uma falha de disco deixaria a memória com um saldo que o arquivo não tem.</li>
+      <li><strong>A queda.</strong> Tudo o que estava em memória (cache, estado, saldos) some. Não tem problema: nada disso era a fonte da verdade.</li>
+      <li><strong>9 e 10, a carga.</strong> O processo novo lê o arquivo linha por linha. Uma linha cortada no meio (queda durante a escrita) não tem o número certo de campos, não passa em <code>Evento::de_linha</code> e é pulada.</li>
+      <li><strong>11, o replay.</strong> Os eventos passam pelo mesmo <code>aplicar</code> e dão os mesmos saldos: é o cenário 7 da demo.</li>
+    </ol>
   </section>
 
   <section>
     <h2>Testes baseados em propriedades</h2>
     <p>Em vez de "este exemplo dá este resultado", cada teste afirma algo que vale para <em>qualquer</em> sequência de operações e gera centenas delas, com depósitos, pagamentos, tarifas, chaves repetidas e pagamentos grandes demais:</p>
-    <ul>
-      <li>a soma de controle é sempre zero;</li>
-      <li>nenhuma conta de cliente fica negativa;</li>
-      <li>reprocessar os eventos dá exatamente o mesmo estado;</li>
-      <li>registrar duas vezes é o mesmo que uma.</li>
-    </ul>
+    <div class="tabela"><table>
+      <thead><tr><th>Teste</th><th>Propriedade</th><th>Que bug ele pegaria</th></tr></thead>
+      <tbody>
+        <tr><td><code>a_soma_de_controle_e_sempre_zero</code></td><td>a soma de "débitos menos créditos" de todas as contas é sempre zero (300 sequências de 60 operações)</td><td>uma partida aplicada com o sinal errado, ou um lançamento gravado pela metade</td></tr>
+        <tr><td><code>nenhuma_conta_de_cliente_fica_negativa</code></td><td>depois de qualquer sequência, nenhum cliente tem saldo abaixo de zero (300 sequências)</td><td>a checagem de saldo feita no sentido errado da conta, ou esquecida para a tarifa</td></tr>
+        <tr><td><code>reprocessar_os_eventos_da_o_mesmo_estado</code></td><td>o estado reconstruído só a partir do log é igual ao estado em uso (100 sequências)</td><td>algum dado que muda a memória sem virar evento, e que o replay perderia</td></tr>
+        <tr><td><code>registrar_duas_vezes_e_o_mesmo_que_uma</code></td><td>a mesma chave registrada duas vezes grava um único evento (100 sequências)</td><td>a chave de idempotência não ser anotada, ou ser conferida depois de gravar</td></tr>
+      </tbody>
+    </table></div>
+    <p>Como as sequências são geradas: em cada operação, sorteia-se um cliente, um valor de R$ 0,01 a R$ 500,00 e o tipo (um terço de depósitos, dois terços de pagamentos com tarifa de até R$ 2,99). Em uma de cada dez operações, a chave de uma operação anterior é reaproveitada, para simular duplicatas. Erros de regra (saldo insuficiente, por exemplo) são esperados e ignorados: o que se confere é a propriedade no fim.</p>
     <p class="hint">O gerador é um xorshift escrito à mão; a semente vai na mensagem de falha para reproduzir. O crate <code>proptest</code> faz o mesmo e ainda reduz o exemplo ao menor caso que falha (shrinking).</p>
   </section>
 
   <section>
     <h2>Saída da demo</h2>
+    <p>A demo roda oito cenários em sequência, cada um com um título numerado. O que observar em cada um:</p>
+    <ol>
+      <li><strong>Abertura e depósito.</strong> As três contas aparecem (a de tarifas com R$ 0,00) e o depósito credita a Ana e debita o banco pelo mesmo valor.</li>
+      <li><strong>Três pagamentos.</strong> O banco fica com R$ 1,50 a mais que a Ana: é a tarifa, que foi para <code>receitas:tarifas</code>.</li>
+      <li><strong>Desbalanceado.</strong> O erro sai de <code>LancamentoBalanceado::novo</code>, antes de o ledger ser envolvido; nem há como tentar registrá-lo.</li>
+      <li><strong>Repetição.</strong> <code>JaRegistrado</code>, e o saldo da Ana não muda.</li>
+      <li><strong>Saldo insuficiente.</strong> O lançamento é balanceado (passou pelo tipo), mas a regra de saldo do ledger o recusa. "movimento" é o efeito no sentido da conta: −R$ 5.000,00 na Ana.</li>
+      <li><strong>Concorrência.</strong> As duas checagens passam, A grava, B recebe o conflito e, relendo, é recusado. Veja o diagrama da seção anterior.</li>
+      <li><strong>Replay.</strong> 7 eventos (3 aberturas, 1 depósito, 3 pagamentos; a repetição e o recusado não geraram evento) dão os mesmos saldos, e a soma de controle é zero.</li>
+      <li><strong>Exportação.</strong> O CSV da conta do banco que vai para o exemplo 07: depósito positivo, pagamentos negativos (saída de dinheiro do banco), cada um com o seu EndToEndId.</li>
+    </ol>
     <pre class="saida" data-saida="05-ledger">1. Abrindo contas e registrando o depósito inicial da Ana
   bancos:aurora      R$ 1.500,00
   clientes:ana       R$ 1.500,00
@@ -255,10 +492,17 @@ data;referencia;descricao;valor_centavos
 
   <section>
     <h2>Limites</h2>
+    <p>O exemplo é pequeno de propósito. Estes são os pontos em que ele simplifica, e o que se faz em produção:</p>
     <ul>
       <li>Um único stream de eventos para o ledger todo: simples e correto, mas serializa todas as gravações. Em escala, um stream por conta (ou por grupo de contas) e lançamentos entre streams com saga.</li>
       <li>Replay completo a cada carga. Com milhões de eventos, grave snapshots periódicos e reprocesse só o que veio depois.</li>
       <li>Uma moeda só. Multimoeda pede contas por moeda e lançamentos de câmbio explícitos.</li>
+      <li>O armazém em arquivo confere a versão contra a cópia em memória do próprio processo, não contra o arquivo. Dois processos abrindo o mesmo arquivo não enxergariam as gravações um do outro; a proteção do cenário 6 vale dentro de um processo. Num banco de dados, a chave única em <code>(stream, versao)</code> faz o segundo <code>INSERT</code> falhar, qualquer que seja o processo.</li>
+      <li>A linha cortada por uma queda é pulada na leitura, mas continua no arquivo, e sem <code>\n</code> no fim. A próxima gravação seria colada nela e também ficaria ilegível no replay seguinte. Um armazém de verdade trunca o arquivo no último evento válido ao abrir (ou grava um tamanho e um checksum por registro).</li>
+      <li>Falha de disco ao gravar volta como <code>ConflitoDeVersao</code>, o que induz quem chama a reler e tentar de novo. Um tipo de erro próprio seria mais honesto.</li>
+      <li>A idempotência compara só a chave. A mesma chave com um lançamento diferente também responde <code>JaRegistrado</code>; em produção, guarde um resumo do pedido com a chave e recuse com erro se o conteúdo divergir.</li>
+      <li>A checagem de saldo olha cada partida sozinha. Um lançamento com duas partidas na mesma conta seria conferido partida a partida, e não pela soma das duas.</li>
+      <li>O CSV não escapa o <code>;</code>: uma descrição com ponto e vírgula quebraria as colunas. Com o crate <code>csv</code>, as aspas resolvem.</li>
     </ul>
   </section>
 
@@ -272,10 +516,10 @@ data;referencia;descricao;valor_centavos
 
   <section>
     <h2>Exercícios para evoluir</h2>
-    <div class="exercicio"><span class="nivel">básico</span><p>Adicione a projeção "saldo em uma data": dado um dia, reprocesse só os eventos até ele.</p></div>
-    <div class="exercicio"><span class="nivel">médio</span><p>Exponha o ledger por HTTP com <code>axum</code> (<code>POST /lancamentos</code>, <code>GET /contas/{id}/extrato</code>) e use-o como atividade real na saga do exemplo 04.</p></div>
-    <div class="exercicio"><span class="nivel">médio</span><p>Troque o teste de propriedades escrito à mão por <code>proptest</code> e quebre o código de propósito (tire a checagem de saldo negativo) para ver o shrinking em ação.</p></div>
-    <div class="exercicio"><span class="nivel">avançado</span><p>Snapshots: a cada 1.000 eventos, grave o estado serializado; na carga, leia o último snapshot e reprocesse só o resto. Prove com um teste que o resultado é idêntico ao replay completo.</p></div>
+    <div class="exercicio"><span class="nivel">básico</span><p>Adicione a projeção "saldo em uma data": dado um dia, reprocesse só os eventos até ele.</p><p><strong>Por onde começar:</strong> em <code>src/ledger.rs</code>, escreva uma função que recebe <code>&amp;[Evento]</code> e uma data, filtra os <code>LancamentoRegistrado</code> com <code>data &lt;= dia</code> (texto "AAAA-MM-DD" ordena certo como texto) e mantém todos os <code>ContaAberta</code>; depois chame <code>Estado::de_eventos</code>. Teste: o saldo da Ana no dia 3 é R$ 0,00 e no dia 4 é R$ 1.028,60.</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>Exponha o ledger por HTTP com <code>axum</code> (<code>POST /lancamentos</code>, <code>GET /contas/{id}/extrato</code>) e use-o como atividade real na saga do exemplo 04.</p><p><strong>Por onde começar:</strong> crie um binário novo no crate com <code>axum</code> e <code>tokio</code> nas dependências; guarde o <code>Ledger</code> num <code>Arc&lt;Mutex&lt;...&gt;&gt;</code> compartilhado pelos handlers. Mapeie <code>JaRegistrado</code> para 200, <code>Registrado</code> para 201, <code>SaldoFicariaNegativo</code> para 422 e <code>Conflito</code> para 409. A chave de idempotência vem no cabeçalho <code>Idempotency-Key</code>, como na API do exemplo 03.</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>Troque o teste de propriedades escrito à mão por <code>proptest</code> e quebre o código de propósito (tire a checagem de saldo negativo) para ver o shrinking em ação.</p><p><strong>Por onde começar:</strong> adicione <code>proptest</code> em <code>[dev-dependencies]</code> de <code>05-ledger/Cargo.toml</code>; transforme cada operação num <code>enum</code> (depósito, pagamento, repetição) e gere um <code>Vec</code> delas com <code>prop::collection::vec</code>. Depois comente o <code>if !pode_negativa ...</code> de <code>decidir_lancamento</code> e rode <code>cargo test</code>: o proptest deve reduzir a falha a dois ou três passos.</p></div>
+    <div class="exercicio"><span class="nivel">avançado</span><p>Snapshots: a cada 1.000 eventos, grave o estado serializado; na carga, leia o último snapshot e reprocesse só o resto. Prove com um teste que o resultado é idêntico ao replay completo.</p><p><strong>Por onde começar:</strong> o snapshot precisa guardar todos os campos de <code>Estado</code> (inclusive <code>chaves</code> e <code>versao</code>, senão a idempotência e o controle de versão quebram depois da carga). Comece escrevendo o teste: replay completo versus snapshot mais o resto, comparando saldos, extratos e versão; use o gerador de <code>tests/propriedades.rs</code> para produzir os eventos.</p></div>
   </section>
 
   <section>
@@ -283,6 +527,11 @@ data;referencia;descricao;valor_centavos
     <details><summary>Por que não guardar só o saldo e atualizá-lo?</summary><p>Porque o saldo é uma conclusão, não um fato. Guardando só ele, não há como explicar como se chegou ali, auditar, corrigir um bug de cálculo ou responder "quanto era na quinta". Com os eventos, o saldo se recalcula; o contrário não existe.</p></details>
     <details><summary>O que é "parse, don't validate"?</summary><p>Em vez de validar os dados e continuar com o mesmo tipo (e torcer para ninguém esquecer de validar antes), a validação produz um tipo novo que só existe se os dados forem válidos. A garantia viaja com o valor, e o compilador impede usar um valor não validado.</p></details>
     <details><summary>Por que dinheiro em inteiro de centavos?</summary><p>Porque ponto flutuante binário não representa 0,1 exatamente: somas de centavos acumulam erro. Inteiros são exatos, e a soma verificada (<code>checked_add</code>) transforma estouro em erro em vez de dar a volta em silêncio.</p></details>
+    <details><summary>A soma de controle deu zero. Isso prova que o ledger está certo?</summary><p>Não. Prova só que nenhum lançamento criou ou destruiu dinheiro. Um lançamento com a conta errada (debitar o Bruno em vez da Ana) continua balanceado e a soma continua zero. Por isso existem as outras defesas: regras de saldo, idempotência e, no fim do dia, a reconciliação com o extrato do banco, que é uma fonte independente.</p></details>
+    <details><summary>Controle de concorrência otimista ou pessimista: quando usar cada um?</summary><p>Pessimista trava o recurso na leitura (por exemplo, <code>SELECT ... FOR UPDATE</code>) e faz os outros esperarem; é melhor quando os conflitos são frequentes, porque ninguém desperdiça trabalho. Otimista não trava nada e confere na gravação; é melhor quando os conflitos são raros, porque ninguém espera. Num ledger com um stream por conta, duas gravações simultâneas na mesma conta são raras, e o otimista combina bem com um log só de acréscimo: a conferência é só "a versão ainda é N?".</p></details>
+    <details><summary>Como você corrige um lançamento errado num ledger baseado em eventos?</summary><p>Com um lançamento novo, de estorno, com os lados trocados, e depois o lançamento correto. O evento original nunca é alterado nem apagado: a auditoria precisa ver o erro e a correção. Se houver um bug no cálculo (e não nos fatos), corrige-se o código de <code>aplicar</code> e se faz o replay.</p></details>
+    <details><summary>Por que a idempotência é conferida antes da regra de saldo?</summary><p>Porque uma repetição precisa receber a mesma resposta da primeira vez. Se o saldo fosse conferido antes, um pagamento já registrado poderia ser recusado na repetição ("saldo insuficiente", justamente porque ele já foi descontado), e quem repetiu acharia que o pagamento falhou. Em <code>decidir_lancamento</code>, a chave é a primeira coisa a ser olhada.</p></details>
+    <details><summary>O que o borrow checker de Rust garante neste código que outra linguagem não garantiria?</summary><p>Que um método que recebe <code>&amp;self</code>, como <code>decidir_lancamento</code>, não altera o estado, e que ninguém lê o estado enquanto outro trecho o modifica por <code>&amp;mut self</code>. Em Java ou Go, isso depende de disciplina e de revisão de código; em Rust, a violação não compila. O comentário "Calcula antes" em <code>Estado::aplicar</code> mostra o compilador recusando uma ordem de operações que misturaria as duas coisas.</p></details>
   </section>
 
   <section>

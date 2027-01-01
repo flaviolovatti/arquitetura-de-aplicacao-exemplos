@@ -5,6 +5,12 @@
 //
 // Tudo roda no mesmo processo (o simulador sobe num httptest.Server), então a demo não
 // precisa de Docker nem de outros serviços no ar.
+//
+// Para cada par (cenário, degrau), sobe um simulador novo com o caos do cenário, monta o
+// adaptador com resiliencia.Montar, dispara as chamadas em paralelo e, no fim, pergunta ao
+// próprio simulador quantas requisições recebeu e quais pagamentos registrou. É assim que a
+// coluna "duplicados" mede o dano real no banco, e não o que o conector acha que fez.
+// A saída é copiada para docs/saidas/ e mostrada na página docs/01-conector-bancario.html.
 package main
 
 import (
@@ -25,6 +31,8 @@ import (
 	"github.com/flaviolovatti/arquitetura-de-aplicacao-exemplos/01-conector-bancario/resiliencia"
 )
 
+// cenario descreve uma situação de falha: qual banco, que caos ligar nele, quantas chamadas
+// fazer e com quanta concorrência, e o prazo total que cada chamador dá.
 type cenario struct {
 	titulo      string
 	explicacao  string
@@ -32,18 +40,26 @@ type cenario struct {
 	caos        simulador.Caos
 	operacao    string // "saldo" ou "pagar"
 	chamadas    int
-	concorrente int
-	prazoTotal  time.Duration
+	concorrente int           // quantas chamadas ficam em andamento ao mesmo tempo
+	prazoTotal  time.Duration // o prazo de cada chamada, que o conector recebe no contexto
 	limites     resiliencia.Limites
 }
 
+// resultado é uma linha da tabela da demo. desconhecidos são pagamentos que terminaram com
+// falha ambígua; duplicados são pagamentos a mais que o simulador registrou com a mesma
+// referência; requisicoes é o que o banco recebeu (inclui retries e consultas).
 type resultado struct {
 	ok, falhas, desconhecidos, duplicados, requisicoes int
 	p99                                                time.Duration
 	motivos                                            map[string]int
 }
 
+// main roda os quatro cenários nos quatro degraus e imprime uma tabela por cenário.
 func main() {
+	// Os números de caos foram escolhidos para cada degrau mostrar o seu defeito: 5% de
+	// travamento (A) é raro o bastante para parecer "funciona", 15% de respostas perdidas (B)
+	// gera duplicados visíveis em 100 pagamentos, 100% de erro (C) é o banco fora do ar, e a
+	// rajada de 40 contra o limite de 10/s (D) mostra o 429 sem o banco estar doente.
 	cenarios := []cenario{
 		{
 			titulo:     "A. Aurora trava 5% das requisições",
@@ -90,9 +106,13 @@ func main() {
 	fmt.Println("\nLeitura: 'desconhecido' = pagamento que pode ou não ter acontecido; 'duplicados' = pagamentos repetidos no banco.")
 }
 
+// rodar executa um cenário num degrau, com um simulador novo (para as contagens começarem do zero).
 func rodar(c cenario, d resiliencia.Degrau) resultado {
+	// Semente fixa: o sorteio do caos é o mesmo a cada execução. Os números ainda variam um
+	// pouco porque a ordem em que as goroutines chegam ao banco muda.
 	sim := simulador.Novo(simulador.Config{Caos: map[string]simulador.Caos{c.banco: c.caos}, Semente: 42})
 	srv := httptest.NewServer(sim.Handler())
+	// defer: fecha o servidor de teste quando rodar terminar, aconteça o que acontecer.
 	defer srv.Close()
 
 	silencioso := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -105,15 +125,17 @@ func rodar(c cenario, d resiliencia.Degrau) resultado {
 		}
 	}
 
+	// mu protege r, que todas as goroutines atualizam; wg espera todas terminarem; sem é um
+	// semáforo (canal com buffer) que deixa no máximo c.concorrente chamadas ao mesmo tempo.
 	var (
 		mu  sync.Mutex
 		r   = resultado{motivos: map[string]int{}}
 		wg  sync.WaitGroup
 		sem = make(chan struct{}, c.concorrente)
 	)
-	for i := range c.chamadas {
+	for i := range c.chamadas { // range sobre um inteiro (Go 1.22+): i vai de 0 a c.chamadas-1
 		wg.Add(1)
-		sem <- struct{}{}
+		sem <- struct{}{} // bloqueia aqui quando já há c.concorrente em andamento
 		go func(i int) {
 			defer wg.Done()
 			defer func() { <-sem }()
@@ -123,6 +145,8 @@ func rodar(c cenario, d resiliencia.Degrau) resultado {
 			if c.operacao == "saldo" {
 				_, err = banco.LerSaldo(ctx, contaDe(c.banco))
 			} else {
+				// Uma referência por pedido (e por degrau): se o simulador tiver duas com a mesma
+				// referência, foi o conector que pagou duas vezes.
 				_, err = banco.Pagar(ctx, conector.PedidoDePagamento{Banco: c.banco, Conta: contaDe(c.banco),
 					Centavos: 100, Destino: "loja", Referencia: fmt.Sprintf("E2E-%d-%04d", d, i)})
 			}
@@ -141,6 +165,8 @@ func rodar(c cenario, d resiliencia.Degrau) resultado {
 	}
 	wg.Wait()
 
+	// A verdade vem do banco, não do conector: quantas requisições chegaram e quantos
+	// pagamentos existem por referência.
 	r.requisicoes = sim.Requisicoes()[c.banco]
 	r.p99 = metricas.Percentil(c.banco, c.operacao, 99)
 	porReferencia := map[string]int{}
@@ -155,11 +181,15 @@ func rodar(c cenario, d resiliencia.Degrau) resultado {
 	return r
 }
 
+// contaDe devolve a conta usada em cada banco.
 func contaDe(banco string) string {
 	// Contas com saldo de sobra para a demo não esbarrar em "saldo insuficiente".
 	return map[string]string{simulador.Aurora: "carla-003", simulador.Borealis: "diego-102", simulador.Cerrado: "eva-202"}[banco]
 }
 
+// motivo resume um erro numa categoria curta para a linha "principais motivos". Procura
+// palavras na mensagem, o que só serve para uma demo: em código de produção, a categoria
+// viria de um campo estruturado (como o Tipo da Falha), nunca do texto.
 func motivo(err error) string {
 	switch err {
 	case conector.ErrCircuitoAberto:
@@ -179,6 +209,7 @@ func motivo(err error) string {
 	return "outro"
 }
 
+// resumir lista os motivos do mais frequente para o menos frequente: "timeout (9), outro (1)".
 func resumir(m map[string]int) string {
 	type par struct {
 		k string

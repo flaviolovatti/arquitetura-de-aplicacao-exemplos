@@ -21,50 +21,184 @@
   <section>
     <h2>Caso de uso</h2>
     <div class="historia">
-      <p><strong>O extrato da Aurora do dia 4 tem 7 linhas; o ledger, 9 lançamentos.</strong> Três pagamentos batem pela referência. Um bate pela referência, mas o banco debitou R$ 25,50 e nós registramos R$ 25,00. Um depósito aparece no banco com data do dia 3 e sem a nossa referência. Três pagamentos pequenos saíram do banco numa linha só, "LOTE PIX". O banco cobrou uma tarifa que ninguém lançou. E um pagamento nosso ainda não aparece no banco.</p>
+      <p><strong>O extrato da Aurora do dia 4 tem 7 linhas; o ledger, 9 lançamentos.</strong> A conta é a <code>ana-001</code>, no banco fictício Aurora. Três pagamentos batem pela referência. Um bate pela referência, mas o banco debitou R$ 25,50 e nós registramos R$ 25,00. Um depósito aparece no banco com data do dia 3 e sem a nossa referência. Três pagamentos pequenos saíram do banco numa linha só, "LOTE PIX". O banco cobrou uma tarifa que ninguém lançou. E um pagamento nosso ainda não aparece no banco.</p>
       <p>É um dia normal. Cada um desses casos é um tipo de pendência que a reconciliação tem que saber reconhecer.</p>
     </div>
   </section>
 
   <section>
+    <h2>Antes de começar</h2>
+    <p>Esta página usa termos de três mundos: o do banco (extrato, liquidação, ISO 20022), o da técnica (streaming, índice, soma de subconjuntos) e o da linguagem (Rust). Os dois quadros abaixo explicam cada um: o que é, que problema resolve e onde aparece neste exemplo. Volte a eles quando um termo aparecer mais abaixo.</p>
+
+    <h3>O domínio e a técnica</h3>
+    <div class="tabela"><table>
+      <thead><tr><th>Termo</th><th>O que é e que problema resolve</th><th>Onde aparece aqui</th></tr></thead>
+      <tbody>
+        <tr><td><strong>Conciliação (ou reconciliação) bancária</strong></td><td>Comparar, linha a linha, o que o banco diz que aconteceu na conta com o que a empresa registrou. Nenhum sistema é perfeito: um pagamento falha sem aviso, o banco cobra uma tarifa, alguém digita um valor errado. A conciliação é o controle que pega o que os outros mecanismos deixaram passar. O produto dela não é o "bateu", é a lista do que não bateu.</td><td>O exemplo inteiro; <code>src/conciliar.rs</code>.</td></tr>
+        <tr><td><strong>Extrato</strong></td><td>A lista oficial do banco com todos os lançamentos de uma conta num período. É uma fonte <em>independente</em> dos nossos sistemas: se o nosso código tiver um bug, o extrato não tem o mesmo bug. Por isso ele é a referência contra a qual comparamos.</td><td><code>dados/extrato-aurora-2027-01-04.xml</code>, servido pelo simulador (00).</td></tr>
+        <tr><td><strong>Ledger (razão)</strong></td><td>O nosso livro contábil: cada movimento de dinheiro que nós registramos. O exemplo 05 monta esse ledger com dupla entrada e exporta os lançamentos da conta no banco em CSV.</td><td><code>dados/ledger-aurora-2027-01-04.csv</code>, lido por <code>src/ledger_csv.rs</code>.</td></tr>
+        <tr><td><strong>ISO 20022</strong></td><td>Uma norma internacional que define um vocabulário comum e formatos de mensagem (em XML) para o setor financeiro. Antes dela, cada banco tinha o seu formato de arquivo, e quem se conectava a dez bancos escrevia dez leitores. As mensagens têm nomes como <code>pain</code> (iniciação de pagamento pelo cliente), <code>pacs</code> (pagamentos entre bancos) e <code>camt</code> (gestão de caixa: extratos e avisos). O Pix usa mensagens baseadas na ISO 20022.</td><td>O formato do extrato.</td></tr>
+        <tr><td><strong>camt.053</strong></td><td>A mensagem ISO 20022 de extrato de fim de dia ("Bank to Customer Statement"). O elemento raiz <code>Document</code> traz um <code>BkToCstmrStmt</code>, com um ou mais <code>Stmt</code> (um por conta), e cada <code>Stmt</code> traz um <code>Ntry</code> por lançamento. O <code>001.08</code> no namespace é a versão. Parentes próximos: <strong>camt.052</strong> (relatório ao longo do dia) e <strong>camt.054</strong> (aviso de um débito ou crédito).</td><td><code>src/camt053.rs</code> lê um subconjunto dele.</td></tr>
+        <tr><td><strong><code>Ntry</code> e <code>NtryRef</code></strong></td><td>"Entry": um lançamento do extrato, isto é, uma linha. <code>NtryRef</code> é o identificador que o banco deu à linha (como <code>aur-00102</code>). Serve para citar a linha numa conversa com o banco, mas é o banco que escolhe, então não aparece nos nossos registros.</td><td>Cada <code>Ntry</code> vira uma <code>LinhaDoExtrato</code>.</td></tr>
+        <tr><td><strong><code>Amt</code>, <code>Ccy</code> e <code>CdtDbtInd</code></strong></td><td>O valor do lançamento, <em>sempre positivo</em>, com a moeda no atributo <code>Ccy</code> (código ISO 4217, como <code>BRL</code>). O sentido vem em outro campo: <code>CdtDbtInd</code> é <code>CRDT</code> (crédito, dinheiro entrou) ou <code>DBIT</code> (débito, dinheiro saiu). O leitor junta os dois num número com sinal.</td><td><code>fechar</code> em <code>src/camt053.rs</code>.</td></tr>
+        <tr><td><strong><code>BookgDt</code></strong></td><td>"Booking date", a data em que o banco contabilizou o lançamento. Existe também a data valor (<code>ValDt</code>), a partir de quando o dinheiro rende ou é cobrado; este exemplo só usa a contábil.</td><td>Campo <code>data</code>.</td></tr>
+        <tr><td><strong>EndToEndId</strong></td><td>Um identificador que quem inicia o pagamento escolhe e que o padrão manda preservar de ponta a ponta: vai no pedido ao banco, volta no aviso e aparece no extrato. É o único elo confiável entre a nossa linha e a do banco. Aqui, a API de pagamentos (03) cria o id, e o ledger guarda como <code>referencia</code>. Tarifas e depósitos de terceiros não têm o nosso EndToEndId.</td><td>Etapa exata; <code>E2EPG1</code> a <code>E2EPG8</code> nos dados.</td></tr>
+        <tr><td><strong><code>AddtlNtryInf</code></strong></td><td>Texto livre do banco sobre o lançamento ("TARIFA DE MANUTENCAO"). Não serve para casar, mas ajuda quem investiga.</td><td>Campo <code>informacao</code>, impresso nas pendências.</td></tr>
+        <tr><td><strong>Liquidação</strong></td><td>O momento em que o dinheiro realmente sai de uma conta e entra na outra, no banco. Um pagamento pode estar no nosso ledger (nós decidimos pagar) e ainda não ter liquidado (o banco ainda não moveu). Por isso "só no ledger" costuma significar "atrasou", e não "sumiu".</td><td>A pendência <code>E2EPG5</code>.</td></tr>
+        <tr><td><strong>Liquidação em lote</strong></td><td>O banco junta vários pagamentos e mostra uma linha só no extrato, com a soma. Para nós são 3 pagamentos; para o extrato, 1. Sem tratar esse caso, os 3 apareceriam como "só no ledger" e a linha do banco como "só no banco": 4 pendências falsas.</td><td>Etapa em lote; <code>aur-00106</code>, "LOTE PIX 3 PAGAMENTOS".</td></tr>
+        <tr><td><strong>Tarifa</strong></td><td>Uma cobrança do banco (manutenção de conta, por exemplo) que ninguém pediu explicitamente e que, por isso, ninguém lançou no ledger. Vira um lançamento de ajuste.</td><td><code>TAR-2027-01-04</code>, R$ 12,90.</td></tr>
+        <tr><td><strong>Pendência e divergência</strong></td><td>Pendência é qualquer linha que a reconciliação não conseguiu explicar. Divergência de valor é o tipo mais grave: a referência prova que é o mesmo pagamento, mas os valores não batem, então alguém errou.</td><td><code>Resultado::DivergenciaDeValor</code>, <code>SoNoBanco</code>, <code>SoNoLedger</code>.</td></tr>
+        <tr><td><strong>Tolerância de data (±1 dia)</strong></td><td>O banco e nós podemos registrar o mesmo movimento em dias diferentes: horário de corte (o que chega depois das 22h entra no dia seguinte), fuso horário, fim de semana. Aceitar um dia de diferença resolve esses casos sem casar coisas que não têm nada a ver.</td><td>Etapa tolerante; o depósito de R$ 1.500,00 (dia 3 no banco, dia 4 no ledger).</td></tr>
+        <tr><td><strong>Leitura em streaming</strong> (em oposição a DOM)</td><td>DOM é carregar o XML inteiro numa árvore na memória: simples de usar, mas um arquivo de 100 MB pode ocupar várias vezes isso em memória. Streaming é ler do começo ao fim uma vez, tratando cada pedaço e esquecendo o que já passou: a memória fica do tamanho de um lançamento, seja o arquivo de 1 KB ou de 10 GB.</td><td><code>camt053::ler</code>.</td></tr>
+        <tr><td><strong>Tokenizador e pilha de elementos</strong></td><td>O tokenizador quebra o texto em pedaços: "abriu a tag X", "texto", "fechou a tag X". A pilha guarda os nomes das tags abertas (<code>Document</code>, <code>Stmt</code>, <code>Ntry</code>, <code>Amt</code>) para saber onde o leitor está, por exemplo para distinguir o <code>Amt</code> do lançamento de outro <code>Amt</code> mais fundo.</td><td><code>Tokens</code> e a variável <code>pilha</code>.</td></tr>
+        <tr><td><strong>Callback</strong></td><td>Uma função que você entrega para outra chamar depois. O leitor não decide o que fazer com cada lançamento: chama <code>ao_ler</code> e quem chamou decide (guardar, contar, gravar). É o que permite ler sem acumular.</td><td>O parâmetro <code>ao_ler</code>.</td></tr>
+        <tr><td><strong>Índice por referência (hash)</strong></td><td>Comparar cada linha do banco com cada linha do ledger custa n·m comparações: 500 mil × 500 mil são 250 bilhões. Com um mapa "referência → posição" montado uma vez, cada linha do banco acha o par numa consulta, e o total fica proporcional a n + m.</td><td><code>por_referencia</code> na etapa exata.</td></tr>
+        <tr><td><strong>Soma de subconjuntos e backtracking</strong></td><td>"Quais destes valores somam exatamente X?" é um problema clássico sem atalho conhecido: no pior caso, testar combinações cresce exponencialmente. Backtracking (busca com retrocesso) é testar escolhendo um valor de cada vez e desfazendo a escolha quando ela não leva a lugar nenhum. Limitar o tamanho do grupo e filtrar os candidatos mantém isso barato.</td><td><code>soma_exata</code> na etapa em lote.</td></tr>
+        <tr><td><strong>Dinheiro em centavos inteiros</strong></td><td>Números de ponto flutuante (<code>f64</code>) não representam 0,10 exatamente, e erros minúsculos se acumulam numa soma. Num programa que procura diferenças de um centavo, isso é inaceitável. Todo valor vira um inteiro de centavos (<code>"25.50"</code> → <code>2550</code>) logo na leitura.</td><td><code>valor_centavos</code> nos dois lados; <code>fechar</code> e <code>reais</code>.</td></tr>
+        <tr><td><strong>Datas como contagem de dias</strong></td><td>Para saber se duas datas estão a um dia uma da outra, basta transformar cada uma num número (dias desde 1970-01-01) e subtrair. O algoritmo de Howard Hinnant faz isso em poucas contas, tratando anos bissextos, sem precisar de biblioteca de datas.</td><td><code>dias</code> em <code>src/lib.rs</code>.</td></tr>
+        <tr><td><strong>Código de saída</strong></td><td>O número que um programa devolve ao sistema ao terminar: 0 é sucesso, outro valor é falha. Agendadores de tarefas (cron, pipelines) olham esse número para decidir se alertam alguém.</td><td><code>--falhar-se-divergir</code> devolve 2 quando há pendências.</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>Os recursos de Rust usados</h3>
+    <p>Se você nunca leu Rust: o código tem a cara de C ou Java, com <code>let</code> para declarar variáveis (imutáveis por padrão; <code>let mut</code> para poder mudar) e <code>fn</code> para funções. O tipo vem depois do nome (<code>valor: i64</code>) e o que a função devolve vem depois de <code>-&gt;</code>. A última expressão de um bloco, sem ponto e vírgula, é o valor devolvido. O resto está no quadro.</p>
+    <div class="tabela"><table>
+      <thead><tr><th>Recurso</th><th>O que é</th><th>Onde aparece aqui</th></tr></thead>
+      <tbody>
+        <tr><td><strong><code>struct</code> e <code>#[derive(...)]</code></strong></td><td>Um registro com campos nomeados, como uma classe sem herança. <code>#[derive(Debug, Clone, PartialEq)]</code> pede ao compilador que gere sozinho o código para imprimir, copiar e comparar.</td><td><code>LinhaDoExtrato</code>, <code>LinhaDoLedger</code>, <code>EmMontagem</code>.</td></tr>
+        <tr><td><strong><code>enum</code> com dados</strong></td><td>Um tipo que é exatamente <em>uma</em> de várias formas, e cada forma carrega os seus próprios dados. É mais forte que o enum de Java ou C: <code>SoNoBanco</code> leva uma linha do banco, <code>Conciliado</code> leva a etapa, a linha do banco e as do ledger. Não dá para criar um valor inválido, como um "só no banco" com linha do ledger.</td><td><code>Resultado</code>, <code>Etapa</code>, <code>Token</code>.</td></tr>
+        <tr><td><strong><code>match</code> e padrões</strong></td><td>Um <code>switch</code> que desmonta o valor: o braço <code>Token::Abre { nome, atributos } =&gt; ...</code> verifica a forma e já cria as variáveis <code>nome</code> e <code>atributos</code>. O compilador recusa um <code>match</code> que esqueça alguma forma do enum. <code>_</code> casa com qualquer coisa; <code>if</code> num braço é uma condição extra (guarda).</td><td><code>ler</code>, <code>fechar</code>, o relatório em <code>main.rs</code>.</td></tr>
+        <tr><td><strong><code>if let</code> e <code>matches!</code></strong></td><td>Atalhos para quando só uma forma interessa: <code>if let Some(m) = atual.as_mut() { ... }</code> entra no bloco apenas se houver valor. <code>matches!(x, Resultado::SoNoBanco(_))</code> responde true ou false.</td><td><code>ler</code>; os testes.</td></tr>
+        <tr><td><strong><code>Option&lt;T&gt;</code></strong></td><td>"Pode não haver valor": <code>Some(valor)</code> ou <code>None</code>. Rust não tem <code>null</code>; quem recebe um Option é obrigado a tratar os dois casos. <code>take()</code> tira o valor e deixa <code>None</code> no lugar; <code>as_mut()</code> e <code>as_ref()</code> emprestam o conteúdo sem tirá-lo.</td><td><code>end_to_end_id</code> (tarifa não tem); <code>livres_ledger</code> (None = já usado).</td></tr>
+        <tr><td><strong><code>Result&lt;T, E&gt;</code> e <code>?</code></strong></td><td>O jeito de Rust devolver erro sem exceções: <code>Ok(valor)</code> ou <code>Err(erro)</code>. O <code>?</code> depois de uma chamada significa "se deu erro, devolva esse erro para quem me chamou agora; se deu certo, me dê o valor". Uma linha como <code>File::open(caminho)?</code> substitui um <code>if err != nil { return err }</code>. O erro faz parte do tipo da função, então não dá para esquecê-lo.</td><td>Todos os leitores; <code>executar</code> em <code>main.rs</code>.</td></tr>
+        <tr><td><strong>Ownership (posse) e empréstimo</strong></td><td>Cada valor tem um dono, e quando ele é passado sem <code>&amp;</code> ele é <em>movido</em>: o dono antigo não pode mais usá-lo. <code>&amp;x</code> empresta para leitura e <code>&amp;mut x</code> empresta para alteração. O compilador confere isso, o que elimina uso de memória já liberada e alterações concorrentes sem você perceber.</td><td><code>conciliar(banco, ledger)</code> toma posse dos vetores; por isso <code>main.rs</code> guarda <code>ledger.len()</code> antes.</td></tr>
+        <tr><td><strong><code>String</code> e <code>&amp;str</code></strong></td><td><code>String</code> é texto que pertence a alguém e pode crescer; <code>&amp;str</code> é uma fatia emprestada de um texto que já existe, sem cópia.</td><td><code>linha.split(';')</code> devolve fatias; viram <code>String</code> ao guardar.</td></tr>
+        <tr><td><strong>Traits e genéricos</strong></td><td>Trait é uma interface: um conjunto de métodos que um tipo promete ter. <code>fn ler&lt;R: BufRead&gt;(entrada: R)</code> aceita qualquer tipo que implemente <code>BufRead</code>, e o compilador gera uma versão da função para cada tipo usado, sem custo em tempo de execução.</td><td><code>camt053::ler</code>, <code>ledger_csv::ler</code>, <code>Tokens&lt;R&gt;</code>.</td></tr>
+        <tr><td><strong><code>BufRead</code> e <code>BufReader</code></strong></td><td><code>BufRead</code> é a trait de quem lê com buffer: dá <code>read_line</code> (acrescenta a próxima linha a uma String) e <code>lines()</code> (um iterador de linhas). <code>BufReader::new(arquivo)</code> embrulha um arquivo com um buffer de 8 KiB para ler em blocos grandes, e não um byte por vez. Um <code>&amp;[u8]</code> em memória também implementa a trait, o que facilita os testes.</td><td><code>encher_ate</code> no tokenizador; <code>entrada.lines()</code> no CSV.</td></tr>
+        <tr><td><strong>Iteradores</strong></td><td>Qualquer tipo com um método <code>next()</code> que devolve <code>Some(item)</code> ou <code>None</code> no fim. São preguiçosos: nada acontece até alguém pedir o próximo item. Isso é o streaming: o <code>for</code> pede um token, o tokenizador lê só o necessário. Adaptadores encadeiam transformações: <code>map</code> transforma, <code>filter</code> seleciona, <code>enumerate</code> numera, <code>position</code> acha o primeiro, <code>flatten</code> pula os <code>None</code>, <code>collect</code> junta num <code>Vec</code>.</td><td><code>impl Iterator for Tokens</code>; as etapas de <code>conciliar</code>.</td></tr>
+        <tr><td><strong>Closures e <code>FnMut</code></strong></td><td>Funções anônimas, escritas <code>|x| x + 1</code>, que podem usar variáveis de onde foram criadas. <code>impl FnMut(LinhaDoExtrato)</code> é "qualquer closure que receba uma linha e possa alterar o que capturou", como <code>|l| banco.push(l)</code>.</td><td>O callback <code>ao_ler</code>; os filtros das etapas.</td></tr>
+        <tr><td><strong><code>Vec</code>, <code>HashMap</code>, <code>VecDeque</code></strong></td><td>Lista que cresce, mapa chave → valor e fila com as duas pontas baratas. <code>entry(k).or_default()</code> pega o valor da chave, criando um vazio se não existir.</td><td><code>por_referencia</code>; <code>pendentes</code> no tokenizador.</td></tr>
+        <tr><td><strong><code>expect</code>, <code>unwrap_or</code></strong></td><td>Formas de tirar o valor de um Option ou Result. <code>expect("msg")</code> encerra o programa com a mensagem se não houver valor: só se usa quando é impossível faltar. <code>unwrap_or(padrão)</code> usa um valor padrão.</td><td><code>livres_ledger[i].take().expect("posição livre")</code>.</td></tr>
+        <tr><td><strong><code>Box&lt;dyn Error&gt;</code></strong></td><td>"Qualquer tipo de erro": um ponteiro para um valor cujo tipo exato só se sabe ao rodar. Com ele, a mesma função pode devolver erro de arquivo e erro de XML, e o <code>?</code> converte cada um sozinho.</td><td><code>executar</code> em <code>main.rs</code>.</td></tr>
+        <tr><td><strong>Módulos, crate, <code>pub</code></strong></td><td>O crate é a unidade de compilação (aqui, a biblioteca <code>reconciliacao</code> mais o binário). <code>pub mod camt053;</code> inclui <code>src/camt053.rs</code> e o torna visível de fora. Sem <code>pub</code>, o item é privado ao módulo.</td><td><code>src/lib.rs</code>.</td></tr>
+        <tr><td><strong>Testes: <code>#[test]</code>, <code>#[cfg(test)]</code>, <code>tests/</code></strong></td><td>Funções marcadas com <code>#[test]</code> são rodadas por <code>cargo test</code>. <code>#[cfg(test)]</code> compila o módulo só nos testes. Arquivos em <code>tests/</code> são testes de integração, que usam a biblioteca como um usuário de fora.</td><td>Fim de cada arquivo em <code>src/</code>; <code>tests/dados_de_exemplo.rs</code>.</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <section>
+    <h2>Onde fica</h2>
+    <p>A reconciliação é o último passo do fluxo e não participa de nenhum pagamento: roda depois, uma vez por dia, como um job agendado. Ela recebe dois arquivos que vêm de lugares diferentes e devolve uma lista de trabalho para pessoas. O diagrama mostra de onde vem cada entrada e para onde vai cada tipo de pendência.</p>
+    <figure>
+      <pre class="mermaid">
+flowchart LR
+  sim["00 Bancos simulados<br/>GET /aurora/extratos/2027-01-04"] -- "extrato camt.053, XML" --> rec["07 Reconciliação<br/>job no fim do dia"]
+  led["05 Ledger<br/>lançamentos da conta no banco"] -- "exportação CSV" --> rec
+  rec --> rel["relatório<br/>conciliados e pendências"]
+  rel -- "divergência de valor" --> ops["chamado para operações"]
+  rel -- "só no banco" --> aj["lançamento de ajuste no ledger"]
+  rel -- "só no ledger" --> con["consultar o pagamento no banco<br/>pelo 01 Conector"]
+      </pre>
+      <figcaption>A reconciliação lê duas fontes independentes, o banco e nós, e cada tipo de pendência tem um destino diferente.</figcaption>
+    </figure>
+    <ol>
+      <li><strong>Bancos simulados (00) → Reconciliação.</strong> O banco publica o extrato do dia da conta no formato camt.053. É a versão do banco sobre o que aconteceu, e é por ser de fora que ela serve de referência.</li>
+      <li><strong>Ledger (05) → Reconciliação.</strong> O ledger exporta os lançamentos que nós fizemos na conta do banco naquele dia, em CSV. É a nossa versão.</li>
+      <li><strong>Reconciliação → relatório.</strong> O resultado é uma lista: o que bateu (e com que grau de confiança) e o que não bateu. Com <code>--falhar-se-divergir</code>, o job termina com código 2 se a lista de pendências não estiver vazia, e o agendador avisa alguém.</li>
+      <li><strong>Relatório → ações.</strong> Cada pendência pede uma ação diferente: divergência de valor vira investigação no mesmo dia; uma tarifa "só no banco" vira um lançamento de ajuste; um pagamento "só no ledger" se consulta no banco (o conector, 01, sabe perguntar o status). Este exemplo para no relatório; as ações são de pessoas ou de outros sistemas.</li>
+    </ol>
+  </section>
+
+  <section>
+    <h2>Os dados do dia, lado a lado</h2>
+    <p>Antes de olhar o algoritmo, vale ver o quebra-cabeça. À esquerda, as 7 linhas do extrato; ao centro, os lançamentos do ledger que acabam casados com cada uma; à direita, a etapa que resolve o caso. Valores negativos são dinheiro saindo da conta.</p>
+    <div class="tabela"><table>
+      <thead><tr><th>Extrato (banco)</th><th>Ledger (nós)</th><th>Resultado</th><th>Por quê</th></tr></thead>
+      <tbody>
+        <tr><td><code>aur-00102</code> −R$ 120,00, EndToEndId <code>E2EPG1</code></td><td><code>E2EPG1</code> −R$ 120,00</td><td>exato</td><td>mesma referência, mesmo valor</td></tr>
+        <tr><td><code>aur-00103</code> −R$ 49,90, <code>E2EPG2</code></td><td><code>E2EPG2</code> −R$ 49,90</td><td>exato</td><td>idem</td></tr>
+        <tr><td><code>aur-00104</code> −R$ 300,00, <code>E2EPG3</code></td><td><code>E2EPG3</code> −R$ 300,00</td><td>exato</td><td>idem</td></tr>
+        <tr><td><code>aur-00105</code> −R$ 25,50, <code>E2EPG4</code></td><td><code>E2EPG4</code> −R$ 25,00</td><td><strong>divergência de valor</strong></td><td>mesma referência, R$ 0,50 de diferença</td></tr>
+        <tr><td><code>aur-00101</code> +R$ 1.500,00 no dia 3, sem EndToEndId</td><td><code>DEP-9</code> +R$ 1.500,00 no dia 4</td><td>tolerante</td><td>mesmo valor, um dia de diferença</td></tr>
+        <tr><td><code>aur-00106</code> −R$ 100,00, sem EndToEndId, "LOTE PIX 3 PAGAMENTOS"</td><td><code>E2EPG6</code> −R$ 15,00 + <code>E2EPG7</code> −R$ 35,00 + <code>E2EPG8</code> −R$ 50,00</td><td>em lote</td><td>três lançamentos do dia somam a linha</td></tr>
+        <tr><td><code>TAR-2027-01-04</code> −R$ 12,90, "TARIFA DE MANUTENCAO"</td><td>nenhum</td><td><strong>só no banco</strong></td><td>ninguém lançou a tarifa</td></tr>
+        <tr><td>nenhuma</td><td><code>E2EPG5</code> −R$ 80,00, "pagamento mercado"</td><td><strong>só no ledger</strong></td><td>ainda não liquidou, ou falhou sem aviso</td></tr>
+      </tbody>
+    </table></div>
+    <p>Repare em duas armadilhas. A linha de R$ 100,00 do lote poderia ser "resolvida" com <code>E2EPG5</code> (−R$ 80,00) mais alguma coisa, se a busca não fosse exata. E a tolerante, se rodasse primeiro, não teria como distinguir dois pagamentos de mesmo valor no mesmo dia. A ordem das etapas, a seguir, existe para evitar esses pares errados.</p>
+  </section>
+
+  <section>
     <h2>Conciliação em etapas</h2>
+    <p>O diagrama mostra o caminho de uma linha do extrato pelas três etapas. Observe duas coisas: cada etapa é menos exigente que a anterior (por isso menos confiável), e cada uma só recebe o que as anteriores não resolveram. As linhas do ledger que ninguém usou no fim viram "só no ledger".</p>
     <figure>
       <pre class="mermaid">
 flowchart TB
   ext[("extrato camt.053<br/>lido em streaming")] --> e1
   led[("exportação do ledger")] --> e1
-  e1{"1 exata:<br/>mesmo EndToEndId"} -- e mesmo valor --> ok1["conciliado exato"]
-  e1 -- valor diferente --> div["DIVERGÊNCIA DE VALOR"]
-  e1 -- sem par --> e2{"2 tolerante:<br/>mesmo valor, data ±1 dia"}
-  e2 -- achou --> ok2["conciliado tolerante"]
-  e2 -- sem par --> e3{"3 em lote:<br/>soma de 2 a 4 lançamentos do mesmo dia"}
-  e3 -- achou --> ok3["conciliado em lote"]
-  e3 -- sem par --> sb["SÓ NO BANCO"]
-  led -. o que sobrou .-> sl["SÓ NO LEDGER"]
+  e1{"etapa 1 · exata<br/>mesmo EndToEndId?"} -- "sim, mesmo valor" --> ok1["conciliado exato"]
+  e1 -- "sim, valor diferente" --> div["DIVERGÊNCIA DE VALOR"]
+  e1 -- "não: linha do banco sem par" --> e2{"etapa 2 · tolerante<br/>mesmo valor e data ±1 dia?"}
+  e2 -- sim --> ok2["conciliado tolerante"]
+  e2 -- não --> e3{"etapa 3 · em lote<br/>2 a 4 lançamentos do mesmo dia<br/>e sinal somam o valor?"}
+  e3 -- sim --> ok3["conciliado em lote"]
+  e3 -- não --> sb["SÓ NO BANCO"]
+  e3 -. "lançamentos do ledger que nenhuma etapa usou" .-> sl["SÓ NO LEDGER"]
       </pre>
       <figcaption>Da etapa mais confiável para a menos confiável, e cada etapa só olha o que as anteriores deixaram sem par. O relatório registra a etapa, porque um par tolerante merece menos confiança que um exato.</figcaption>
     </figure>
-    <div class="bloco"><span class="rotulo">src/conciliar.rs</span><pre class="codigo" data-regiao="07-reconciliacao/src/conciliar.rs#conciliar">pub fn conciliar(banco: Vec&lt;LinhaDoExtrato&gt;, ledger: Vec&lt;LinhaDoLedger&gt;) -&gt; Vec&lt;Resultado&gt; {
+    <ol>
+      <li><strong>Entradas.</strong> As linhas do extrato (já em centavos com sinal) e as do ledger chegam à etapa 1. O ledger inteiro fica disponível; cada lançamento, ao ser usado num par, sai do jogo para as etapas seguintes.</li>
+      <li><strong>Etapa 1, exata.</strong> Se a linha do banco tem EndToEndId e essa referência existe no ledger, as duas são o mesmo pagamento com certeza. Com o mesmo valor, é um par exato. Com valor diferente, é <strong>divergência de valor</strong>, e a linha <em>não</em> desce para as próximas etapas: a referência já provou quem é o par, então tentar outro seria esconder um erro.</li>
+      <li><strong>Etapa 2, tolerante.</strong> Para quem não tem referência em comum (depósitos de terceiros, por exemplo): procura um lançamento livre com o mesmo valor e no máximo um dia de diferença. É mais fraca porque valor e data podem coincidir por acaso.</li>
+      <li><strong>Etapa 3, em lote.</strong> Procura de 2 a 4 lançamentos livres do mesmo dia e do mesmo sentido (todos saídas ou todos entradas) cuja soma dá exatamente o valor da linha do banco. É a mais fraca: com muitos candidatos, combinações diferentes podem dar a mesma soma.</li>
+      <li><strong>Só no banco.</strong> A linha que passou pelas três etapas sem par. Em geral, algo que o banco fez e nós não registramos (tarifa, estorno, crédito inesperado).</li>
+      <li><strong>Só no ledger.</strong> A seta pontilhada não é o caminho de uma linha do banco: são os lançamentos do ledger que sobraram depois das três etapas. Em geral, um pagamento que ainda não liquidou.</li>
+    </ol>
+    <p>No código abaixo, procure três coisas. Primeiro, o <code>livres_ledger</code>: o ledger vira um vetor de <code>Option</code>, e "usar" um lançamento é trocá-lo por <code>None</code> com <code>take()</code>; assim as posições não mudam e um lançamento nunca entra em dois pares. Segundo, o <code>HashMap</code> <code>por_referencia</code>, montado uma vez, que faz a etapa 1 custar uma consulta por linha do banco. Terceiro, como cada etapa consome o vetor da anterior (<code>livres_banco</code> → <code>sobra_banco</code> → <code>sem_par</code>) e o fim transforma o que sobrou em <code>SoNoBanco</code> e <code>SoNoLedger</code>.</p>
+    <div class="bloco"><span class="rotulo">src/conciliar.rs</span><pre class="codigo" data-regiao="07-reconciliacao/src/conciliar.rs#conciliar">/// Cruza o extrato com o ledger e devolve um resultado por par ou por linha sem par.
+///
+/// Recebe os dois `Vec` por valor (sem `&amp;`): a função passa a ser dona das linhas e pode
+/// movê-las para dentro dos resultados sem copiar. Quem chamou não usa mais os vetores depois.
+/// Cada linha, do banco ou do ledger, termina em exatamente um resultado.
+pub fn conciliar(banco: Vec&lt;LinhaDoExtrato&gt;, ledger: Vec&lt;LinhaDoLedger&gt;) -&gt; Vec&lt;Resultado&gt; {
     let mut resultados = Vec::new();
+    // O ledger vira um vetor de Option: Some = ainda livre, None = já usado num par. Tirar do
+    // meio de um Vec com `remove` deslocaria todos os seguintes e mudaria as posições que o
+    // índice abaixo guardou; trocar por None (com `take()`) mantém as posições e custa O(1).
+    // `into_iter().map(Some).collect()`: consome o Vec, embrulha cada linha em Some e monta
+    // um Vec novo. `Some` é usado como função; o tipo do resultado vem da anotação à esquerda.
     let mut livres_ledger: Vec&lt;Option&lt;LinhaDoLedger&gt;&gt; = ledger.into_iter().map(Some).collect();
+    // Linhas do banco que a etapa 1 não casou; seguem para a etapa 2.
     let mut livres_banco: Vec&lt;LinhaDoExtrato&gt; = Vec::new();
 
     // Etapa 1: exata, pela referência ponta a ponta. Um índice por referência evita comparar
     // cada linha do banco com todas as do ledger (O(n·m) vira O(n+m)): com 500 mil linhas de
     // cada lado, é a diferença entre segundos e horas.
+    // Referência -&gt; posições no ledger. É uma lista porque a mesma referência pode aparecer
+    // mais de uma vez (um lançamento duplicado por engano), e cada linha do banco consome uma.
     let mut por_referencia: HashMap&lt;String, Vec&lt;usize&gt;&gt; = HashMap::new();
     for (i, l) in livres_ledger.iter().enumerate() {
         if let Some(l) = l {
+            // entry + or_default: pega a lista da chave, criando uma vazia se ainda não existe.
             por_referencia.entry(l.referencia.clone()).or_default().push(i);
         }
     }
     for b in banco {
+        // and_then encadeia passos que podem dar None: sem EndToEndId, None; referência que
+        // não está no índice, None; lista já esgotada, None. Só chega a Some(posição) se
+        // tudo existir. `remove(0)` pega a mais antiga, na ordem em que foram lançadas.
         let achou = b.end_to_end_id.as_ref().and_then(|e2e| {
             por_referencia.get_mut(e2e).and_then(|fila| if fila.is_empty() { None } else { Some(fila.remove(0)) })
         });
         match achou {
             Some(i) =&gt; {
+                // Cada posição entra no índice uma vez e sai dele aqui, então ela ainda está
+                // livre: o `expect` documenta essa certeza e pararia o programa se fosse falsa.
                 let l = livres_ledger[i].take().expect("posição livre");
+                // Referência igual e valor diferente não desce para as outras etapas: a
+                // referência prova que é o mesmo pagamento, então a diferença é um erro a
+                // investigar, não um sinal de que o par está errado.
                 if l.valor_centavos == b.valor_centavos {
                     resultados.push(Resultado::Conciliado { etapa: Etapa::Exata, banco: b, ledger: vec![l] });
                 } else {
@@ -76,8 +210,16 @@ flowchart TB
     }
 
     // Etapa 2: tolerante, mesmo valor e data próxima.
+    // Para linhas sem referência em comum, como um depósito de terceiro: o banco registrou no
+    // dia 3 e nós no dia 4 (fuso, corte do dia, fim de semana). Um dia de folga cobre esses
+    // casos sem abrir demais. Fica com o PRIMEIRO lançamento livre que servir; se houver dois
+    // iguais, pode escolher o "errado", mas os dois têm o mesmo valor, então o saldo fecha.
+    // Esta busca é linear no ledger para cada linha do banco (O(n·m)), aceitável porque só
+    // chega aqui o que a etapa 1 não resolveu.
     let mut sobra_banco = Vec::new();
     for b in livres_banco {
+        // `position` percorre o iterador e devolve Some(índice) do primeiro que satisfaz a
+        // closure, ou None. `is_some_and` testa o conteúdo de um Option (None dá false).
         let achou = livres_ledger.iter().position(|l| {
             l.as_ref().is_some_and(|l| l.valor_centavos == b.valor_centavos &amp;&amp; distancia_em_dias(&amp;l.data, &amp;b.data) &lt;= 1)
         });
@@ -93,6 +235,11 @@ flowchart TB
     // Etapa 3: muitos para um. O banco liquidou vários pagamentos numa linha só.
     let mut sem_par = Vec::new();
     for b in sobra_banco {
+        // Candidatos: lançamentos livres do mesmo dia, do mesmo sentido (todos saídas ou todos
+        // entradas) e menores, em valor absoluto, que a linha do banco. Cada filtro corta a
+        // busca exponencial abaixo; sem eles, qualquer combinação do dia seria testada.
+        // `filter` mantém só os índices em que a closure dá true; `collect` junta num Vec.
+        // `|&amp;i|` desmonta a referência que o filter passa e entrega o usize direto.
         let candidatos: Vec&lt;usize&gt; = (0..livres_ledger.len())
             .filter(|&amp;i| {
                 livres_ledger[i].as_ref().is_some_and(|l| {
@@ -101,8 +248,12 @@ flowchart TB
             })
             .collect();
         let valores: Vec&lt;i64&gt; = candidatos.iter().map(|&amp;i| livres_ledger[i].as_ref().map_or(0, |l| l.valor_centavos)).collect();
+        // 4 é o tamanho máximo do grupo: com 20 candidatos, grupos de até 4 são cerca de 6 mil
+        // combinações; sem limite seriam mais de 1 milhão (2 elevado a 20).
         match soma_exata(&amp;valores, b.valor_centavos, 4) {
             Some(indices) =&gt; {
+                // `indices` aponta para `candidatos`, que aponta para `livres_ledger`: dois
+                // níveis de índice. `filter_map` descarta os None (que não acontecem aqui).
                 let grupo = indices.iter().filter_map(|&amp;k| livres_ledger[candidatos[k]].take()).collect();
                 resultados.push(Resultado::Conciliado { etapa: Etapa::MuitosParaUm, banco: b, ledger: grupo });
             }
@@ -110,49 +261,184 @@ flowchart TB
         }
     }
 
+    // O que sobrou vira pendência. `Resultado::SoNoBanco` usado como função embrulha cada
+    // linha; `flatten` num iterador de Option pula os None (os lançamentos já casados).
     resultados.extend(sem_par.into_iter().map(Resultado::SoNoBanco));
     resultados.extend(livres_ledger.into_iter().flatten().map(Resultado::SoNoLedger));
     resultados
 }</pre></div>
+    <p>Sem o índice, a etapa 1 seria um laço dentro de outro: com 500 mil linhas de cada lado, 250 bilhões de comparações, horas em vez de segundos. E sem marcar os lançamentos usados, a etapa tolerante poderia casar de novo um lançamento que a exata já casou, e o mesmo pagamento apareceria conciliado duas vezes.</p>
+  </section>
+
+  <section>
+    <h2>A etapa em lote por dentro</h2>
+    <p>Para a linha <code>aur-00106</code> (−R$ 100,00), os candidatos são os lançamentos livres do dia 4, de saída e menores que R$ 100,00: <code>E2EPG5</code> (−80), <code>E2EPG6</code> (−15), <code>E2EPG7</code> (−35) e <code>E2EPG8</code> (−50). A função <code>soma_exata</code> testa combinações em ordem, guardando quanto ainda falta para chegar ao alvo, e desiste de um caminho quando o grupo chega a 4 itens ou os candidatos acabam. O diagrama mostra a árvore de tentativas, na ordem em que o código as faz.</p>
+    <figure>
+      <pre class="mermaid">
+flowchart TB
+  r["alvo -100<br/>candidatos PG5 -80, PG6 -15, PG7 -35, PG8 -50"]
+  r --> a["PG5<br/>falta -20"]
+  a --> a1["PG5 + PG6<br/>falta -5"]
+  a1 --> a11["+ PG7<br/>falta +30"]
+  a11 --> a111["+ PG8<br/>falta +80, já são 4: volta"]
+  a1 --> a12["+ PG8<br/>falta +45, sem mais candidatos: volta"]
+  a --> a2["PG5 + PG7<br/>falta +15"]
+  a2 --> a21["+ PG8<br/>falta +65: volta"]
+  a --> a3["PG5 + PG8<br/>falta +30: volta"]
+  r --> b["PG6<br/>falta -85"]
+  b --> b1["PG6 + PG7<br/>falta -50"]
+  b1 --> b11["PG6 + PG7 + PG8<br/>falta 0 com 3 itens: achou"]
+  style b11 stroke-width:3px
+      </pre>
+      <figcaption>Busca com retrocesso (backtracking) sobre os quatro candidatos, em reais. Cada nó soma um candidato ao grupo; "volta" é desfazer a última escolha e tentar a próxima.</figcaption>
+    </figure>
+    <ol>
+      <li><strong>Raiz.</strong> Falta −100 para fechar. A busca começa pelo primeiro candidato, <code>E2EPG5</code>.</li>
+      <li><strong>Ramo de PG5.</strong> Com −80 escolhido, falta −20. O código tenta acrescentar cada candidato seguinte. Nenhuma combinação com PG5 fecha: PG5 + PG6 deixa −5 e tudo o que vem depois passa do alvo. Repare que o código não corta o ramo quando o "falta" muda de sinal; ele continua até 4 itens ou até acabarem os candidatos. Com 4 candidatos isso não pesa; com 30, pesaria.</li>
+      <li><strong>Volta à raiz.</strong> Esgotado o ramo de PG5, a busca desfaz a escolha e começa por PG6. O parâmetro <code>inicio</code> garante que PG5 não volte a ser tentado nesse ramo, o que evita repetir combinações em outra ordem.</li>
+      <li><strong>Achou.</strong> PG6 + PG7 + PG8 = −15 − 35 − 50 = −100. Com 3 itens (o mínimo é 2), a busca para e devolve as posições. O relatório mostra <code>E2EPG6 + E2EPG7 + E2EPG8</code>.</li>
+      <li><strong>Depois.</strong> O <code>E2EPG5</code>, que foi tentado e não serviu, continua livre e termina como "só no ledger". Se existisse um lançamento de −20, a busca teria parado em PG5 + esse −20, um grupo que também soma −100 mas talvez não seja o lote real. É o risco da etapa: por isso ela é a última e, na vida real, prefere-se o detalhe do lote que o banco manda.</li>
+    </ol>
   </section>
 
   <section>
     <h2>Lendo o camt.053 em streaming</h2>
     <p>Um extrato de um dia movimentado passa de 100 MB. O leitor percorre o XML uma vez, mantém só a pilha de elementos abertos e monta cada <code>&lt;Ntry&gt;</code> quando ele fecha. Num teste aqui, um extrato sintético de 108 MB e 500 mil linhas foi lido em cerca de 1,5 s.</p>
+    <p>Este é um <code>Ntry</code> do arquivo de exemplo, o da divergência de valor. Cada elemento em que o leitor presta atenção está na tabela mais abaixo; os outros (como <code>Sts</code>, o status) são ignorados.</p>
+    <div class="bloco"><span class="rotulo">dados/extrato-aurora-2027-01-04.xml (trecho)</span><pre class="codigo">&lt;Ntry&gt;
+  &lt;NtryRef&gt;aur-00105&lt;/NtryRef&gt;
+  &lt;Amt Ccy="BRL"&gt;25.50&lt;/Amt&gt;
+  &lt;CdtDbtInd&gt;DBIT&lt;/CdtDbtInd&gt;
+  &lt;Sts&gt;&lt;Cd&gt;BOOK&lt;/Cd&gt;&lt;/Sts&gt;
+  &lt;BookgDt&gt;&lt;Dt&gt;2027-01-04&lt;/Dt&gt;&lt;/BookgDt&gt;
+  &lt;NtryDtls&gt;&lt;TxDtls&gt;&lt;Refs&gt;&lt;EndToEndId&gt;E2EPG4&lt;/EndToEndId&gt;&lt;/Refs&gt;&lt;/TxDtls&gt;&lt;/NtryDtls&gt;
+  &lt;AddtlNtryInf&gt;PAGAMENTO FARMACIA&lt;/AddtlNtryInf&gt;
+&lt;/Ntry&gt;</pre></div>
+    <p>O diagrama abaixo mostra as camadas do leitor: quem lê bytes, quem os transforma em tokens, quem acompanha a posição no documento e quem entrega a linha pronta. Observe que nada à esquerda de <code>ao_ler</code> guarda lançamentos já entregues.</p>
     <figure>
       <pre class="mermaid">
 flowchart LR
-  xml["bytes do arquivo"] --> tok["tokenizador<br/>abre, texto, fecha"] --> pilha["pilha de elementos<br/>Document, Stmt, Ntry, Amt"]
-  pilha -->|fechou Ntry| linha["LinhaDoExtrato<br/>valor com sinal, data, EndToEndId"]
-  linha --> cb["callback ao_ler"]
+  xml["bytes do arquivo<br/>lidos linha a linha"] --> tok["Tokens<br/>Abre, Texto, Fecha"] --> ler["ler<br/>pilha de elementos e texto atual"]
+  ler -- "Abre Ntry" --> mont["EmMontagem<br/>campos ainda como texto"]
+  ler -- "Fecha NtryRef, Amt, Dt..." --> mont
+  mont -- "Fecha Ntry" --> fec{"fechar<br/>BRL? valor? sinal?"}
+  fec -- ok --> linha["LinhaDoExtrato<br/>centavos com sinal, data, EndToEndId"]
+  linha --> cb["callback ao_ler<br/>quem chamou decide"]
+  fec -- erro --> err["Err: a leitura para"]
       </pre>
+      <figcaption>Cada camada só conhece a vizinha. A memória usada é a do buffer de leitura, a da pilha e a de um lançamento em montagem.</figcaption>
     </figure>
+    <ol>
+      <li><strong>Bytes → Tokens.</strong> O tokenizador lê o arquivo uma linha por vez (<code>read_line</code>) e descarta o que já consumiu. Se uma tag quebrar linha, como <code>&lt;Amt</code> numa linha e <code>Ccy="BRL"&gt;</code> na seguinte, ele lê mais até achar o <code>&gt;</code>.</li>
+      <li><strong>Tokens → ler.</strong> <code>ler</code> pede um token de cada vez. A cada "abre", empilha o nome; a cada "fecha", olha o topo da pilha e o pai para saber de que campo se trata.</li>
+      <li><strong>ler → EmMontagem.</strong> Ao abrir um <code>Ntry</code>, começa um lançamento vazio. Ao fechar <code>NtryRef</code>, <code>Amt</code>, <code>CdtDbtInd</code>, <code>Dt</code> (dentro de <code>BookgDt</code>), <code>EndToEndId</code> ou <code>AddtlNtryInf</code>, guarda o texto no campo certo. Os campos ficam como texto porque ainda pode faltar algum.</li>
+      <li><strong>Fecha Ntry → fechar.</strong> Só agora, com todos os campos, o lançamento é validado: moeda tem de ser BRL, o valor tem de ser número e o indicador tem de ser <code>CRDT</code> ou <code>DBIT</code>.</li>
+      <li><strong>fechar → LinhaDoExtrato → ao_ler.</strong> A linha pronta vai para o callback e o lançamento em montagem é descartado. Em <code>main.rs</code>, o callback guarda a linha num <code>Vec</code> porque a conciliação precisa de todas; o leitor em si não guarda nada.</li>
+      <li><strong>Erro.</strong> Se <code>fechar</code> recusa, o <code>?</code> interrompe a leitura e o erro sobe até o <code>main</code>, que imprime a mensagem e sai com código 1. Um extrato com uma linha que não entendemos não pode ser conciliado pela metade em silêncio.</li>
+    </ol>
+
+    <p>O mesmo processo, agora no tempo, para o <code>Ntry</code> acima. A sequência mostra quem chama quem e em que momento cada campo é preenchido.</p>
+    <figure>
+      <pre class="mermaid">
+sequenceDiagram
+  participant A as arquivo
+  participant T as Tokens
+  participant L as ler
+  participant F as fechar
+  participant C as ao_ler
+  L->>T: next
+  T->>A: read_line até achar o fim da tag
+  T-->>L: Abre Ntry
+  Note over L: começa uma EmMontagem vazia
+  T-->>L: Abre NtryRef, Texto aur-00105, Fecha NtryRef
+  Note over L: o pai é Ntry, então guarda ntry_ref
+  T-->>L: Abre Amt com atributo Ccy BRL
+  Note over L: guarda a moeda na abertura
+  T-->>L: Texto 25.50, Fecha Amt
+  T-->>L: CdtDbtInd DBIT, BookgDt e Dt, EndToEndId E2EPG4
+  T-->>L: Fecha Ntry
+  L->>F: fechar com os campos em texto
+  F-->>L: Ok, LinhaDoExtrato com -2550 centavos
+  L->>C: ao_ler com a linha
+  Note over L: volta a fora de Ntry e esquece o lançamento
+      </pre>
+      <figcaption>Um lançamento do começo ao fim. O arquivo é lido só quando o tokenizador precisa de mais texto.</figcaption>
+    </figure>
+    <ol>
+      <li><strong><code>next</code> e <code>read_line</code>.</strong> <code>ler</code> pede o próximo token; só então o tokenizador lê do arquivo. É a preguiça dos iteradores que faz o streaming.</li>
+      <li><strong>Abre Ntry.</strong> Começa a montagem. Tudo o que vier até o fechamento pertence a este lançamento.</li>
+      <li><strong>NtryRef.</strong> O texto <code>aur-00105</code> é acumulado e, no fechamento, guardado porque o pai é <code>Ntry</code>.</li>
+      <li><strong>Amt.</strong> A moeda está num atributo, então é lida na abertura; o valor <code>25.50</code> é guardado no fechamento, ainda como texto.</li>
+      <li><strong>Demais campos.</strong> O indicador <code>DBIT</code>, a data e o EndToEndId <code>E2EPG4</code> seguem o mesmo caminho. <code>Sts</code> é ignorado.</li>
+      <li><strong>fechar.</strong> Converte <code>"25.50"</code> em 2550 centavos sem ponto flutuante e aplica o sinal de <code>DBIT</code>: −2550.</li>
+      <li><strong>ao_ler.</strong> A linha é entregue e o leitor volta ao estado "fora de Ntry", pronto para o próximo.</li>
+    </ol>
+
+    <p>No trecho abaixo, procure: o <code>for token in Tokens::new(entrada)</code> (o iterador que lê sob demanda), o <code>match token?</code> (o <code>?</code> para na primeira falha de leitura, o <code>match</code> trata cada tipo de token), o <code>pai</code> tirado da pilha para desambiguar o <code>Amt</code>, e o <code>atual.take()</code> no fechamento do <code>Ntry</code>, que entrega o lançamento e zera a montagem.</p>
     <div class="bloco"><span class="rotulo">src/camt053.rs</span><pre class="codigo" data-regiao="07-reconciliacao/src/camt053.rs#streaming">/// Lê todas as linhas do extrato chamando `ao_ler` para cada uma, sem guardar o documento.
+///
+/// `R: BufRead` é um parâmetro genérico: a função aceita qualquer leitor com buffer (arquivo,
+/// bytes na memória nos testes) e o compilador gera uma versão específica para cada tipo usado.
+/// `impl FnMut(LinhaDoExtrato)` aceita qualquer closure (função anônima, escrita `|l| ...`) que
+/// receba uma linha; `FnMut` porque a closure pode alterar o que capturou, como o `Vec` em que
+/// main.rs empilha as linhas. Quem decide o que fazer com cada linha é quem chama: guardar,
+/// contar ou escrever num arquivo. É isso que permite memória constante.
+///
+/// Devolve `io::Result&lt;usize&gt;`: `Ok(quantas linhas)` ou `Err` com o primeiro problema (erro de
+/// leitura, moeda diferente de BRL, valor ou sinal inválidos). As linhas entregues antes do
+/// erro já foram passadas para `ao_ler`.
 pub fn ler&lt;R: BufRead&gt;(entrada: R, mut ao_ler: impl FnMut(LinhaDoExtrato)) -&gt; io::Result&lt;usize&gt; {
+    // Os nomes dos elementos abertos, do mais externo ao mais interno. É tudo o que o leitor
+    // lembra do documento: a profundidade do XML, não o tamanho do arquivo.
     let mut pilha: Vec&lt;String&gt; = Vec::new();
+    // None fora de um Ntry; Some(lançamento em montagem) dentro de um.
     let mut atual: Option&lt;EmMontagem&gt; = None;
+    // Texto acumulado desde a última tag (pode chegar em mais de um pedaço).
     let mut texto = String::new();
     let mut lidas = 0;
 
+    // `Tokens` é um iterador (implementa a trait Iterator): o `for` pede um token de cada vez e
+    // o tokenizador só lê do arquivo o necessário para produzir o próximo.
     for token in Tokens::new(entrada) {
+        // Cada item é um io::Result&lt;Token&gt;. O `?` tira o Token de dentro do Ok ou, se for Err,
+        // encerra `ler` devolvendo esse erro a quem chamou. O `match` em seguida escolhe o
+        // braço pelo tipo de token; o compilador recusa o código se faltar algum caso do enum.
         match token? {
+            // O padrão `Token::Abre { nome, atributos }` desmonta o token e cria duas variáveis.
             Token::Abre { nome, atributos } =&gt; {
                 if nome == "Ntry" {
                     atual = Some(EmMontagem::default());
                 }
                 if nome == "Amt" {
+                    // `if let Some(m) = ...`: só entra se estiver dentro de um Ntry. `as_mut()`
+                    // empresta o conteúdo do Option para alterar sem tirá-lo de lá.
+                    // A moeda vem de um atributo (`&lt;Amt Ccy="BRL"&gt;`), por isso é lida na
+                    // abertura, e não no fechamento como os outros campos. Atenção: isto vale
+                    // para QUALQUER Amt dentro do Ntry, sem olhar o pai; num extrato real com
+                    // `TxDtls/AmtDtls/.../Amt` em outra moeda, a moeda do lançamento seria
+                    // sobrescrita (o arquivo de exemplo não tem esse caso).
                     if let Some(m) = atual.as_mut() {
                         m.moeda = atributos.into_iter().find(|(k, _)| k == "Ccy").map(|(_, v)| v).unwrap_or_default();
                     }
                 }
+                // `nome` é movido para dentro da pilha: a String passa a pertencer ao Vec e
+                // a variável não pode mais ser usada aqui (ownership). Por isso vem por último.
                 pilha.push(nome);
                 texto.clear();
             }
             Token::Texto(t) =&gt; texto.push_str(&amp;t),
             Token::Fecha(nome) =&gt; {
+                // O topo da pilha é o elemento que está fechando; o seguinte (`nth(1)` de trás
+                // para frente) é o pai. O pai desfaz ambiguidades: `Amt` direto no Ntry é o
+                // valor do lançamento, `Amt` mais fundo (detalhes da transação) não é.
                 let pai = pilha.iter().rev().nth(1).map(String::as_str);
                 if let Some(m) = atual.as_mut() {
                     let t = texto.trim().to_string();
+                    // match sobre uma tupla (nome, pai): cada braço é um padrão, e `_` casa com
+                    // qualquer coisa. O último braço `_ =&gt; {}` ignora os elementos que não
+                    // interessam (Sts, ValDt, BkTxCd...). Sem ele o código não compilaria.
+                    // EndToEndId e AddtlNtryInf aceitam qualquer pai; se um Ntry tiver vários
+                    // TxDtls (um lote detalhado), o último EndToEndId lido é o que fica.
                     match (nome.as_str(), pai) {
                         ("NtryRef", Some("Ntry")) =&gt; m.ntry_ref = t,
                         ("Amt", Some("Ntry")) =&gt; m.valor = t,
@@ -164,7 +450,12 @@ pub fn ler&lt;R: BufRead&gt;(entrada: R, mut ao_ler: impl FnMut(LinhaDoExtrato))
                     }
                 }
                 if nome == "Ntry" {
+                    // `take()` tira o valor do Option e deixa None no lugar: o lançamento sai
+                    // da montagem (passa a ser de `fechar`) e o leitor volta a "fora de Ntry".
                     if let Some(m) = atual.take() {
+                        // Se `fechar` recusar (moeda, valor ou sinal inválidos), o `?` interrompe
+                        // a leitura inteira: um extrato com uma linha que não entendemos não
+                        // pode ser conciliado pela metade em silêncio.
                         ao_ler(fechar(m)?);
                         lidas += 1;
                     }
@@ -176,6 +467,7 @@ pub fn ler&lt;R: BufRead&gt;(entrada: R, mut ao_ler: impl FnMut(LinhaDoExtrato))
     }
     Ok(lidas)
 }</pre></div>
+    <p>Sem o streaming (carregando o documento inteiro numa árvore), a memória cresceria com o arquivo: um extrato de 10 GB simplesmente não caberia. Sem a checagem do pai, o <code>Amt</code> dos detalhes da transação, que pode estar em outra moeda numa operação de câmbio, sobrescreveria o valor do lançamento.</p>
     <div class="tabela"><table>
       <thead><tr><th>Elemento camt.053</th><th>O que é</th><th>Vira</th></tr></thead>
       <tbody>
@@ -184,12 +476,26 @@ pub fn ler&lt;R: BufRead&gt;(entrada: R, mut ao_ler: impl FnMut(LinhaDoExtrato))
         <tr><td><code>Ntry/CdtDbtInd</code></td><td><code>CRDT</code> entrou, <code>DBIT</code> saiu</td><td>o sinal do valor</td></tr>
         <tr><td><code>BookgDt/Dt</code></td><td>data contábil no banco</td><td><code>data</code></td></tr>
         <tr><td><code>TxDtls/Refs/EndToEndId</code></td><td>a referência que nós mandamos no pagamento</td><td><code>end_to_end_id</code> (pode faltar)</td></tr>
+        <tr><td><code>AddtlNtryInf</code></td><td>texto livre do banco</td><td><code>informacao</code></td></tr>
       </tbody>
     </table></div>
   </section>
 
   <section>
+    <h2>Rust para quem nunca viu: os recursos deste exemplo em ação</h2>
+    <p>O quadro do "Antes de começar" define cada recurso. Aqui estão os cinco que mais pesam neste exemplo, cada um com uma linha real do código e o que ela faz.</p>
+    <div class="grade">
+      <div class="caixa"><h3>Iteradores</h3><p><code>for token in Tokens::new(entrada)</code> funciona porque <code>Tokens</code> implementa a trait <code>Iterator</code>, isto é, tem um método <code>next()</code>. O <code>for</code> chama <code>next()</code> até receber <code>None</code>. Nada é lido antes de ser pedido.</p><p>Na conciliação, <code>livres_ledger.iter().position(|l| ...)</code> percorre o ledger e para no primeiro lançamento que satisfaz a condição, devolvendo a posição dele.</p></div>
+      <div class="caixa"><h3>Streaming com <code>BufRead</code></h3><p><code>self.entrada.read_line(&amp;mut self.buffer)?</code> acrescenta uma linha do arquivo ao buffer e devolve quantos bytes leu; 0 é fim de arquivo. Como o tokenizador joga fora o que já consumiu antes de ler mais, o buffer nunca passa de poucas linhas.</p><p>Nos testes, <code>xml.as_bytes()</code> entra no lugar do arquivo: bytes na memória também são <code>BufRead</code>.</p></div>
+      <div class="caixa"><h3><code>Result</code> e <code>?</code></h3><p><code>File::open(caminho_extrato)?</code> devolve o arquivo ou, se não existir, encerra <code>executar</code> devolvendo o erro. O <code>main</code> recebe o <code>Err</code>, imprime "erro: ..." e sai com código 1. Nenhuma exceção atravessa o programa escondida: cada função que pode falhar diz isso no tipo de retorno.</p></div>
+      <div class="caixa"><h3>Enums</h3><p><code>Resultado</code> tem quatro formas, e cada uma carrega só o que faz sentido: <code>SoNoLedger(LinhaDoLedger)</code> não tem linha do banco, porque não existe uma. Um relatório que tentasse ler a linha do banco de um "só no ledger" não compilaria.</p></div>
+      <div class="caixa"><h3><code>match</code></h3><p>No relatório, <code>match r { Resultado::Conciliado { etapa, banco, ledger } =&gt; ..., Resultado::SoNoBanco(b) =&gt; ..., ... }</code> trata cada forma e já extrai os campos. Se alguém acrescentar uma quinta forma ao enum, todo <code>match</code> que não a trate deixa de compilar: o compilador aponta cada lugar a ajustar.</p></div>
+    </div>
+  </section>
+
+  <section>
     <h2>Saída com os arquivos de exemplo</h2>
+    <p>É isto que <code>cargo run -p reconciliacao</code> imprime. As linhas saem na ordem em que as etapas as resolvem: primeiro as da etapa exata (incluindo a divergência, que é decidida lá), depois a tolerante, a em lote e, por fim, o que sobrou de cada lado.</p>
     <pre class="saida" data-saida="07-reconciliacao">Reconciliação: 7 linhas do extrato x 9 do ledger (0 ms)
 
   ok exato          -R$ 120,00  banco aur-00102       &lt;-&gt; ledger E2EPG1
@@ -212,18 +518,32 @@ pub fn ler&lt;R: BufRead&gt;(entrada: R, mut ao_ler: impl FnMut(LinhaDoExtrato))
   <section>
     <h2>Limites</h2>
     <ul>
-      <li>O tokenizador cobre o formato dos exemplos. XML real tem CDATA, prefixos de namespace e codificações; use <code>quick-xml</code>.</li>
-      <li>A etapa em lote é a soma de subconjuntos, exponencial no pior caso: por isso o limite de 4 itens e o filtro por data e sinal. Quando o banco informa o lote (<code>NtryDtls/Btch</code>), use a informação em vez de adivinhar.</li>
-      <li>O leitor é streaming, mas a conciliação guarda as linhas lidas em memória. Para dezenas de milhões de linhas, ordene os dois lados por referência e faça um merge, ou leve para SQL.</li>
+      <li>O tokenizador cobre o formato dos exemplos. XML real tem CDATA, prefixos de namespace, entidades numéricas (como <code>&amp;#233;</code>) e codificações; use <code>quick-xml</code>.</li>
+      <li>A moeda é lida de <em>qualquer</em> <code>Amt</code> dentro do <code>Ntry</code>, sem olhar o pai (o valor olha). Num extrato real com detalhes da transação em outra moeda, um lançamento em reais seria recusado como se fosse estrangeiro.</li>
+      <li>Um <code>Ntry</code> com vários <code>TxDtls</code> (um lote detalhado pelo banco) fica só com o último EndToEndId. O status (<code>Sts</code>) é ignorado: um lançamento pendente (<code>PDNG</code>) seria tratado como contabilizado.</li>
+      <li>Valores com mais de duas casas decimais perdem as casas extras sem aviso: <code>10.005</code> vira R$ 10,00.</li>
+      <li>A etapa em lote é a soma de subconjuntos, exponencial no pior caso: por isso o limite de 4 itens e o filtro por data e sinal. Ela fica com o primeiro grupo que fecha, que pode não ser o lote real. Quando o banco informa o lote (<code>NtryDtls/Btch</code>), use a informação em vez de adivinhar.</li>
+      <li>O leitor é streaming, mas a conciliação guarda as linhas lidas em memória, e a etapa tolerante percorre o ledger para cada linha que chega a ela. Para dezenas de milhões de linhas, ordene os dois lados por referência e faça um merge, ou leve para SQL.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Na vida real</h2>
+    <ul>
+      <li><strong>O relatório é o começo do trabalho.</strong> Em empresas de pagamento há uma equipe (ou uma fila) que trata as pendências todo dia, e cada uma ganha dono, prazo e histórico. Uma pendência antiga não resolvida é um problema contábil.</li>
+      <li><strong>Regras configuráveis.</strong> Ferramentas de conciliação costumam deixar configurar as regras de casamento (quais campos, que tolerância, que ordem) em vez de fixá-las no código, porque cada banco e cada produto tem manias próprias.</li>
+      <li><strong>Mais de um extrato por dia.</strong> Além do camt.053 de fim de dia, bancos podem mandar relatórios ao longo do dia (camt.052) e avisos por lançamento (camt.054), o que permite reconciliar mais cedo.</li>
+      <li><strong>Bibliotecas.</strong> Em Rust, <code>quick-xml</code> para o XML em streaming, <code>csv</code> e <code>serde</code> para o ledger, <code>chrono</code> ou <code>jiff</code> para datas e <code>clap</code> para a linha de comando (o <code>Cargo.toml</code> do exemplo já indica essas trocas).</li>
     </ul>
   </section>
 
   <section>
     <h2>Exercícios para evoluir</h2>
-    <div class="exercicio"><span class="nivel">básico</span><p>Gere o relatório também em CSV, com uma coluna de "ação sugerida" por tipo de pendência.</p></div>
-    <div class="exercicio"><span class="nivel">médio</span><p>Leia o extrato direto do simulador (<code>GET /aurora/extratos/2027-01-04?conta=ana-001</code>) e a exportação do ledger gerada pela demo do exemplo 05, e reconcilie os dois de verdade.</p></div>
-    <div class="exercicio"><span class="nivel">médio</span><p>Troque o tokenizador por <code>quick-xml</code> e compare tempo e memória com o extrato de 500 mil linhas (<code>--gerar 500000</code>).</p></div>
-    <div class="exercicio"><span class="nivel">avançado</span><p>Reconciliação contínua: em vez de um job no fim do dia, consuma as linhas do extrato intradiário (camt.052) e os eventos do ledger como streams, e emita pendências em minutos.</p></div>
+    <div class="exercicio"><span class="nivel">básico</span><p>Gere o relatório também em CSV, com uma coluna de "ação sugerida" por tipo de pendência.</p><p class="hint">Por onde começar: em <code>main.rs</code>, o <code>match r</code> de <code>executar</code> já separa os quatro tipos. Escreva uma função <code>fn acao(r: &amp;Resultado) -&gt; &amp;'static str</code> com um <code>match</code> (o compilador vai exigir as quatro formas) e grave cada linha com <code>writeln!</code> num <code>BufWriter</code> sobre um <code>File::create</code>.</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>Leia o extrato direto do simulador (<code>GET /aurora/extratos/2027-01-04?conta=ana-001</code>) e a exportação do ledger gerada pela demo do exemplo 05, e reconcilie os dois de verdade.</p><p class="hint">Por onde começar: salve as duas entradas em arquivos (o extrato com <code>curl</code>, o CSV a partir da saída de <code>cargo run -p ledger</code>, que imprime a exportação no fim) e passe os dois caminhos como argumentos. Confira antes se as referências e a conta dos dois lados são as mesmas; se não forem, a divergência é o primeiro achado.</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>Troque o tokenizador por <code>quick-xml</code> e compare tempo e memória com o extrato de 500 mil linhas (<code>--gerar 500000</code>).</p><p class="hint">Por onde começar: só o corpo de <code>camt053::ler</code> muda; a assinatura (BufRead de entrada, callback por linha) pode ficar igual, e os dois testes de <code>camt053.rs</code> dizem se a troca preservou o comportamento. Para medir memória no macOS, <code>/usr/bin/time -l</code> mostra o pico.</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>Corte ramos na busca da etapa em lote: pare um ramo assim que a soma passar do alvo, e meça com 30 candidatos.</p><p class="hint">Por onde começar: em <code>buscar</code>, todos os valores têm o mesmo sinal do alvo, então, se <code>alvo</code> (o que falta) mudou de sinal, nenhum candidato seguinte pode consertar. Escreva primeiro um teste com 30 candidatos e um grupo de 4 no fim da lista.</p></div>
+    <div class="exercicio"><span class="nivel">avançado</span><p>Reconciliação contínua: em vez de um job no fim do dia, consuma as linhas do extrato intradiário (camt.052) e os eventos do ledger como streams, e emita pendências em minutos.</p><p class="hint">Por onde começar: a pergunta central é "quando uma linha sem par vira pendência?". Defina um prazo (por exemplo, 30 minutos sem par) e guarde as linhas livres num mapa por referência, com horário de chegada; a cada tique, o que passou do prazo vira pendência.</p></div>
   </section>
 
   <section>
@@ -231,6 +551,9 @@ pub fn ler&lt;R: BufRead&gt;(entrada: R, mut ao_ler: impl FnMut(LinhaDoExtrato))
     <details><summary>Se todos os serviços são idempotentes e usam outbox, por que reconciliar?</summary><p>Porque as garantias cobrem as falhas previstas. A reconciliação compara com uma fonte independente (o banco) e pega as imprevistas: bugs, tarifas, operações manuais, integrações que falharam em silêncio.</p></details>
     <details><summary>Por que a etapa exata vem antes da tolerante?</summary><p>Porque a tolerante pode casar o par errado (dois pagamentos de mesmo valor no mesmo dia). Tirando antes os pares com referência, sobra menos ambiguidade para a etapa fraca.</p></details>
     <details><summary>Como processar um arquivo de 10 GB com memória constante?</summary><p>Lendo em streaming (nunca carregando o documento inteiro) e não acumulando o que já foi lido: escrevendo cada resultado assim que ele fica pronto, ou ordenando os dois lados e fazendo merge.</p></details>
+    <details><summary>Por que guardar dinheiro em centavos inteiros, e não em float?</summary><p>Porque <code>f64</code> não representa a maioria dos valores decimais exatamente (0,1 + 0,2 dá 0,30000000000000004), e o erro se acumula em somas. Numa conciliação, um centavo de diferença é uma pendência; com float, haveria pendências falsas ou, pior, diferenças reais escondidas no arredondamento.</p></details>
+    <details><summary>Mesma referência e valor diferente: por que não tentar casar a linha de outro jeito?</summary><p>Porque a referência já identifica o pagamento. Se a linha descesse para a etapa tolerante, poderia casar com outro lançamento de mesmo valor e esconder o erro. E, como duas pendências soltas ("só no banco" e "só no ledger"), ninguém perceberia que é o mesmo pagamento com valor errado.</p></details>
+    <details><summary>Como você trataria o pagamento que está só no ledger?</summary><p>Primeiro, esperar: a maioria é atraso de liquidação e aparece no extrato do dia seguinte. Se persistir, consultar o status no banco pela referência. Se o banco disser que não executou, o pagamento falhou sem aviso e é preciso estornar o lançamento no ledger e avisar o cliente. Em nenhum caso se apaga o lançamento: corrige-se com outro lançamento, para manter o histórico.</p></details>
   </section>
 
   <section>

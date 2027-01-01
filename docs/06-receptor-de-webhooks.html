@@ -27,30 +27,135 @@
   </section>
 
   <section>
+    <h2>Antes de começar</h2>
+    <p>Esta página junta vários conceitos numa peça só. Se algum termo abaixo for novo, vale ler a definição antes de seguir: o resto da página assume que você sabe o que cada um é. O exemplo concreto usado em todo lugar: a Ana paga R$ 120,00 a uma loja pelo banco Aurora; o banco chama o pagamento de <code>aur-00017</code> e a nossa plataforma o identifica pela referência <code>E2E00017</code>.</p>
+
+    <h3>O domínio: o que o banco está avisando</h3>
+    <dl>
+      <dt>Webhook</dt>
+      <dd>Um aviso que um sistema manda a outro por HTTP quando algo acontece, em vez de esperar ser perguntado. Aqui, o banco faz um <code>POST /webhooks</code> no nosso receptor toda vez que o status de um pagamento muda. Resolve o problema de ficar consultando o banco de tempos em tempos ("já liquidou? e agora?"). O preço: quem manda é o banco, no ritmo dele, e nós não controlamos quando, quantas vezes nem em que ordem os avisos chegam.</dd>
+      <dt>Status do pagamento</dt>
+      <dd>A etapa em que o pagamento está no banco: <code>RECEBIDO</code> (o banco aceitou o pedido), <code>EM_PROCESSAMENTO</code> (está movendo o dinheiro), <code>LIQUIDADO</code> (o dinheiro chegou ao destino) ou <code>REJEITADO</code> (não vai acontecer: saldo insuficiente, conta inexistente...). Os dois últimos são <strong>finais</strong>: nada tira um pagamento deles. Ficam no campo <code>status</code> do aviso e no mapa <code>transicoesPermitidas</code> de <code>estado.go</code>.</dd>
+      <dt>Liquidação</dt>
+      <dd>O momento em que o dinheiro efetivamente muda de dono: sai da conta da Ana e entra na conta da loja. Antes disso, o pagamento é só uma intenção. É o aviso <code>LIQUIDADO</code> que autoriza a plataforma a dizer "pago" e a soltar a reserva de saldo.</dd>
+      <dt>EndToEndId (referência)</dt>
+      <dd>Um identificador único do pagamento, criado por quem pede (a API de pagamentos, <a href="03-api-de-pagamentos.html">exemplo 03</a>) e repassado ao banco, que o devolve em todo aviso, no campo <code>referencia</code>. Resolve o problema de cada sistema ter o seu próprio id: o banco conhece <code>aur-00017</code>, a API conhece o pagamento pela referência. É por ela que <code>DestinoAPI</code> diz à API de qual pagamento está falando.</dd>
+      <dt>Id do evento × id do pagamento</dt>
+      <dd>Um pagamento gera vários avisos. O <code>pagamento_id</code> (<code>aur-00017</code>) é o mesmo em todos; o <code>id_evento</code> (<code>evt-aur-00017-v3</code>) identifica cada aviso. Um reenvio do mesmo aviso repete o <code>id_evento</code>: é a chave da inbox. O <code>pagamento_id</code> é a chave do estado.</dd>
+      <dt>Versão do evento</dt>
+      <dd>Um número que o banco aumenta a cada mudança de status do pagamento: no simulador, EM_PROCESSAMENTO é a versão 2 e o status final é a versão 3. Resolve o problema da ordem: a rede pode entregar a versão 2 depois da 3, mas o número diz qual é a mais recente. Campo <code>versao</code>, conferido em <code>Estados.avaliar</code>.</dd>
+      <dt>Reserva de saldo</dt>
+      <dd>Quando a Ana pede o pagamento, a Risk Engine (<a href="02-risk-engine.html">exemplo 02</a>) separa os R$ 120,00 do limite dela, para que ela não gaste o mesmo dinheiro duas vezes enquanto o banco processa. A reserva precisa ser <strong>encerrada</strong> quando o banco termina: se liquidou, o valor já saiu; se rejeitou, volta ao limite. Quem encerra é a API de pagamentos, quando o receptor a avisa.</dd>
+      <dt>Entrega "pelo menos uma vez"</dt>
+      <dd>A promessa que todo emissor de webhook faz: se não receber uma resposta de sucesso (2xx) a tempo, reenvia. Nunca perde um aviso, mas pode entregar o mesmo aviso duas, três vezes. Por isso o receptor precisa aguentar duplicatas.</dd>
+    </dl>
+
+    <h3>As técnicas</h3>
+    <dl>
+      <dt>Idempotência</dt>
+      <dd>Uma operação é idempotente quando fazê-la duas vezes tem o mesmo resultado que fazê-la uma. "Marcar o pagamento como LIQUIDADO" é; "somar R$ 120,00 ao saldo" não é. Com entrega pelo menos uma vez, todo consumidor precisa ser idempotente. Aqui, quem garante é a inbox, a versão e, do outro lado, a própria API de pagamentos, que aceita o mesmo resultado repetido.</dd>
+      <dt>HMAC-SHA256 e segredo compartilhado</dt>
+      <dd>HMAC é uma "assinatura" calculada a partir de um segredo e de uma mensagem: só quem conhece o segredo consegue produzir o valor certo, e mudar um único byte da mensagem muda o resultado todo. O banco e o receptor combinam um segredo antes; o banco manda o HMAC no cabeçalho <code>X-Assinatura</code>, o receptor recalcula e compara. Resolve o problema de qualquer pessoa que descubra a URL poder mandar um "LIQUIDADO" falso. Fica em <code>assinatura.go</code>.</dd>
+      <dt>Corpo cru</dt>
+      <dd>Os bytes exatamente como chegaram, antes de qualquer decodificação de JSON. O HMAC tem que ser calculado sobre eles: se o receptor decodificar e reserializar o JSON, espaços e ordem de campos mudam e a assinatura deixa de bater, mesmo com o aviso legítimo.</dd>
+      <dt>Comparação em tempo constante</dt>
+      <dd>Comparar dois valores levando sempre o mesmo tempo, mesmo que o primeiro byte já seja diferente. Um <code>==</code> comum para no primeiro byte diferente; medindo o tempo de resposta milhares de vezes, um atacante descobre a assinatura byte a byte. <code>hmac.Equal</code> compara tudo, sempre.</dd>
+      <dt>Replay e janela de tempo</dt>
+      <dd>Replay é reenviar um aviso verdadeiro, capturado antes (num log, num proxy), para repetir o efeito. A assinatura não impede, porque ela continua válida. A defesa: o banco põe a hora do envio (<code>t</code>, em segundos desde 1970) dentro do texto assinado, e o receptor recusa avisos com mais de 5 minutos de diferença do relógio dele.</dd>
+      <dt>Rotação de segredo</dt>
+      <dd>Trocar o segredo de tempos em tempos (ou quando ele vaza) sem perder avisos. Durante a troca, o receptor aceita o antigo e o novo; por isso <code>VerificarAssinatura</code> recebe uma lista de segredos.</dd>
+      <dt>Inbox</dt>
+      <dd>Um registro dos ids de evento já aceitos. Antes de aceitar um aviso, o receptor pergunta "já vi este id?"; se sim, é duplicata e responde 200 sem fazer nada. É o par da <strong>outbox</strong> do <a href="03-api-de-pagamentos.html">exemplo 03</a>: a outbox garante que quem envia não perde o evento (pelo menos uma vez); a inbox garante que quem recebe não o processa duas vezes. Interface <code>Inbox</code> em <code>processador.go</code>.</dd>
+      <dt>Evento obsoleto</dt>
+      <dd>Um aviso com versão menor ou igual à que o receptor já aplicou para aquele pagamento. Chegou atrasado; aplicá-lo faria o status andar para trás. É descartado sem efeito.</dd>
+      <dt>Máquina de estados</dt>
+      <dd>A lista de status possíveis e de quais mudanças entre eles são permitidas. Resolve o problema de um aviso com versão maior, mas absurdo (REJEITADO depois de LIQUIDADO), ser aceito. Em <code>estado.go</code>, no mapa <code>transicoesPermitidas</code>; o resultado de uma mudança proibida é <code>Invalido</code>.</dd>
+      <dt>Fila limitada e trabalhadores</dt>
+      <dd>O receptor não processa o aviso dentro da requisição: põe numa fila de tamanho fixo (1000 no serviço) e responde logo. Um número fixo de trabalhadores (8) tira eventos da fila e faz o trabalho lento. Resolve dois problemas: o banco tem pouca paciência (se demorarmos, ele desiste e reenvia) e o número de coisas rodando ao mesmo tempo fica sob controle.</dd>
+      <dt>Backpressure</dt>
+      <dd>"Contrapressão": quando o sistema está cheio, ele avisa quem manda para ir mais devagar, em vez de aceitar tudo e cair. Aqui, fila cheia vira <code>503</code> com <code>Retry-After: 5</code> ("tente de novo em 5 segundos"), e o banco reenvia depois.</dd>
+      <dt>Efeito e retry</dt>
+      <dd>O efeito é o que o aviso provoca fora do receptor: avisar a API de pagamentos. No código é o <code>Destino</code>, uma função que pode falhar. O processador tenta de novo algumas vezes, esperando um pouco mais a cada vez (10 ms, 40 ms, 90 ms...), porque muitas falhas são passageiras.</dd>
+      <dt>Falha transitória × definitiva</dt>
+      <dd>Transitória é a que pode sumir sozinha (a API está reiniciando, a rede piscou): vale repetir. Definitiva é a que vai se repetir para sempre (a API não conhece aquele pagamento): repetir só gasta tempo. O código marca as definitivas com <code>ErrDefinitivo</code> (<code>api.go</code>), e o processador desiste delas na primeira tentativa.</dd>
+      <dt>Fila de mensagens mortas (DLQ)</dt>
+      <dd>Do inglês <em>dead letter queue</em>: o lugar para onde vai o evento cujo efeito falhou de vez, junto com o erro. Resolve o dilema entre "tentar para sempre" (trava um trabalhador) e "desistir e esquecer" (perde o pagamento). Alguém olha, corrige a causa e manda reprocessar (<code>POST /admin/dlq/reprocessar</code>).</dd>
+    </dl>
+
+    <h3>As respostas do receptor ao banco</h3>
+    <p>O código HTTP da resposta é a única coisa que o banco entende. Cada um diz ao emissor se deve reenviar ou não:</p>
+    <div class="tabela"><table>
+      <thead><tr><th>Resposta</th><th>Quando</th><th>O que o banco faz</th></tr></thead>
+      <tbody>
+        <tr><td><code>202 Accepted</code></td><td>aviso autêntico, novo, e coube na fila</td><td>para de enviar; "aceito" ainda não quer dizer "processado"</td></tr>
+        <tr><td><code>200 OK</code></td><td>duplicata: o id já está na inbox</td><td>para de enviar</td></tr>
+        <tr><td><code>401 Unauthorized</code></td><td>assinatura ausente, errada ou fora da janela de 5 min</td><td>não deve insistir com a mesma assinatura</td></tr>
+        <tr><td><code>400 Bad Request</code></td><td>corpo ilegível, JSON inválido ou sem <code>id_evento</code></td><td>não adianta reenviar o mesmo corpo</td></tr>
+        <tr><td><code>503</code> + <code>Retry-After: 5</code></td><td>fila cheia</td><td>espera e reenvia; o aviso entra como novo</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>Recursos de Go usados aqui</h3>
+    <dl>
+      <dt>goroutine (<code>go f()</code>)</dt>
+      <dd>Uma linha de execução leve, gerenciada pelo próprio Go; dá para ter milhares. Cada trabalhador do processador é uma goroutine, e o servidor HTTP atende cada requisição em outra.</dd>
+      <dt>channel com buffer (<code>make(chan Evento, 1000)</code>)</dt>
+      <dd>Uma fila segura entre goroutines: uma envia (<code>fila &lt;- ev</code>), outra recebe (<code>for ev := range fila</code>). O número é a capacidade: cheia, quem envia teria que esperar. É a fila interna do processador.</dd>
+      <dt><code>select</code> com <code>default</code></dt>
+      <dd>Tenta uma operação de channel e, se ela fosse bloquear, executa o <code>default</code> na hora. É assim que <code>Enfileirar</code> descobre que a fila está cheia sem ficar esperando.</dd>
+      <dt><code>sync.Mutex</code>, <code>sync.WaitGroup</code>, <code>atomic.Int64</code></dt>
+      <dd>Mutex é uma trava: só uma goroutine por vez dentro de <code>Lock()</code>/<code>Unlock()</code> (protege os mapas da inbox e dos estados). WaitGroup é um contador que permite esperar até ele chegar a zero (<code>Esperar</code>). <code>atomic.Int64</code> é um inteiro que várias goroutines somam sem trava (os contadores).</dd>
+      <dt><code>context.WithTimeout</code></dt>
+      <dd>Cria um "contexto" que vence depois de um prazo; funções que o recebem (como a chamada HTTP) desistem quando ele vence. Cada tentativa do efeito tem 2 s.</dd>
+      <dt><code>defer</code></dt>
+      <dd>Agenda uma chamada para quando a função terminar, por qualquer caminho. <code>defer e.mu.Unlock()</code> garante que a trava é solta mesmo num <code>return</code> no meio.</dd>
+      <dt>Tipo função e closure</dt>
+      <dd><code>type Destino func(ctx, ev) error</code>: qualquer função com essa assinatura é um Destino. <code>DestinoAPI</code> devolve uma função que "lembra" a URL e o cliente HTTP (uma closure); a demo e os testes passam funções de mentira.</dd>
+      <dt><code>errors.Is</code> e <code>%w</code></dt>
+      <dd><code>fmt.Errorf("%w: ...", ErrDefinitivo)</code> cria um erro novo que carrega o <code>ErrDefinitivo</code> dentro; <code>errors.Is(err, ErrDefinitivo)</code> o encontra. Permite acrescentar detalhes ao erro sem perder a classificação.</dd>
+    </dl>
+  </section>
+
+  <section>
     <h2>O caminho de um aviso</h2>
+    <p>O diagrama abaixo segue um aviso desde o <code>POST</code> do banco até o estado do pagamento. Observe a linha que separa as duas metades: tudo até o <code>202</code> acontece dentro da requisição e precisa ser rápido; tudo depois acontece nos trabalhadores, no ritmo deles. Cada losango é uma pergunta, e cada "não" termina numa resposta diferente para o banco.</p>
     <figure>
       <pre class="mermaid">
-flowchart LR
-  b[("banco")] -->|POST /webhooks| ass{"assinatura HMAC<br/>e janela de 5 min"}
-  ass -- inválida --> r401["401: não insista"]
-  ass -- ok --> inbox{"id do evento<br/>já visto?"}
+flowchart TD
+  b[("banco")] -->|"POST /webhooks"| ass{"assinatura HMAC confere<br/>e t dentro de 5 min?"}
+  ass -- não --> r401["401: não insista"]
+  ass -- sim --> json{"JSON válido<br/>com id_evento?"}
+  json -- não --> r400["400: corpo inválido"]
+  json -- sim --> inbox{"id do evento<br/>já está na inbox?"}
   inbox -- sim --> r200["200: já temos"]
   inbox -- não --> fila{"fila limitada<br/>tem vaga?"}
-  fila -- não --> r503["503 + Retry-After<br/>o banco reenvia depois"]
-  fila -- sim --> r202["202 aceito"]
-  r202 -.-> w["trabalhadores"]
-  w --> ver{"versão maior<br/>que a atual?"}
-  ver -- não --> obs["ignora: obsoleto"]
+  fila -- "não: tira o id da inbox" --> r503["503 + Retry-After<br/>o banco reenvia depois"]
+  fila -- sim --> r202["202: aceito"]
+  r202 -.->|"fora da requisição"| w["trabalhador"]
+  w --> ver{"versão maior que a atual<br/>e transição permitida?"}
+  ver -- não --> obs["descarta: obsoleto ou inválido<br/>sem efeito"]
   ver -- sim --> efeito["efeito: avisar a API de pagamentos<br/>com retry"]
-  efeito -- esgotou --> dlq[("fila de mensagens mortas")]
+  efeito -- "esgotou ou falha definitiva" --> dlq[("fila de mensagens mortas")]
   efeito -- ok --> est[("estado do pagamento")]
+  dlq -.->|"POST /admin/dlq/reprocessar"| w
       </pre>
-      <figcaption>Tudo antes do 202 é rápido (o banco tem timeout curto). O trabalho lento acontece depois, fora da requisição.</figcaption>
+      <figcaption>Tudo antes do 202 é rápido (o banco tem timeout curto). O trabalho lento acontece depois, fora da requisição, e o status só muda depois que o efeito deu certo.</figcaption>
     </figure>
+    <p>Lendo de cima para baixo:</p>
+    <ol>
+      <li><strong>Banco → assinatura.</strong> A primeira pergunta é "quem mandou isto?". Vem antes de tudo porque um aviso forjado não pode tocar em nada: nem na inbox, nem na fila (senão um atacante lotaria a fila com lixo). Assinatura errada ou velha demais recebe <code>401</code>.</li>
+      <li><strong>JSON válido.</strong> Só agora o corpo é decodificado, a partir dos mesmos bytes que foram assinados. Sem <code>id_evento</code> não há como deduplicar, então é <code>400</code>.</li>
+      <li><strong>Inbox.</strong> Se o id já foi aceito antes, é um reenvio: responde <code>200</code> e para. Responder erro aqui faria o banco reenviar de novo, para sempre.</li>
+      <li><strong>Fila.</strong> Se não há vaga, o id sai da inbox (o aviso não foi aceito, e o reenvio precisa entrar como novo) e o banco recebe <code>503</code> com <code>Retry-After</code>. Se há vaga, <code>202</code>: a requisição termina aqui, em microssegundos.</li>
+      <li><strong>Trabalhador → versão e transição.</strong> Fora da requisição, o trabalhador pergunta aos estados se o aviso ainda vale. Atrasado (versão menor ou igual) ou impossível (sair de LIQUIDADO) é descartado sem disparar efeito nenhum.</li>
+      <li><strong>Efeito.</strong> Avisa a API de pagamentos, com algumas tentativas. Se der certo, o status do pagamento muda. Se esgotar as tentativas, ou se a API der uma resposta que repetir não resolve, o evento vai para a DLQ e o status <em>não</em> muda, porque o efeito não aconteceu.</li>
+      <li><strong>DLQ → trabalhador.</strong> A seta tracejada de volta é o reprocessamento manual: depois que alguém corrige a causa, a DLQ devolve os eventos para a fila.</li>
+    </ol>
   </section>
 
   <section>
     <h2>Antes e depois</h2>
+    <p>À esquerda, o receptor que muita gente escreve na primeira vez. Procure nos comentários de fim de linha os quatro problemas: não confere quem mandou, processa dentro da requisição, processa duplicatas de novo e grava o último status que chegou. À direita, o mesmo endpoint com cada problema resolvido numa etapa, na ordem do diagrama acima: limite de tamanho, assinatura, JSON, inbox, fila. Repare que a função da direita nunca chama o efeito: ela só decide a resposta.</p>
     <div class="codigo-par">
       <div class="bloco"><span class="rotulo antes">antes: receptor/http.go</span><pre class="codigo" data-regiao="06-receptor-de-webhooks/receptor/http.go#ingenuo">// ReceptorIngenuo é o webhook como muita gente escreve na primeira vez: confia no corpo,
 // processa tudo na hora e grava o último status que chegou.
@@ -58,13 +163,16 @@ type ReceptorIngenuo struct {
 	Status      map[string]string
 	Processados int
 	Destino     Destino
-	mu          chan struct{}
+	mu          chan struct{} // channel com 1 vaga usado como trava: enviar = travar, receber = soltar
 }
 
+// NovoReceptorIngenuo cria o receptor ingênuo com o efeito dado.
 func NovoReceptorIngenuo(destino Destino) *ReceptorIngenuo {
 	return &amp;ReceptorIngenuo{Status: map[string]string{}, Destino: destino, mu: make(chan struct{}, 1)}
 }
 
+// ServeHTTP faz de ReceptorIngenuo um http.Handler. Cada erro aqui é um dos problemas que o
+// Receptor acima resolve: sem assinatura, sem inbox, sem versão, efeito dentro da requisição.
 func (ri *ReceptorIngenuo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var ev Evento
 	if err := json.NewDecoder(r.Body).Decode(&amp;ev); err != nil { // sem assinatura: qualquer um pode mandar
@@ -90,12 +198,15 @@ func (rc *Receptor) receber(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "corpo ilegível", http.StatusBadRequest)
 		return
 	}
+	// A ordem das etapas importa. Assinatura primeiro: nada de um remetente desconhecido chega
+	// a tocar a inbox ou a fila (senão um atacante lotaria a fila com lixo).
 	if err := VerificarAssinatura(r.Header.Get("X-Assinatura"), corpo, rc.Segredos, rc.Agora(), rc.Janela); err != nil {
 		rc.Processador.Contadores.Invalidos.Add(1)
 		// 401 é resposta definitiva: o banco não deve insistir com a mesma assinatura.
 		http.Error(w, err.Error(), http.StatusUnauthorized)
 		return
 	}
+	// Só agora o JSON é decodificado, a partir dos MESMOS bytes que foram assinados.
 	var ev Evento
 	if err := json.Unmarshal(corpo, &amp;ev); err != nil || ev.IDEvento == "" {
 		http.Error(w, "evento inválido", http.StatusBadRequest)
@@ -110,14 +221,48 @@ func (rc *Receptor) receber(w http.ResponseWriter, r *http.Request) {
 	if !rc.Processador.Enfileirar(ev) {
 		rc.Inbox.Esquecer(ev.IDEvento) // não foi aceito: quando o banco reenviar, tem que entrar
 		rc.Processador.Contadores.Recusados503.Add(1)
+		// Retry-After diz ao banco quantos segundos esperar antes de reenviar.
 		w.Header().Set("Retry-After", "5")
 		http.Error(w, ErrFilaCheia.Error(), http.StatusServiceUnavailable)
 		return
 	}
+	// 202 Accepted, e não 200: "recebi e vou processar", ainda não "processei".
 	rc.Processador.Contadores.Aceitos.Add(1)
 	w.WriteHeader(http.StatusAccepted)
 }</pre></div>
     </div>
+    <p>O que acontece com a versão ingênua na tempestade da demo: cada duplicata dispara o efeito de novo (a API é avisada duas, três vezes); um EM_PROCESSAMENTO atrasado sobrescreve o LIQUIDADO e o pagamento parece parado; um aviso forjado vira verdade. E como o efeito roda dentro da requisição, uma API lenta deixa o banco esperando; ele desiste, reenvia, e gera ainda mais duplicatas.</p>
+
+    <h3>A assinatura, passo a passo</h3>
+    <p>O diagrama mostra um aviso legítimo e duas tentativas de ataque: um aviso alterado e um aviso verdadeiro reenviado uma hora depois (replay). Observe que o receptor nunca "decifra" nada: ele refaz a mesma conta que o banco fez e compara os resultados.</p>
+    <figure>
+      <pre class="mermaid">
+sequenceDiagram
+  participant B as Banco Aurora
+  participant R as Receptor
+  participant X as Atacante
+  Note over B,R: os dois conhecem o mesmo segredo, combinado antes
+  B->>B: t = hora atual em segundos e v1 = HMAC-SHA256 do segredo sobre t.corpo
+  B->>R: POST /webhooks com X-Assinatura t=...,v1=... e o corpo
+  R->>R: refaz o HMAC sobre os bytes recebidos e compara com hmac.Equal
+  R-->>B: 202 aceito
+  X->>R: cópia de um aviso com REJEITADO trocado por LIQUIDADO
+  R->>R: o HMAC refeito não bate com o v1
+  R-->>X: 401 assinatura não confere
+  X->>R: uma hora depois, a cópia exata de um aviso verdadeiro
+  R->>R: o HMAC bate, mas t tem uma hora e a janela é de 5 min
+  R-->>X: 401 fora da janela
+      </pre>
+      <figcaption>A assinatura prova quem mandou e que o corpo não mudou; a janela de tempo prova que o aviso é recente. Uma sem a outra deixa uma porta aberta.</figcaption>
+    </figure>
+    <ol>
+      <li><strong>Segredo combinado.</strong> Banco e receptor guardam o mesmo segredo (flag <code>-segredos</code>). Ele nunca viaja na requisição.</li>
+      <li><strong>O banco assina.</strong> Calcula o HMAC do texto <code>t + "." + corpo</code>. Incluir o <code>t</code> no texto assinado é o que impede o atacante de trocar a hora de um aviso capturado.</li>
+      <li><strong>O receptor confere.</strong> Faz a mesma conta com os bytes crus que recebeu e compara em tempo constante. Com vários segredos na lista (rotação), basta um bater.</li>
+      <li><strong>Aviso alterado.</strong> Mudar uma palavra do corpo muda o HMAC inteiro, e o atacante não sabe o segredo para recalcular: <code>401</code>.</li>
+      <li><strong>Replay.</strong> A cópia exata tem assinatura válida. Só a janela a barra: o <code>t</code> assinado diz que o aviso é de uma hora atrás. A janela é conferida <em>depois</em> da assinatura, porque antes disso o <code>t</code> pode ser mentira.</li>
+    </ol>
+    <p>No trecho abaixo, procure as três etapas: ler <code>t</code> e <code>v1</code> do cabeçalho, o laço pelos segredos com <code>hmac.Equal</code> e, por último, a conta da janela com <code>agora.Sub</code>. Sem a janela, quem guardasse um único aviso LIQUIDADO verdadeiro poderia reenviá-lo quando quisesse; sem o corpo cru, avisos legítimos seriam recusados ao acaso, conforme a biblioteca de JSON reordenasse os campos.</p>
     <div class="bloco"><span class="rotulo">receptor/assinatura.go</span><pre class="codigo" data-regiao="06-receptor-de-webhooks/receptor/assinatura.go#verificar-assinatura">// VerificarAssinatura confere o cabeçalho "t=&lt;unix&gt;,v1=&lt;hex&gt;" contra o corpo recebido.
 //
 // Três detalhes que costumam ficar de fora:
@@ -128,6 +273,8 @@ func (rc *Receptor) receber(w http.ResponseWriter, r *http.Request) {
 //   - aceita mais de um segredo, para a rotação: durante a troca, o banco pode assinar com o
 //     novo e você ainda precisa aceitar o antigo por algumas horas.
 func VerificarAssinatura(cabecalho string, corpo []byte, segredos []string, agora time.Time, janela time.Duration) error {
+	// Lê "t=1800000000,v1=ab12..." como pares chave=valor. strings.Cut divide no primeiro "=";
+	// partes desconhecidas (um futuro "v2=", por exemplo) são ignoradas sem erro.
 	var ts, v1 string
 	for _, parte := range strings.Split(cabecalho, ",") {
 		chave, valor, _ := strings.Cut(strings.TrimSpace(parte), "=")
@@ -142,11 +289,13 @@ func VerificarAssinatura(cabecalho string, corpo []byte, segredos []string, agor
 	if err != nil || v1 == "" {
 		return ErrAssinaturaAusente
 	}
-	recebida, err := hex.DecodeString(v1)
+	recebida, err := hex.DecodeString(v1) // o banco manda os 32 bytes do HMAC em hexadecimal
 	if err != nil {
 		return ErrAssinaturaAusente
 	}
 	// Confere a assinatura antes da janela: um timestamp só é confiável depois de autenticado.
+	// O texto assinado é t + "." + corpo. Como o t entra no HMAC, quem capturou um aviso não
+	// consegue trocar o t velho por um novo sem invalidar a assinatura.
 	valida := false
 	for _, s := range segredos {
 		mac := hmac.New(sha256.New, []byte(s))
@@ -161,6 +310,9 @@ func VerificarAssinatura(cabecalho string, corpo []byte, segredos []string, agor
 	if !valida {
 		return ErrAssinaturaInvalida
 	}
+	// Janela simétrica: recusa avisos velhos demais (replay de uma captura) e também do futuro
+	// demais (relógio adiantado). Com janela de 5 min, um aviso assinado às 17:00:00 é aceito
+	// até 17:05:00; reenviado às 18:00, recebe ErrForaDaJanela.
 	if d := agora.Sub(time.Unix(segundos, 0)); d &gt; janela || d &lt; -janela {
 		return ErrForaDaJanela
 	}
@@ -170,36 +322,86 @@ func VerificarAssinatura(cabecalho string, corpo []byte, segredos []string, agor
 
   <section>
     <h2>Ordem: a versão decide, não a chegada</h2>
+    <p>Este é o caso de uso da Ana, mensagem por mensagem. O banco Borealis manda LIQUIDADO (v3), depois o EM_PROCESSAMENTO (v2) que tinha ficado preso, depois o LIQUIDADO de novo; e um atacante tenta a sorte com outro pagamento. Observe duas defesas diferentes: a <strong>inbox</strong> barra o reenvio do <em>mesmo</em> aviso (mesmo id), e a <strong>versão</strong> barra um aviso <em>diferente</em>, mas mais velho.</p>
     <figure>
       <pre class="mermaid">
 sequenceDiagram
-  participant B as Banco
-  participant R as Receptor
-  participant E as Estado
-  B->>R: LIQUIDADO (versão 3)
-  R->>E: 3 maior que 0: aplica
-  B->>R: EM_PROCESSAMENTO (versão 2), atrasado
-  R->>E: 2 não é maior que 3: obsoleto, ignora
-  B->>R: LIQUIDADO (versão 3), reenvio
-  R-->>B: 200 (inbox: já visto)
-  Note over E: estado final: LIQUIDADO, um efeito só
+  participant B as Banco Borealis
+  participant R as Receptor HTTP
+  participant T as Trabalhador
+  participant E as Estados
+  participant X as Atacante
+  B->>R: LIQUIDADO versão 3, id evt-bor-7-v3
+  R-->>B: 202, o id entra na inbox
+  R->>T: pela fila
+  T->>E: Avaliar: 3 é maior que 0 e a transição existe
+  T->>T: efeito: avisa a API de pagamentos
+  T->>E: Aplicar: LIQUIDADO versão 3
+  B->>R: EM_PROCESSAMENTO versão 2, atrasado, id evt-bor-7-v2
+  R-->>B: 202, id novo para a inbox
+  R->>T: pela fila
+  T->>E: Avaliar: 2 não é maior que 3
+  Note over T: obsoleto: descartado, sem efeito
+  B->>R: LIQUIDADO versão 3 de novo, id evt-bor-7-v3
+  R-->>B: 200, a inbox já tem esse id
+  X->>R: LIQUIDADO versão 9 para um pagamento rejeitado
+  R-->>X: 401, assinatura não confere
+  Note over E: estado final LIQUIDADO, um efeito só
       </pre>
+      <figcaption>Três avisos verdadeiros, um forjado, um efeito. A resposta ao banco sai antes do trabalho; o trabalhador decide pela versão.</figcaption>
     </figure>
+    <ol>
+      <li><strong>LIQUIDADO v3 chega primeiro.</strong> O receptor aceita (202) e registra o id. O trabalhador vê que o pagamento é desconhecido (versão 0) e que o primeiro aviso pode ser qualquer status: avisa a API e só então grava LIQUIDADO v3.</li>
+      <li><strong>EM_PROCESSAMENTO v2 chega atrasado.</strong> Tem outro id, então a inbox o deixa passar (202). Mas o trabalhador compara versões: 2 não é maior que 3. Descarta sem efeito. Se o receptor gravasse "o último que chegou", a Ana veria o pagamento voltar para "em processamento".</li>
+      <li><strong>O reenvio do v3.</strong> Mesmo id do primeiro: a inbox responde 200 na hora, e nada chega ao trabalhador. É o 200 que faz o banco parar de reenviar.</li>
+      <li><strong>O forjado.</strong> Versão 9 ganharia de qualquer aviso verdadeiro, por isso a assinatura vem antes de tudo: sem o segredo, é 401 e o aviso nem chega à inbox.</li>
+    </ol>
+
+    <h3>A máquina de estados</h3>
+    <p>A versão sozinha não basta: um aviso com versão maior pode ser absurdo (um bug no banco, um REJEITADO depois de LIQUIDADO). O diagrama mostra as únicas mudanças que o receptor aceita. Observe que não há seta saindo de LIQUIDADO nem de REJEITADO, e que dá para "pular" etapas.</p>
+    <figure>
+      <pre class="mermaid">
+stateDiagram-v2
+  [*] --> RECEBIDO: primeiro aviso
+  [*] --> EM_PROCESSAMENTO: primeiro aviso
+  [*] --> LIQUIDADO: primeiro aviso
+  [*] --> REJEITADO: primeiro aviso
+  RECEBIDO --> EM_PROCESSAMENTO
+  RECEBIDO --> LIQUIDADO
+  RECEBIDO --> REJEITADO
+  EM_PROCESSAMENTO --> LIQUIDADO
+  EM_PROCESSAMENTO --> REJEITADO
+  LIQUIDADO --> [*]
+  REJEITADO --> [*]
+      </pre>
+      <figcaption>O mapa <code>transicoesPermitidas</code> de <code>estado.go</code> desenhado. Qualquer seta que não está aqui dá <code>Invalido</code> e vai para o log como aviso.</figcaption>
+    </figure>
+    <ol>
+      <li><strong>Do início para qualquer status.</strong> O primeiro aviso de um pagamento pode ser qualquer um, porque os anteriores podem ainda estar a caminho (foi o que aconteceu com a Ana: o primeiro a chegar foi o LIQUIDADO).</li>
+      <li><strong>Pular etapas é permitido.</strong> RECEBIDO pode ir direto para LIQUIDADO: o EM_PROCESSAMENTO pode ter se perdido ou chegar depois (e aí é obsoleto).</li>
+      <li><strong>Os finais não têm saída.</strong> LIQUIDADO e REJEITADO terminam a história. Um REJEITADO v4 depois de um LIQUIDADO v3 passa na checagem de versão, mas não na de transição: é <code>Invalido</code>, e o teste <code>TestEstadosIgnoramEventoAtrasado</code> prova isso.</li>
+    </ol>
+    <p>No código dos estados, procure a ordem das duas checagens em <code>avaliar</code>: primeiro a versão (atrasado é só <code>Obsoleto</code>, descartado em silêncio), depois a transição (impossível é <code>Invalido</code>, que merece alerta). Veja também por que existem dois métodos: <code>Avaliar</code> só pergunta, para o processador decidir se dispara o efeito; <code>Aplicar</code> pergunta e grava sob a mesma trava, depois do efeito. Ao lado, a interface da inbox: só duas operações, registrar e esquecer.</p>
     <div class="codigo-par">
       <div class="bloco"><span class="rotulo">receptor/estado.go</span><pre class="codigo" data-regiao="06-receptor-de-webhooks/receptor/estado.go#estados">// Estados guarda o status atual de cada pagamento e aplica eventos respeitando a versão.
 // "O último que chegou" não é "o mais recente": se o LIQUIDADO (v3) chega antes do
 // EM_PROCESSAMENTO (v2), aplicar na ordem de chegada faria o pagamento "voltar" para
 // em processamento, e quem consulta acharia que ele ainda não liquidou.
 type Estados struct {
-	mu    sync.Mutex
+	mu    sync.Mutex // vários trabalhadores (goroutines) leem e gravam o mapa ao mesmo tempo
 	porID map[string]situacao
 }
 
+// NovosEstados cria o mapa vazio. Um mapa nil em Go aceita leitura mas entra em pânico na
+// escrita, por isso o construtor.
 func NovosEstados() *Estados { return &amp;Estados{porID: map[string]situacao{}} }
 
+// Aplicar avalia o evento e, se ele for Aplicado, grava o novo status e a nova versão.
+// Avaliar e gravar acontecem sob o mesmo lock: entre a checagem e a escrita ninguém
+// consegue enfiar outro evento do mesmo pagamento.
 func (e *Estados) Aplicar(ev Evento) (Resultado, error) {
 	e.mu.Lock()
-	defer e.mu.Unlock()
+	defer e.mu.Unlock() // defer: roda ao sair da função, em qualquer return
 	r, err := e.avaliar(ev)
 	if r == Aplicado {
 		e.porID[ev.PagamentoID] = situacao{status: ev.Status, versao: ev.Versao}
@@ -215,8 +417,12 @@ func (e *Estados) Avaliar(ev Evento) (Resultado, error) {
 	return e.avaliar(ev)
 }
 
+// avaliar é a regra em si; quem chama precisa estar segurando e.mu.
+// A ordem das checagens importa: primeiro a versão, depois a transição. Assim um aviso
+// atrasado (EM_PROCESSAMENTO v2 depois de LIQUIDADO v3) é só Obsoleto, descartado em
+// silêncio, e não um Invalido que geraria alerta à toa.
 func (e *Estados) avaliar(ev Evento) (Resultado, error) {
-	atual := e.porID[ev.PagamentoID]
+	atual := e.porID[ev.PagamentoID] // pagamento desconhecido devolve o valor zero: "" e 0
 	if ev.Versao &lt;= atual.versao {
 		return Obsoleto, nil
 	}
@@ -244,6 +450,7 @@ type Inbox interface {
 	Esquecer(idEvento string)
 }</pre></div>
     </div>
+    <p>Sem a inbox, cada reenvio dispararia o efeito de novo. Sem a versão, o resultado dependeria da sorte da rede. O simulador abaixo mostra isso: a cada clique, as mesmas cinco entregas chegam numa ordem diferente. Observe que o estado final do ingênuo muda de clique para clique, e o do robusto não; e que o ingênuo conta um efeito por entrega, enquanto o robusto conta só os que mudaram o status.</p>
     <div class="sim">
       <h3>Simulador: embaralhe os avisos</h3>
       <div class="botoes"><button type="button" class="primario" id="whEmb">embaralhar e entregar</button></div>
@@ -259,6 +466,49 @@ type Inbox interface {
 
   <section>
     <h2>Backpressure e fila de mensagens mortas</h2>
+    <p>Duas coisas podem dar errado depois que o aviso é autêntico e novo: chegar mais do que o receptor aguenta, e o efeito falhar. O diagrama mostra as duas, uma depois da outra. Observe que, nos dois casos, nenhum aviso é perdido: na primeira, o banco guarda o aviso e reenvia; na segunda, a DLQ guarda o evento até alguém corrigir a causa.</p>
+    <figure>
+      <pre class="mermaid">
+sequenceDiagram
+  participant B as Banco
+  participant R as Receptor HTTP
+  participant F as Fila limitada
+  participant T as Trabalhador
+  participant A as API de pagamentos
+  participant D as DLQ
+  B->>R: mais um aviso, no meio de uma rajada
+  R->>F: Enfileirar, sem esperar vaga
+  F-->>R: cheia
+  R->>R: Esquecer o id na inbox
+  R-->>B: 503 com Retry-After 5
+  Note over B: espera e reenvia o mesmo aviso
+  B->>R: o mesmo aviso de novo
+  R->>F: agora há vaga
+  R-->>B: 202
+  F->>T: o evento
+  T->>A: tentativa 1
+  A-->>T: erro
+  T->>T: espera 10 ms, 40 ms... e tenta de novo
+  A-->>T: erro na última tentativa
+  T->>D: guarda o evento com o erro, sem mudar o status
+  Note over D: alguém vê a DLQ e corrige a causa
+  D->>F: POST /admin/dlq/reprocessar
+  F->>T: o evento de novo
+  T->>A: tentativa 1
+  A-->>T: 200
+  T->>T: Aplicar o status
+      </pre>
+      <figcaption>Fila cheia vira 503 e o banco guarda o aviso; efeito que não acontece vira mensagem morta e o receptor guarda o evento. Em nenhum caso o receptor diz "ok" para algo que não vai fazer.</figcaption>
+    </figure>
+    <ol>
+      <li><strong>Rajada.</strong> <code>Enfileirar</code> tenta pôr o evento na fila sem esperar. Cheia, devolve <code>false</code> na hora. Esperar uma vaga prenderia a requisição do banco, e com ela uma conexão e memória, que é justamente o que a fila limitada quer evitar.</li>
+      <li><strong>Esquecer e 503.</strong> O id sai da inbox, porque o aviso não foi aceito; se ficasse, o reenvio seria tratado como duplicata (200) e o aviso se perderia. O <code>Retry-After</code> diz ao banco para esperar 5 segundos.</li>
+      <li><strong>Reenvio.</strong> O banco reenvia o mesmo aviso, que agora encontra vaga: 202. A demo faz isso em rodadas (cenário 2 da saída abaixo).</li>
+      <li><strong>Efeito com retry.</strong> O trabalhador chama o efeito; se falhar, espera um pouco mais a cada vez e tenta de novo, até o limite (3 na demo, 5 no serviço). Uma falha definitiva (<code>ErrDefinitivo</code>) pula direto para o passo seguinte.</li>
+      <li><strong>DLQ.</strong> Esgotado, o evento vai para a fila de mensagens mortas com o último erro e o número de tentativas. O status do pagamento <em>não</em> muda: mudar diria que o efeito aconteceu, e não aconteceu.</li>
+      <li><strong>Reprocessar.</strong> Corrigida a causa, <code>POST /admin/dlq/reprocessar</code> devolve os eventos para a fila, sem passar pela inbox (o id continua lá). Agora o efeito dá certo e o status é aplicado.</li>
+    </ol>
+    <p>No trecho abaixo, procure três coisas: o <code>select</code> com <code>default</code> em <code>Enfileirar</code> (é ele que torna a recusa instantânea); em <code>processar</code>, o <code>Avaliar</code> antes do efeito e o <code>Aplicar</code> só depois dele; e o laço de tentativas, que para cedo com <code>ErrDefinitivo</code>. Sem a fila limitada, uma rajada de 100 mil avisos viraria 100 mil eventos na memória; sem a DLQ, o processador teria de escolher entre tentar para sempre (travando um trabalhador) e descartar o pagamento.</p>
     <div class="bloco"><span class="rotulo">receptor/processador.go</span><pre class="codigo" data-regiao="06-receptor-de-webhooks/receptor/processador.go#processador">// Processador consome a fila interna com um número fixo de trabalhadores.
 //
 // A fila tem capacidade limitada de propósito. Quando enche, o HTTP responde 503 e o banco
@@ -266,37 +516,47 @@ type Inbox interface {
 // avisa que está cheio em vez de aceitar tudo e cair sem memória, ou de responder 200 para um
 // evento que nunca vai processar.
 type Processador struct {
-	fila        chan Evento
+	fila        chan Evento // channel com buffer: até "capacidade" eventos esperando trabalhador
 	estados     *Estados
 	destino     Destino
 	tentativas  int
-	mu          sync.Mutex
+	mu          sync.Mutex // protege só a lista de mortas
 	mortas      []MensagemMorta
 	Contadores  Contadores
 	log         *slog.Logger
-	trabalhando sync.WaitGroup
+	trabalhando sync.WaitGroup // conta eventos enfileirados e ainda não terminados (para Esperar)
 }
 
+// NovoProcessador cria a fila e já põe os trabalhadores para rodar.
+// capacidade é o tamanho da fila (o serviço usa 1000); trabalhadores, quantos eventos são
+// processados em paralelo (8); tentativas, quantas vezes o efeito é tentado antes da DLQ (5).
 func NovoProcessador(capacidade, trabalhadores, tentativas int, estados *Estados, destino Destino, log *slog.Logger) *Processador {
 	p := &amp;Processador{fila: make(chan Evento, capacidade), estados: estados, destino: destino, tentativas: tentativas, log: log}
-	for range trabalhadores {
-		go p.trabalhar()
+	for range trabalhadores { // "range N" (Go 1.22+): repete N vezes
+		go p.trabalhar() // go: roda a função numa goroutine, uma linha de execução leve e concorrente
 	}
 	return p
 }
 
 // Enfileirar tenta colocar o evento na fila sem bloquear.
 func (p *Processador) Enfileirar(ev Evento) bool {
+	// Conta ANTES de enviar: se contasse depois, um trabalhador rápido poderia terminar o
+	// evento (Done) antes do Add, e o contador passaria por zero, liberando Esperar cedo demais.
 	p.trabalhando.Add(1)
+	// select com default: tenta enviar para o channel; se ele estiver cheio, em vez de esperar
+	// uma vaga, cai no default na hora. É isso que permite responder 503 em microssegundos.
 	select {
 	case p.fila &lt;- ev:
 		return true
 	default:
-		p.trabalhando.Done()
+		p.trabalhando.Done() // não entrou: desfaz a contagem
 		return false
 	}
 }
 
+// trabalhar é o laço de cada trabalhador. "for ev := range p.fila" recebe eventos do channel
+// um a um e dorme enquanto ele está vazio; como a fila nunca é fechada, o laço dura a vida
+// do processo.
 func (p *Processador) trabalhar() {
 	for ev := range p.fila {
 		p.processar(ev)
@@ -304,8 +564,14 @@ func (p *Processador) trabalhar() {
 	}
 }
 
+// processar leva um evento do início ao fim: checa se ainda vale, dispara o efeito com retry
+// e só então grava o novo status. Se o efeito não acontecer, o status também não muda.
 func (p *Processador) processar(ev Evento) {
 	// Evento velho ou impossível: registra e para aqui, sem disparar efeito nenhum.
+	// (Avaliar e Aplicar são dois passos separados, com o efeito no meio. Dois trabalhadores
+	// com eventos do mesmo pagamento podem passar juntos por aqui; o Aplicar do final ainda
+	// descarta o mais velho, mas os dois efeitos já foram disparados. Em produção isso se
+	// resolve com uma trava por pagamento ou roteando cada pagamento para um só trabalhador.)
 	if r, err := p.estados.Avaliar(ev); r != Aplicado {
 		p.contar(r, err)
 		return
@@ -314,12 +580,18 @@ func (p *Processador) processar(ev Evento) {
 	tentativas := 0
 	for tentativa := 1; tentativa &lt;= p.tentativas; tentativa++ {
 		tentativas = tentativa
+		// Cada tentativa tem seu próprio prazo de 2 s. context.WithTimeout devolve um ctx que
+		// "vence" sozinho e uma função cancelar, chamada logo depois para liberar o timer.
 		ctx, cancelar := context.WithTimeout(context.Background(), 2*time.Second)
 		ultimoErro = p.destino(ctx, ev)
 		cancelar()
+		// errors.Is procura ErrDefinitivo dentro da cadeia de erros (DestinoAPI o embrulha com
+		// %w). Falha definitiva não melhora com o tempo: para de tentar na hora.
 		if ultimoErro == nil || errors.Is(ultimoErro, ErrDefinitivo) {
 			break
 		}
+		// Espera crescente entre tentativas: 10 ms, 40 ms, 90 ms, 160 ms... (tentativa² × 10 ms),
+		// para dar tempo de o destino se recuperar. O trabalhador fica parado enquanto isso.
 		time.Sleep(time.Duration(tentativa*tentativa) * 10 * time.Millisecond)
 	}
 	if ultimoErro != nil {
@@ -331,9 +603,13 @@ func (p *Processador) processar(ev Evento) {
 		p.mu.Unlock()
 		return
 	}
+	// O efeito deu certo: agora sim o status muda. Aplicar checa a versão de novo porque,
+	// durante o retry, outro trabalhador pode ter aplicado um evento mais novo.
 	p.contar(p.estados.Aplicar(ev))
 }
 
+// contar soma o resultado no contador certo. Transição impossível também vai para o log como
+// aviso: não é ruído de rede, é sinal de que o banco e nós discordamos sobre o pagamento.
 func (p *Processador) contar(r Resultado, err error) {
 	switch r {
 	case Aplicado:
@@ -345,12 +621,35 @@ func (p *Processador) contar(r Resultado, err error) {
 		p.log.Warn("evento com transição inválida", "erro", err)
 	}
 }</pre></div>
+    <p class="nota">Um detalhe de concorrência: <code>Avaliar</code> e <code>Aplicar</code> são dois passos, com o efeito no meio. Se dois eventos do mesmo pagamento (o v2 e o v3) caírem em trabalhadores diferentes ao mesmo tempo, os dois podem passar pelo <code>Avaliar</code> e disparar o efeito; o <code>Aplicar</code> do final ainda descarta o mais velho, então o status fica certo, mas o efeito do mais velho já foi. Aqui isso é inofensivo, porque o <code>DestinoAPI</code> ignora status intermediários e a API é idempotente. O exercício avançado (um trabalhador fixo por pagamento) elimina essa janela.</p>
   </section>
 
   <section>
     <h2>O efeito: avisar a API de pagamentos</h2>
     <p>O <code>destino</code> do serviço (<code>cmd/receptor</code>) é <code>DestinoAPI</code>: para LIQUIDADO e REJEITADO, chama <code>POST /v1/pagamentos/resultados</code> na API de pagamentos (<a href="03-api-de-pagamentos.html">exemplo 03</a>), que move o pagamento e encerra a reserva na Risk Engine (<a href="02-risk-engine.html">exemplo 02</a>). É isso que devolve o valor reservado ao limite da Ana. Status intermediários param no receptor.</p>
-    <p>A resposta da API decide o caminho. Um 503 (a API gravou o status, mas não conseguiu encerrar a reserva) é uma falha comum: o processador tenta de novo e, se esgotar, manda para a DLQ, de onde sai com <code>Reprocessar</code> quando a Risk Engine voltar. Como a API é idempotente, repetir não duplica nada. Já 404 (referência desconhecida) e 409 (resultado que contradiz o anterior) são <code>ErrDefinitivo</code>: repetir não resolve, então o evento vai direto para a DLQ, sem gastar as outras tentativas.</p>
+    <p>A resposta da API decide o caminho. Um 503 (a API gravou o status, mas não conseguiu encerrar a reserva) é uma falha transitória: o processador tenta de novo e, se esgotar, manda para a DLQ, de onde sai com <code>Reprocessar</code> quando a Risk Engine voltar. Como a API é idempotente, repetir não duplica nada: a repetição só termina de encerrar a reserva. Já 404 (referência desconhecida) e 409 (resultado que contradiz o anterior) são <code>ErrDefinitivo</code>: repetir não resolve, então o evento vai direto para a DLQ, sem gastar as outras tentativas.</p>
+    <p>O diagrama mostra essa classificação. Observe que há três saídas e só uma delas é "tentar de novo".</p>
+    <figure>
+      <pre class="mermaid">
+flowchart TD
+  ev["evento que passou por Avaliar"] --> st{"status final?<br/>LIQUIDADO ou REJEITADO"}
+  st -- não --> nada["devolve nil sem chamar ninguém<br/>o status intermediário é aplicado"]
+  st -- sim --> post["POST /v1/pagamentos/resultados<br/>com referência e status"]
+  post --> resp{"resposta da API"}
+  resp -- "2xx" --> ok["nil: feito<br/>o status é aplicado"]
+  resp -- "404 ou 409" --> def["ErrDefinitivo<br/>DLQ já na primeira tentativa"]
+  resp -- "503, 500, 400 ou erro de rede" --> trans["erro comum<br/>nova tentativa e, se esgotar, DLQ"]
+      </pre>
+      <figcaption>Classificar a falha é o que permite repetir só o que vale a pena repetir.</figcaption>
+    </figure>
+    <ol>
+      <li><strong>Status intermediário.</strong> A API só se interessa pelo fim da história. Para EM_PROCESSAMENTO, o efeito devolve <code>nil</code> sem rede nenhuma, e o processador aplica o status normalmente.</li>
+      <li><strong>O pedido.</strong> Leva a referência (EndToEndId), não o id do banco: é pela referência que a API encontra o pagamento da Ana.</li>
+      <li><strong>2xx.</strong> Feito, inclusive quando é uma repetição: a API responde 200 para um resultado que já tinha aplicado. Por isso o retry é seguro.</li>
+      <li><strong>404 e 409.</strong> A API não conhece a referência, ou já tem o resultado oposto (ela ficou sabendo por outro caminho que o pagamento foi rejeitado). Tentar de novo daria a mesma resposta; precisa de uma pessoa.</li>
+      <li><strong>O resto.</strong> 503 (reserva pendente), 500, rede fora: talvez passe. O processador repete com espera crescente. O 400 também cai aqui, como diz o contrato 4.6.1, e acaba na DLQ depois das tentativas.</li>
+    </ol>
+    <p>No trecho, procure o <code>if</code> dos status finais no começo da closure e o <code>switch</code> do fim, que é a tabela acima em código. Repare no <code>%w</code> do caso 404/409: é ele que permite ao processador reconhecer a falha com <code>errors.Is</code>. Sem essa classificação, um 404 gastaria as cinco tentativas, com esperas, antes de chegar à DLQ; e tratar o 503 como definitivo deixaria reservas abertas até alguém reprocessar.</p>
     <div class="bloco"><span class="rotulo">receptor/api.go</span><pre class="codigo" data-regiao="06-receptor-de-webhooks/receptor/api.go#destino-api">// DestinoAPI avisa a API de pagamentos (exemplo 03) de que o banco terminou um pagamento.
 // A API move o pagamento para LIQUIDADO ou REJEITADO e encerra a reserva na Risk Engine
 // (exemplo 02), o que devolve o valor reservado ao limite do cliente.
@@ -364,13 +663,21 @@ func (p *Processador) contar(r Resultado, err error) {
 //	          (503 é a API dizendo que gravou o status mas não conseguiu encerrar a reserva)
 func DestinoAPI(baseURL string, cliente *http.Client) Destino {
 	if cliente == nil {
+		// Timeout do cliente como rede de segurança; o prazo que vale na prática é o ctx de
+		// 2 s que o processador cria para cada tentativa.
 		cliente = &amp;http.Client{Timeout: 2 * time.Second}
 	}
+	// Devolve uma closure: a função interna "lembra" baseURL e cliente, e tem exatamente a
+	// assinatura de Destino, então o processador a chama sem saber que é HTTP.
 	return func(ctx context.Context, ev Evento) error {
 		if ev.Status != "LIQUIDADO" &amp;&amp; ev.Status != "REJEITADO" {
-			return nil
+			return nil // intermediário: nada a avisar, e nil faz o processador aplicar o status
 		}
+		// A API encontra o pagamento pela referência (EndToEndId), que ela mesma gerou; o
+		// PagamentoID é o id do banco, que ela não conhece. O campo "motivo" do contrato não
+		// é enviado: o Evento do banco não o traz.
 		corpo, _ := json.Marshal(map[string]string{"referencia": ev.Referencia, "status": ev.Status})
+		// WithContext: se o prazo do ctx vencer, a requisição é abortada no meio.
 		pedido, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/pagamentos/resultados", bytes.NewReader(corpo))
 		if err != nil {
 			return err
@@ -378,16 +685,24 @@ func DestinoAPI(baseURL string, cliente *http.Client) Destino {
 		pedido.Header.Set("Content-Type", "application/json")
 		resposta, err := cliente.Do(pedido)
 		if err != nil {
-			return err
+			return err // API fora do ar, conexão recusada, prazo vencido: transitório, tenta de novo
 		}
 		defer resposta.Body.Close()
+		// Lê no máximo 512 bytes do corpo da resposta, só para pôr no erro (o Problem Details
+		// da API diz o "type"); uma resposta gigante não entra inteira na DLQ.
 		detalhe, _ := io.ReadAll(io.LimitReader(resposta.Body, 512))
+		// switch com inicialização e sem expressão: cada case é uma condição booleana.
 		switch c := resposta.StatusCode; {
 		case c &gt;= 200 &amp;&amp; c &lt; 300:
 			return nil
 		case c == http.StatusNotFound || c == http.StatusConflict:
+			// 404: nenhum pagamento com essa referência. 409: a API já tem o resultado oposto
+			// (ex.: LIQUIDADO chegando para um pagamento REJEITADO). Repetir daria a mesma
+			// resposta para sempre; precisa de uma pessoa.
 			return fmt.Errorf("%w: API respondeu %d: %s", ErrDefinitivo, c, detalhe)
 		default:
+			// 503 (reserva pendente), 500, 400 e o resto: tentar de novo. O Retry-After do 503
+			// é ignorado aqui (é um dos exercícios da página).
 			return fmt.Errorf("API respondeu %d: %s", c, detalhe)
 		}
 	}
@@ -396,6 +711,7 @@ func DestinoAPI(baseURL string, cliente *http.Client) Destino {
 
   <section>
     <h2>Saída da demo</h2>
+    <p>A demo roda os dois cenários num processo só, com HTTP de verdade entre o gerador de avisos (o simulador do exemplo 00) e os receptores. No cenário 1, o "efeito" é uma função que só conta chamadas e que falha sempre para um pagamento, o <code>aur-00042</code>, até ser "corrigida". Leia a saída com a conta ao lado, logo abaixo dela.</p>
     <pre class="saida" data-saida="06-webhooks">1. Tempestade: 200 pagamentos, 30% de duplicatas, 40% fora de ordem, 10 eventos forjados e 5 replays
    553 requisições HTTP no total
    ingênuo: 551 eventos processados (551 efeitos disparados), 93 pagamentos com status final errado, 6 alterados por forjados/replays
@@ -410,6 +726,15 @@ func DestinoAPI(baseURL string, cliente *http.Client) Destino {
    rodada 4: 100 enviados, 41 recusados com 503 (o banco reenvia depois)
    rodada 5: 41 enviados, 0 recusados com 503 (o banco reenvia depois)
    no fim: 150 de 150 pagamentos liquidados, nenhum evento perdido, memória limitada à fila</pre>
+    <p>Como as contas fecham (os números mudam um pouco a cada execução, porque a ordem de chegada depende da concorrência):</p>
+    <ul>
+      <li><strong>553 requisições:</strong> 200 pagamentos × 2 avisos = 400, mais as duplicatas sorteadas, mais 20 avisos forjados (10 pagamentos rejeitados × 2) e 10 replays (5 pagamentos × 2).</li>
+      <li><strong>Ingênuo:</strong> processa quase tudo (só os dois avisos do <code>aur-00042</code> falham), então cada duplicata vira um efeito a mais. Cerca de 90 pagamentos terminam no status errado, a maioria presos em EM_PROCESSAMENTO porque o aviso atrasado chegou por último. Os "alterados por forjados/replays" são os pagamentos que o banco nunca mandou (os dos replays) e os rejeitados que terminaram LIQUIDADO.</li>
+      <li><strong>Robusto, 400 aceitos:</strong> exatamente os 400 avisos verdadeiros e distintos. As <strong>123 duplicatas</strong> receberam 200. Os <strong>30 recusados</strong> são os 20 forjados e os 10 replays.</li>
+      <li><strong>Obsoletos e efeitos:</strong> dos 400 aceitos, cerca de 85 eram EM_PROCESSAMENTO que chegaram depois do status final e foram descartados. O resto, menos os 2 da DLQ, disparou efeito: 400 − 84 − 2 = 314. É mais de um por pagamento porque a função da demo conta também os intermediários, que o <code>DestinoAPI</code> ignoraria.</li>
+      <li><strong>1 errado e 2 na DLQ:</strong> os dois avisos do <code>aur-00042</code>. Ele fica sem status até a correção; depois do reprocessamento, 0 errados.</li>
+      <li><strong>Backpressure:</strong> a cada rodada entram mais que 50 porque os 8 trabalhadores vão esvaziando a fila enquanto as requisições chegam. Os recusados com 503 voltam na rodada seguinte, como o banco faria, e no fim os 150 pagamentos estão liquidados.</li>
+    </ul>
   </section>
 
   <section>
@@ -417,16 +742,31 @@ func DestinoAPI(baseURL string, cliente *http.Client) Destino {
     <ul>
       <li>Inbox e estados em memória: ao reiniciar, as duplicatas voltam a passar. Em produção, a inbox é uma tabela gravada na mesma transação do efeito.</li>
       <li>A fila interna também é memória: um evento aceito (202) e não processado se perde numa queda. Troque por um tópico (Redpanda) se isso for inaceitável, e responda 202 só depois de publicar.</li>
-      <li>A DLQ precisa de alguém olhando: alerta quando cresce, e uma ferramenta para inspecionar e reprocessar.</li>
+      <li>A DLQ precisa de alguém olhando: alerta quando cresce, e uma ferramenta para inspecionar e reprocessar. Aqui ela também é memória.</li>
+      <li>Há uma janela entre <code>Avaliar</code> e <code>Aplicar</code> (veja a nota na seção de backpressure): dois eventos do mesmo pagamento em paralelo podem disparar dois efeitos. Inofensivo com a API idempotente, mas não com um efeito que não seja.</li>
+      <li>O retry do efeito dorme dentro do trabalhador e ignora o <code>Retry-After</code> da API. Durante uma queda longa da API, os trabalhadores passam o tempo dormindo e a fila enche (e aí o banco recebe 503).</li>
+      <li>O contador <code>invalidos</code> do <code>/metrics</code> mistura duas causas: assinatura recusada e transição impossível. Em produção, separe: uma é ataque ou segredo errado, a outra é divergência com o banco.</li>
+      <li>O receptor não manda o <code>motivo</code> de um REJEITADO à API (o aviso do simulador não o traz), embora o contrato 4.6.1 tenha o campo.</li>
+      <li>Os endpoints <code>/admin/*</code> não têm autenticação.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Na vida real</h2>
+    <ul>
+      <li><strong>O formato da assinatura não é invenção deste exemplo.</strong> O cabeçalho <code>t=...,v1=...</code>, com o HMAC-SHA256 calculado sobre o timestamp e o corpo, segue a forma que o Stripe usa no cabeçalho <code>Stripe-Signature</code>. O GitHub assina com HMAC-SHA256 no cabeçalho <code>X-Hub-Signature-256</code>. A especificação aberta Standard Webhooks propõe cabeçalhos padronizados (id, timestamp e assinatura) para quem emite webhooks. Se você for receber webhooks de um provedor, use a biblioteca de verificação dele quando houver.</li>
+      <li><strong>A inbox costuma ser uma tabela.</strong> Uma chave primária no id do evento e um <code>INSERT ... ON CONFLICT DO NOTHING</code> (Postgres) na mesma transação da mudança de status: se a transação falhar, o id também não fica gravado, e o reenvio entra.</li>
+      <li><strong>A fila interna costuma ser um broker.</strong> O receptor publica num tópico (Kafka, Redpanda, que este repositório usa no <a href="ponta-a-ponta.html">ponta a ponta</a>) e só então responde 202; os consumidores fazem o resto. Assim um 202 sobrevive à queda do receptor. Brokers e filas gerenciadas costumam ter DLQ pronta; a Amazon SQS, por exemplo, move para uma fila de mensagens mortas a mensagem que falhou um número configurado de vezes.</li>
+      <li><strong>Resposta rápida é regra dos emissores.</strong> Os provedores de webhook em geral esperam uma resposta 2xx em poucos segundos e reenviam com espera crescente durante horas ou dias se não a recebem. Consulte a documentação de cada um para os prazos exatos.</li>
     </ul>
   </section>
 
   <section>
     <h2>Exercícios para evoluir</h2>
-    <div class="exercicio"><span class="nivel">básico</span><p>Adicione métrica de "idade do evento ao ser aplicado" (agora menos <code>ocorrido_em</code>) e exponha em <code>/metrics</code>.</p></div>
-    <div class="exercicio"><span class="nivel">médio</span><p>O processador ignora o <code>Retry-After</code> do 503 e tenta de novo em milissegundos. Faça o <code>DestinoAPI</code> devolver um erro que carregue o prazo, e o processador reagendar o evento para depois dele em vez de dormir no trabalhador.</p></div>
-    <div class="exercicio"><span class="nivel">médio</span><p>Inbox em Postgres: <code>INSERT ... ON CONFLICT DO NOTHING</code> no id do evento, na mesma transação da mudança de estado.</p></div>
-    <div class="exercicio"><span class="nivel">avançado</span><p>Garanta ordem por pagamento no processamento: roteie cada evento para um trabalhador fixo por <code>hash(pagamento_id) % N</code> e remova a necessidade de checar versão. Discuta o que se ganha e o que se perde.</p></div>
+    <div class="exercicio"><span class="nivel">básico</span><p>Adicione métrica de "idade do evento ao ser aplicado" (agora menos <code>ocorrido_em</code>) e exponha em <code>/metrics</code>.</p><p><strong>Por onde começar:</strong> em <code>processar</code> (<code>processador.go</code>), logo depois do <code>Aplicar</code> bem-sucedido, calcule <code>time.Since(ev.OcorridoEm)</code>; guarde a soma e a contagem em dois <code>atomic.Int64</code> novos em <code>Contadores</code> e escreva as duas linhas em <code>metricas</code> (<code>http.go</code>). Na demo, a idade dos eventos da DLQ deve aparecer bem maior.</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>O processador ignora o <code>Retry-After</code> do 503 e tenta de novo em milissegundos. Faça o <code>DestinoAPI</code> devolver um erro que carregue o prazo, e o processador reagendar o evento para depois dele em vez de dormir no trabalhador.</p><p><strong>Por onde começar:</strong> crie em <code>api.go</code> um tipo <code>ErrTenteDepois struct{ Prazo time.Duration }</code> com método <code>Error()</code> e devolva-o no caso 503, lendo o cabeçalho <code>Retry-After</code>. Em <code>processar</code>, use <code>errors.As</code> para reconhecê-lo e, em vez de <code>time.Sleep</code>, agende <code>time.AfterFunc(prazo, func() { p.Enfileirar(ev) })</code>. Cuidado com o <code>WaitGroup</code>: o evento reagendado ainda conta como pendente. Teste com um <code>httptest.Server</code> que responde 503 duas vezes e depois 200, como em <code>api_test.go</code>.</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>Inbox em Postgres: <code>INSERT ... ON CONFLICT DO NOTHING</code> no id do evento, na mesma transação da mudança de estado.</p><p><strong>Por onde começar:</strong> a interface <code>Inbox</code> já existe; escreva uma <code>InboxPostgres</code> com os métodos <code>Registrar</code> (o <code>INSERT</code> devolve quantas linhas inseriu: 0 é duplicata) e <code>Esquecer</code> (<code>DELETE</code>). O Postgres do <code>docker-compose.yml</code> serve. Depois, discuta: com a inbox registrada no HTTP e o status aplicado no trabalhador, eles não estão na mesma transação. O que precisaria mudar para estarem?</p></div>
+    <div class="exercicio"><span class="nivel">avançado</span><p>Garanta ordem por pagamento no processamento: roteie cada evento para um trabalhador fixo por <code>hash(pagamento_id) % N</code> e remova a necessidade de checar versão. Discuta o que se ganha e o que se perde.</p><p><strong>Por onde começar:</strong> troque o único <code>chan Evento</code> do <code>Processador</code> por um slice de N channels, um por trabalhador, e em <code>Enfileirar</code> escolha o channel com <code>hash/fnv</code> sobre <code>ev.PagamentoID</code>. Rode <code>TestTempestadeTerminaNoEstadoCerto</code> para ver o que acontece com a ordem. Pontos para a discussão: a ordem por pagamento só vale se o banco <em>enviar</em> na ordem (os avisos da Ana chegam invertidos da rede, então a versão continua necessária); um pagamento "quente" sobrecarrega um trabalhador só; e uma fila cheia recusa eventos mesmo com as outras vazias.</p></div>
   </section>
 
   <section>
@@ -434,10 +774,18 @@ func DestinoAPI(baseURL string, cliente *http.Client) Destino {
     <details><summary>Por que responder 200 para uma duplicata?</summary><p>Porque o banco só para de reenviar quando recebe sucesso. Um 409 ou 400 parece "tente de novo" para muitos emissores, e a duplicata vira um laço infinito.</p></details>
     <details><summary>Por que conferir a assinatura antes da janela de tempo?</summary><p>Porque o timestamp só é confiável depois de autenticado. Conferir a janela primeiro daria a quem forja uma resposta diferente para timestamps velhos e novos, informação de graça.</p></details>
     <details><summary>Como trocar o segredo do webhook sem perder eventos?</summary><p>Aceite dois segredos durante a troca: o receptor passa a aceitar o novo e o antigo, o banco passa a assinar com o novo, e só depois o antigo sai da lista.</p></details>
+    <details><summary>Por que responder 202, e não 200, quando o aviso é aceito?</summary><p>Porque o aviso ainda não foi processado: foi aceito e está na fila. 202 Accepted diz exatamente isso. Para o banco, os dois são sucesso e ele para de reenviar; para quem lê os logs ou depura, a diferença entre "aceito" e "feito" importa.</p></details>
+    <details><summary>Por que não processar o aviso dentro da própria requisição?</summary><p>Porque o emissor tem timeout curto. Se o efeito demora (a API está lenta), o banco desiste, marca como falha e reenvia; o receptor recebe a duplicata enquanto ainda processa a primeira. Responder rápido e processar depois quebra esse ciclo, e a fila limitada permite dizer "agora não" com um 503 em vez de acumular trabalho.</p></details>
+    <details><summary>Se já existe a inbox, para que a versão? E vice-versa?</summary><p>Elas barram coisas diferentes. A inbox barra o <em>mesmo</em> aviso reenviado (mesmo id). A versão barra um aviso <em>diferente</em> e mais velho (o EM_PROCESSAMENTO que chega depois do LIQUIDADO, com outro id). Sem a inbox, a versão ainda barraria a maioria dos reenvios, mas só depois de eles ocuparem vaga na fila e, pior, não barraria duas cópias avaliadas ao mesmo tempo, antes de a primeira ser aplicada (a janela entre <code>Avaliar</code> e <code>Aplicar</code>): o efeito dispararia duas vezes. E nem todo evento tem versão; para avisos sem ordem natural, a inbox é a única defesa. Sem a versão, a ordem de chegada decidiria o status final.</p></details>
+    <details><summary>Por que a versão, e não o campo <code>ocorrido_em</code>, decide a ordem?</summary><p>Porque um número que o próprio banco incrementa a cada mudança não tem empate nem depende de relógio. Dois eventos no mesmo segundo teriam o mesmo timestamp, e relógios de máquinas diferentes do banco podem discordar. A versão é uma ordem que o emissor garante.</p></details>
+    <details><summary>O que fazer com um evento cujo efeito falha sempre?</summary><p>Tentar algumas vezes com espera crescente (muitas falhas são passageiras) e, esgotado, guardar na fila de mensagens mortas com o erro, sem marcar o status como aplicado. Falhas que repetir não resolve (404, 409) vão direto para lá. A DLQ precisa de alerta e de um jeito de reprocessar depois da correção; uma DLQ que ninguém olha é só uma forma lenta de perder dados.</p></details>
+    <details><summary>Esta combinação dá "exatamente uma vez"?</summary><p>Dá o <em>efeito</em> de exatamente uma vez, não a entrega. O banco entrega pelo menos uma vez, e a inbox e a versão fazem as repetições não terem efeito. Mesmo assim há brechas, que o próprio exemplo admite: a inbox em memória some ao reiniciar, e um 202 aceito e não processado se perde numa queda. Por isso o destino (a API de pagamentos) também é idempotente: é a última linha de defesa.</p></details>
+    <details><summary>Por que o receptor recusa um aviso com timestamp no futuro?</summary><p>Porque a janela é simétrica: um <code>t</code> muito à frente do relógio do receptor indica relógio errado no emissor ou uma tentativa de fazer um aviso durar mais do que deveria. Aceitar só o passado deixaria um aviso com <code>t</code> uma semana no futuro válido por uma semana.</p></details>
   </section>
 
   <section>
     <h2>Rodando</h2>
+    <p>As duas primeiras linhas rodam a demo e os testes, sem nada no ar. As outras sobem o receptor e o banco simulado (exemplo 00) e criam um pagamento no Aurora: o banco processa e manda os avisos assinados ao receptor, que você inspeciona em <code>/admin/estados</code> e <code>/metrics</code>. Com <code>-api ""</code>, o receptor só registra os eventos no log; com a API de pagamentos (exemplo 03) no ar, use <code>-api http://localhost:8084</code> e ela será avisada. O segredo padrão do receptor e o do simulador precisam ser o mesmo.</p>
     <pre class="saida">go run ./06-receptor-de-webhooks/cmd/demo
 go test ./06-receptor-de-webhooks/...
 go run ./06-receptor-de-webhooks/cmd/receptor -porta 8086 -api http://localhost:8084 &amp;   # -api "" só registra

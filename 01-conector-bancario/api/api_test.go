@@ -1,3 +1,7 @@
+// api_test.go: testes dos contratos HTTP do conector, do lado de fora (como a saga ou a Risk
+// Engine o veem): o saldo lido é publicado, o traceparent volta, e as falhas viram Problem
+// Details com o status e o type certos (seção 4.5 da ESPECIFICACAO.md).
+
 package api
 
 import (
@@ -16,6 +20,10 @@ import (
 	"github.com/flaviolovatti/arquitetura-de-aplicacao-exemplos/01-conector-bancario/resiliencia"
 )
 
+// Garantia: ler um saldo pela API devolve 200 com traceparent e publica o SaldoLido para a
+// Risk Engine. Como prova: sobe simulador, uma Risk Engine falsa (que só grava o evento num
+// canal) e o conector completo no degrau 4; lê o saldo da ana-001 e espera o evento com
+// R$ 1.500,00 chegar em até 2 s (a publicação é assíncrona, por isso o select com tempo).
 func TestSaldoLidoEPublicadoParaARiskEngine(t *testing.T) {
 	sim := httptest.NewServer(simulador.Novo(simulador.Config{}).Handler())
 	defer sim.Close()
@@ -56,6 +64,9 @@ func TestSaldoLidoEPublicadoParaARiskEngine(t *testing.T) {
 	}
 }
 
+// Garantia: cada classe de falha vira o status HTTP e o type de Problem Details combinados
+// com quem chama (504 ambígua, 422 definitiva, 503 protegido). Como prova: chama
+// responderFalha direto com cada erro e confere status, corpo e Content-Type.
 func TestFalhasViramProblemDetails(t *testing.T) {
 	casos := []struct {
 		err    error

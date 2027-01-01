@@ -1,3 +1,8 @@
+// resiliencia_test.go: testes de unidade das políticas, sem rede nem simulador. Cada política
+// recebe uma função falsa no lugar do banco, que conta quantas vezes foi chamada e devolve o
+// erro que o teste quiser. Fica no mesmo pacote (package resiliencia) para poder usar partes
+// não exportadas, como Retry.espera.
+
 package resiliencia
 
 import (
@@ -11,17 +16,24 @@ import (
 	"github.com/flaviolovatti/arquitetura-de-aplicacao-exemplos/01-conector-bancario/conector"
 )
 
+// Três falhas prontas, uma de cada tipo, usadas como "resposta do banco" nos testes.
 var (
 	transitoria = &conector.Falha{Tipo: conector.Transitoria, Banco: "x", Motivo: "503"}
 	definitiva  = &conector.Falha{Tipo: conector.Definitiva, Banco: "x", Motivo: "saldo insuficiente"}
 	ambigua     = &conector.Falha{Tipo: conector.Ambigua, Banco: "x", Motivo: "sem resposta"}
 )
 
+// contarChamadas devolve um "banco falso" que sempre responde err e um ponteiro para o número
+// de vezes que foi chamado. A closure guarda n; o ponteiro deixa o teste ler o valor depois.
 func contarChamadas(err error) (func(context.Context) error, *int) {
 	n := 0
 	return func(context.Context) error { n++; return err }, &n
 }
 
+// Garantia: o retry só repete o que não pode causar dano. Como prova: para cada tipo de erro
+// (e banco idempotente ou não), conta as chamadas ao banco falso. 3 = repetiu até o fim,
+// 1 = desistiu na primeira. O caso que evita pagar duas vezes é "ambígua em banco sem
+// idempotência não repete". É um teste de tabela: cada linha vira um subteste com t.Run.
 func TestRetryRepeteSoOQueESeguro(t *testing.T) {
 	r := &Retry{Tentativas: 3, Base: time.Millisecond, Teto: time.Millisecond}
 	casos := []struct {
@@ -47,6 +59,8 @@ func TestRetryRepeteSoOQueESeguro(t *testing.T) {
 	}
 }
 
+// Garantia: o retry não dorme além do prazo de quem chamou. Como prova: o banco pede
+// Retry-After de 1 s, mas o prazo é de 50 ms; o retry deve desistir logo, e não esperar 1 s.
 func TestRetryNaoEsperaAlemDoPrazo(t *testing.T) {
 	r := &Retry{Tentativas: 5, Base: time.Second, Teto: time.Second}
 	ctx, cancelar := context.WithTimeout(context.Background(), 50*time.Millisecond)
@@ -59,6 +73,8 @@ func TestRetryNaoEsperaAlemDoPrazo(t *testing.T) {
 	}
 }
 
+// Garantia: a espera sorteada nunca é negativa nem passa do Teto, em nenhuma tentativa (nem
+// na 10ª, em que Base·2^10 já passaria muito do teto). Sorteia 100 vezes por tentativa.
 func TestJitterFicaDentroDoTeto(t *testing.T) {
 	r := &Retry{Base: 10 * time.Millisecond, Teto: 80 * time.Millisecond}
 	for tentativa := range 10 {
@@ -70,6 +86,10 @@ func TestJitterFicaDentroDoTeto(t *testing.T) {
 	}
 }
 
+// Garantia: o disjuntor percorre a máquina de estados fechado → aberto → meio-aberto →
+// fechado. Como prova: 3 falhas abrem; aberto recusa sem chamar o banco (n continua 0); com
+// o relógio falso avançado além da pausa, a chamada de teste com sucesso fecha. O relógio
+// falso deixa o teste instantâneo e determinístico, sem time.Sleep.
 func TestDisjuntorAbreTestaEFecha(t *testing.T) {
 	agora := time.Unix(0, 0)
 	d := &Disjuntor{LimiarDeFalhas: 3, Pausa: 10 * time.Second, Agora: func() time.Time { return agora }}
@@ -94,6 +114,8 @@ func TestDisjuntorAbreTestaEFecha(t *testing.T) {
 	}
 }
 
+// Garantia: falhas definitivas (como saldo insuficiente) não abrem o circuito. Como prova: 10
+// falhas definitivas seguidas, com limiar de 2, e o disjuntor continua fechado.
 func TestDisjuntorNaoContaErroDoCliente(t *testing.T) {
 	d := &Disjuntor{LimiarDeFalhas: 2, Pausa: time.Second}
 	for range 10 {
@@ -104,6 +126,10 @@ func TestDisjuntorNaoContaErroDoCliente(t *testing.T) {
 	}
 }
 
+// Garantia: o anteparo recusa na hora a chamada que passa do limite, em vez de enfileirar.
+// Como prova: duas goroutines ocupam as duas vagas e ficam presas em <-liberar; a terceira
+// chamada tem de voltar ErrAnteparoCheio. O WaitGroup garante que as duas já entraram antes
+// da terceira (sem ele, o teste dependeria da sorte do escalonador).
 func TestAnteparoRecusaAlemDoLimite(t *testing.T) {
 	a := NovoAnteparo(2)
 	liberar := make(chan struct{})
@@ -123,6 +149,9 @@ func TestAnteparoRecusaAlemDoLimite(t *testing.T) {
 	close(liberar)
 }
 
+// Garantia: o limitador segura as chamadas em vez de deixar passar mais que a taxa. Como
+// prova: 30 chamadas a 20/s não podem terminar em menos de ~500 ms (o teste aceita 400 ms de
+// folga para não falhar por imprecisão do relógio).
 func TestLimitadorEspalhaAsChamadas(t *testing.T) {
 	l := NovoLimitador(20)
 	var n atomic.Int32

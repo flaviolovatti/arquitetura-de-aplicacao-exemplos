@@ -1,3 +1,9 @@
+// api_test.go testa o efeito DestinoAPI (api.go) contra uma API de pagamentos de mentira,
+// e a regra do processador de não repetir uma falha definitiva (processador.go).
+//
+// httptest.NewServer sobe um servidor HTTP de verdade numa porta local livre; a URL dele
+// (api.URL) faz o papel de http://localhost:8084. Assim o teste exercita o cliente HTTP
+// inteiro (montar o pedido, ler o status) sem depender do exemplo 03 estar no ar.
 package receptor
 
 import (
@@ -12,8 +18,11 @@ import (
 	"testing"
 )
 
+// Garante: status intermediário não chama a API; status final chama uma vez, no caminho
+// certo, com a referência e o status no corpo (contrato 4.6.1).
+// Como: a API falsa conta os pedidos e guarda o último corpo recebido.
 func TestDestinoAPIAvisaSoOsStatusFinais(t *testing.T) {
-	var pedidos atomic.Int64
+	var pedidos atomic.Int64 // atômico porque o handler roda em outra goroutine
 	var recebido map[string]string
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		pedidos.Add(1)
@@ -37,6 +46,9 @@ func TestDestinoAPIAvisaSoOsStatusFinais(t *testing.T) {
 	}
 }
 
+// Garante: a classificação das respostas. 2xx é sucesso; 404 e 409 são erro definitivo
+// (errors.Is(err, ErrDefinitivo)); 503 e 500 são erro comum, que o processador repete.
+// Como: uma tabela de casos; a API falsa responde o código guardado em "codigo".
 func TestDestinoAPIClassificaAsRespostas(t *testing.T) {
 	var codigo atomic.Int64
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -46,6 +58,7 @@ func TestDestinoAPIClassificaAsRespostas(t *testing.T) {
 	destino := DestinoAPI(api.URL, nil)
 	ev := Evento{Referencia: "E2E-1", Status: "REJEITADO"}
 
+	// Cada caso: o código que a API devolve, se deve haver erro e se o erro é definitivo.
 	for _, caso := range []struct {
 		codigo           int
 		erro, definitivo bool
@@ -58,6 +71,9 @@ func TestDestinoAPIClassificaAsRespostas(t *testing.T) {
 	}
 }
 
+// Garante: com ErrDefinitivo, o processador tenta uma vez só (mesmo podendo tentar 5) e põe
+// o evento na DLQ com Tentativas = 1.
+// Como: um destino que sempre devolve ErrDefinitivo e conta as chamadas.
 func TestFalhaDefinitivaNaoGastaTentativas(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	var chamadas atomic.Int64

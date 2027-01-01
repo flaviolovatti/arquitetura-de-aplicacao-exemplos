@@ -1,3 +1,6 @@
+// Papel no exemplo: a porta de entrada HTTP do app-spring. POST /v1/pagamentos chama o
+// CriarPagamento (pedido do app), POST /v1/pagamentos/resultados chama o RegistrarResultadoDoBanco
+// (aviso do receptor de webhooks, exemplo 06) e GET /v1/pagamentos/{id} lê o pagamento.
 package exemplos.pagamentos.spring.api;
 
 import exemplos.pagamentos.aplicacao.CriarPagamento;
@@ -29,12 +32,21 @@ import java.util.Map;
  * curl -X POST localhost:8084/v1/pagamentos -H 'Idempotency-Key: 7f9c...' -H 'Content-Type: application/json' \
  *      -d '{"banco":"aurora","conta":"ana-001","valor_centavos":12000,"destino":"loja"}'
  * </pre>
+ *
+ * <p>Para quem nunca usou Spring MVC: {@code @RestController} diz que os métodos desta classe
+ * respondem HTTP e que o retorno vira o corpo (JSON); {@code @RequestMapping} é o prefixo das
+ * rotas; {@code @PostMapping}/{@code @GetMapping} ligam um método a um verbo e caminho;
+ * {@code @RequestBody} converte o JSON do corpo num record; {@code @RequestHeader} lê um
+ * cabeçalho. {@code ResponseEntity} deixa escolher status, cabeçalhos e corpo da resposta.
  */
 @RestController
 @RequestMapping("/v1/pagamentos")
 public class PagamentoController {
 
-    /** Corpo do POST. Nomes em snake_case para casar com os outros serviços do repositório. */
+    /**
+     * Corpo do POST. Nomes em snake_case para casar com os outros serviços do repositório.
+     * {@code Long} (e não {@code long}) para distinguir "campo ausente" (null) de zero.
+     */
     public record PedidoJson(String banco, String conta, Long valor_centavos, String destino) {}
 
     /** Representação pública do pagamento: o modelo de domínio nunca sai cru pela API (DTO, exemplo 02 do caderno). */
@@ -53,6 +65,7 @@ public class PagamentoController {
     private final RegistrarResultadoDoBanco registrarResultado;
     private final RepositorioDePagamentos repositorio;
 
+    /** O Spring chama este construtor passando os beans da Composicao (injeção pelo construtor). */
     public PagamentoController(CriarPagamento criarPagamento, RegistrarResultadoDoBanco registrarResultado,
                                RepositorioDePagamentos repositorio) {
         this.criarPagamento = criarPagamento;
@@ -60,6 +73,11 @@ public class PagamentoController {
         this.repositorio = repositorio;
     }
 
+    /**
+     * O app pede um pagamento. Valida o formato aqui (é responsabilidade da borda), delega ao
+     * caso de uso e traduz a Resposta: 201 com o pagamento, ou Problem Details para os erros.
+     * {@code required = false}: sem o cabeçalho, quem responde 400 é o caso de uso, com a mensagem dele.
+     */
     @PostMapping
     public ResponseEntity<?> criar(@RequestHeader(value = "Idempotency-Key", required = false) String chave,
                                    @RequestBody PedidoJson corpo) {
@@ -76,6 +94,8 @@ public class PagamentoController {
             };
             return problema(HttpStatus.valueOf(r.status()), tipo, r.detalhe());
         }
+        // Relê o pagamento para montar o corpo. Atenção: numa repetição tardia, isto mostra o estado
+        // ATUAL (ex.: LIQUIDADO), e não o corpo da primeira resposta; o status (201) e o id são os mesmos.
         return repositorio.porId(r.pagamentoId())
                 .<ResponseEntity<?>>map(p -> ResponseEntity.created(URI.create("/v1/pagamentos/" + p.id())).body(PagamentoJson.de(p)))
                 .orElseGet(() -> ResponseEntity.status(r.status()).body(r));
@@ -92,6 +112,8 @@ public class PagamentoController {
      *      -d '{"referencia":"E2E97770EA47A5C66D0","status":"LIQUIDADO"}'
      * </pre>
      */
+    // O switch sobre o Resultado sealed não tem default: se alguém criar um sétimo caso no núcleo,
+    // este arquivo para de compilar até alguém decidir qual status HTTP ele merece.
     @PostMapping("/resultados")
     public ResponseEntity<?> registrarResultado(@RequestBody ResultadoJson corpo) {
         return switch (registrarResultado.executar(new ResultadoDoBanco(corpo.referencia(), corpo.status(), corpo.motivo()))) {
@@ -107,6 +129,7 @@ public class PagamentoController {
     }
     // </regiao endpoint-resultado>
 
+    /** Consulta de um pagamento pelo id. {@code @PathVariable} tira o {id} do caminho. */
     @GetMapping("/{id}")
     public ResponseEntity<?> buscar(@PathVariable String id) {
         return repositorio.porId(id)
@@ -114,7 +137,12 @@ public class PagamentoController {
                 .orElseGet(() -> problema(HttpStatus.NOT_FOUND, "nao-encontrado", "pagamento " + id));
     }
 
-    /** Erros no formato Problem Details (RFC 9457), suportado nativamente pelo Spring 6+. */
+    /**
+     * Erros no formato Problem Details (RFC 9457), suportado nativamente pelo Spring 6+.
+     * {@code ProblemDetail} vira um JSON com {@code type}, {@code title}, {@code status} e
+     * {@code detail}. O {@code type} é uma URI estável por tipo de erro: o cliente decide o que
+     * fazer por ela, e não pelo texto do {@code detail}, que pode mudar.
+     */
     private static ResponseEntity<ProblemDetail> problema(HttpStatus status, String tipo, String detalhe) {
         ProblemDetail pd = ProblemDetail.forStatusAndDetail(status, detalhe);
         pd.setType(URI.create("https://exemplos.local/problemas/" + tipo));

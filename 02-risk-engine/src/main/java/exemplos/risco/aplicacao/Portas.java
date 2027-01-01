@@ -1,3 +1,7 @@
+// Papel no exemplo: as portas de saída (Ports & Adapters) do caso de uso. O MotorDeRisco só
+// fala com estas interfaces; as implementações ficam em adaptadores/ (EmMemoria para a demo e
+// os testes, Http.LeitorDeSaldoViaConector para falar com o conector de verdade). Trocar a
+// memória por Postgres ou Redis é escrever outra implementação, sem tocar no motor.
 package exemplos.risco.aplicacao;
 
 import exemplos.risco.dominio.Tipos.RegistroDeDecisao;
@@ -22,21 +26,31 @@ public final class Portas {
          */
         boolean aceitar(SnapshotDeSaldo snapshot);
 
+        /**
+         * O snapshot mais recente da conta. {@code Optional} é uma caixa que pode estar vazia:
+         * obriga quem chama a tratar o "não há saldo" em vez de receber um {@code null} surpresa.
+         */
         Optional<SnapshotDeSaldo> ultimo(String banco, String conta);
     }
 
     /** Leitura síncrona de saldo no banco, via conector, com prazo. */
     public interface LeitorDeSaldo {
-        /** Vazio se não conseguiu ler dentro do orçamento. Nunca lança exceção por timeout. */
+        /**
+         * Vazio se não conseguiu ler dentro do orçamento. Nunca lança exceção por timeout: a
+         * falha vira "não sei", e quem decide o que fazer com isso é a política.
+         */
         Optional<SnapshotDeSaldo> lerAgora(String banco, String conta, Duration orcamento);
     }
 
-    /** Registro permanente e só de acréscimo (append-only) das decisões. */
+    /** Registro permanente e só de acréscimo (append-only) das decisões: nada é alterado nem apagado. */
     public interface Auditoria {
+        /** Acrescenta um registro. */
         void registrar(RegistroDeDecisao registro);
 
+        /** Os registros de uma conta, na ordem em que foram feitos. */
         List<RegistroDeDecisao> daConta(String banco, String conta);
 
+        /** Todos os registros (a demo usa para listar as divergências da sombra). */
         List<RegistroDeDecisao> todos();
     }
 }

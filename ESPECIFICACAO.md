@@ -529,7 +529,7 @@ python3 scripts/docs.py       # confere as páginas
 | Rust: ledger, reconciliação | sim | `cargo test` (15), `cargo clippy -D warnings`, demos |
 | Java: núcleos 02, 03, 04 | sim | em 2027-01-01, com JDK 25 e o JUnit de verdade: `./mvnw verify` passa os 27 testes e as três demos reproduzem `docs/saidas/` (fora ids e tempos) |
 | Integração 00 + 01 + 02 | sim | três processos conversando por HTTP |
-| Páginas HTML | sim | Chrome headless com o Mermaid local: 25 diagramas renderizados, simuladores clicados |
+| Páginas HTML | sim | Chrome headless com o Mermaid 11: 56 diagramas renderizados sem erro em 2027-01-01 (eram 25 na entrega), simuladores clicados |
 | POMs, compose e CI | parcial | XML e YAML válidos |
 | `app-spring`, `app-temporal` | sim | em 2027-01-01, com JDK 25 e o Maven Central: `./mvnw -Pframeworks verify` compila sem avisos e passa os 6 testes (4 do Spring, 2 do Temporal) |
 | `docker-compose.yml` | **não** | ambiente sem Docker |

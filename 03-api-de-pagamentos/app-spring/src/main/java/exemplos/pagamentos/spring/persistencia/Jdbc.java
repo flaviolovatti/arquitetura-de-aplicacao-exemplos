@@ -1,3 +1,6 @@
+// Papel no exemplo: os adaptadores de banco de dados do app-spring. Implementam as portas do
+// núcleo (Portas.java) sobre as tabelas de schema.sql; a Composicao cria um de cada e os entrega
+// aos casos de uso. No núcleo, quem faz este papel é adaptadores/EmMemoria.java.
 package exemplos.pagamentos.spring.persistencia;
 
 import exemplos.pagamentos.aplicacao.Portas;
@@ -29,11 +32,28 @@ import java.util.function.Supplier;
  * Adaptadores JDBC das portas do núcleo, com {@link JdbcClient} (Spring 6.1+): SQL explícito,
  * sem ORM. Para um serviço deste tamanho, ver o SQL é uma vantagem: a outbox e a idempotência
  * dependem de detalhes (chave única, ordem, UPDATE condicional) que um ORM esconderia.
+ *
+ * <p>Para quem nunca usou: {@code JdbcClient} é uma fachada do Spring sobre o JDBC. Você escreve
+ * o SQL com parâmetros nomeados ({@code :id}), passa os valores com {@code .param}, e termina
+ * com {@code .update()} (devolve quantas linhas mudaram) ou {@code .query(...)} (converte cada
+ * linha com uma função). Ele pega a conexão do pool, participa da transação aberta, se houver, e
+ * traduz erros do banco em exceções do Spring, como {@link DuplicateKeyException}.
+ *
+ * <p>Os adaptadores são {@code record}s: só guardam as dependências que recebem no construtor.
  */
 public final class Jdbc {
     private Jdbc() {}
 
-    /** Transação: o {@link TransactionTemplate} é o jeito programático de fazer o que o @Transactional faz. */
+    /**
+     * Transação: o {@link TransactionTemplate} é o jeito programático de fazer o que o @Transactional faz.
+     * {@code execute} abre a transação, roda o código e faz commit; se o código lançar exceção
+     * não verificada, faz rollback e relança. Todo {@code JdbcClient} chamado dentro dele, na
+     * mesma thread, usa a mesma conexão e por isso entra na mesma transação.
+     *
+     * <p>Por que não {@code @Transactional}? A anotação funciona por proxy em beans do Spring, e o
+     * caso de uso está no núcleo, que não conhece Spring. A porta {@code UnidadeDeTrabalho} deixa
+     * o núcleo marcar onde a transação começa e termina sem importar nada do framework.
+     */
     public record Transacao(TransactionTemplate template) implements UnidadeDeTrabalho {
         @Override
         public <T> T executar(Supplier<T> trabalho) {
@@ -41,7 +61,9 @@ public final class Jdbc {
         }
     }
 
+    /** A tabela {@code pagamento}. */
     public record Pagamentos(JdbcClient jdbc) implements RepositorioDePagamentos {
+        /** INSERT com versão 1. Um id repetido estoura a chave primária (o caso de uso evita isso com a chave de idempotência). */
         @Override
         public void inserir(Pagamento p) {
             jdbc.sql("""
@@ -49,6 +71,7 @@ public final class Jdbc {
                     VALUES (:id, :banco, :conta, :valor, :destino, :ref, :status, :reserva, :motivo, :criado, 1)""")
                     .params(Map.of("id", p.id(), "banco", p.banco(), "conta", p.conta(), "valor", p.valorCentavos(),
                             "destino", p.destino(), "ref", p.referencia(), "status", p.status().name(), "criado", ts(p.criadoEm())))
+                    // Fora do Map.of porque podem ser null, e Map.of recusa null.
                     .param("reserva", p.idReservaNoRisco())
                     .param("motivo", p.motivo())
                     .update();
@@ -76,6 +99,7 @@ public final class Jdbc {
             return jdbc.sql("SELECT * FROM pagamento WHERE id = :id").param("id", id).query(Pagamentos::ler).optional();
         }
 
+        /** Pela coluna referencia (única): é por ela que o aviso do banco encontra o pagamento. */
         @Override
         public Optional<Pagamento> porReferencia(String referencia) {
             return jdbc.sql("SELECT * FROM pagamento WHERE referencia = :ref").param("ref", referencia).query(Pagamentos::ler).optional();
@@ -86,6 +110,7 @@ public final class Jdbc {
             return jdbc.sql("SELECT * FROM pagamento ORDER BY criado_em").query(Pagamentos::ler).list();
         }
 
+        /** Converte uma linha do SELECT em Pagamento. É o "RowMapper" passado para {@code query}. */
         private static Pagamento ler(ResultSet rs, int linha) throws SQLException {
             return Pagamento.reconstituir(rs.getString("id"), rs.getString("banco"), rs.getString("conta"),
                     rs.getLong("valor_centavos"), rs.getString("destino"), rs.getString("referencia"),
@@ -95,6 +120,8 @@ public final class Jdbc {
     }
 
     // <regiao idempotencia-jdbc>
+    // A tabela chave_idempotencia. iniciar roda FORA de transação (autocommit): o INSERT da chave
+    // precisa ficar visível para os outros pedidos na hora, antes de a Risk Engine ser chamada.
     public record Idempotencia(JdbcClient jdbc, Clock relogio, Duration prazoDeAndamento) implements ArmazemDeIdempotencia {
         @Override
         public Situacao iniciar(String chave, String hash) {
@@ -103,12 +130,15 @@ public final class Jdbc {
                 jdbc.sql("INSERT INTO chave_idempotencia (chave, hash_pedido, iniciada_em) VALUES (:c, :h, :t)")
                         .param("c", chave).param("h", hash).param("t", ts(relogio.instant())).update();
                 return new Situacao.Nova();
-            } catch (DuplicateKeyException jaExiste) {
+            } catch (DuplicateKeyException jaExiste) { // outro pedido já tinha a chave: ver em que estado ela está
+                // single(): exatamente uma linha. Se o dono da chave a liberou neste meio-tempo, não há
+                // linha, single() lança exceção e o cliente recebe 500 (raro; repetir resolve).
                 return jdbc.sql("SELECT * FROM chave_idempotencia WHERE chave = :c").param("c", chave)
                         .query((rs, i) -> situacao(rs, chave, hash)).single();
             }
         }
 
+        /** Decide a Situacao a partir da linha lida: corpo diferente, concluída, abandonada ou em andamento. */
         private Situacao situacao(ResultSet rs, String chave, String hash) throws SQLException {
             if (!rs.getString("hash_pedido").equals(hash)) return new Situacao.CorpoDiferente();
             if (rs.getObject("status_http") != null) {
@@ -118,6 +148,8 @@ public final class Jdbc {
             Instant iniciada = rs.getObject("iniciada_em", OffsetDateTime.class).toInstant();
             if (Duration.between(iniciada, relogio.instant()).compareTo(prazoDeAndamento) > 0) {
                 // Abandonada (o processo que a pegou morreu): assume, se ninguém assumiu antes.
+                // O "AND iniciada_em = :antes" faz deste UPDATE um compare-and-set: de dois pedidos
+                // que chegam juntos, só um muda a linha (assumiu == 1); o outro recebe 409.
                 int assumiu = jdbc.sql("UPDATE chave_idempotencia SET iniciada_em = :agora WHERE chave = :c AND iniciada_em = :antes AND status_http IS NULL")
                         .param("agora", ts(relogio.instant())).param("c", chave).param("antes", ts(iniciada)).update();
                 if (assumiu == 1) return new Situacao.Nova();
@@ -126,6 +158,7 @@ public final class Jdbc {
         }
         // </regiao idempotencia-jdbc>
 
+        /** Grava a resposta na linha da chave. Roda dentro da transação do pagamento (Transacao). */
         @Override
         public void concluir(String chave, Resposta r) {
             jdbc.sql("UPDATE chave_idempotencia SET status_http = :s, pagamento_id = :p, estado = :e, detalhe = :d WHERE chave = :c")
@@ -133,13 +166,16 @@ public final class Jdbc {
                     .param("c", chave).update();
         }
 
+        /** Apaga a chave se ainda não foi concluída. O "status_http IS NULL" protege uma resposta já guardada. */
         @Override
         public void liberar(String chave) {
             jdbc.sql("DELETE FROM chave_idempotencia WHERE chave = :c AND status_http IS NULL").param("c", chave).update();
         }
     }
 
+    /** A tabela {@code outbox}. */
     public record TabelaOutbox(JdbcClient jdbc, Clock relogio) implements Outbox {
+        /** INSERT do evento; a coluna posicao (identidade) dá a ordem. id_evento é único: o mesmo evento não entra duas vezes. */
         @Override
         public void guardar(Evento e) {
             jdbc.sql("INSERT INTO outbox (id_evento, tipo, pagamento_id, dados_json, ocorrido_em) VALUES (:id, :tipo, :pg, :dados, :t)")
@@ -153,10 +189,12 @@ public final class Jdbc {
             return jdbc.sql("SELECT * FROM outbox WHERE publicado_em IS NULL ORDER BY posicao LIMIT :n")
                     .param("n", limite)
                     .query((rs, i) -> new Evento(rs.getString("id_evento"), rs.getString("tipo"), rs.getString("pagamento_id"),
+                            // Os dados já estão em JSON: vão numa chave "json" que Integracoes.envelope reconhece.
                             Map.of("json", rs.getString("dados_json")), rs.getObject("ocorrido_em", OffsetDateTime.class).toInstant()))
                     .list();
         }
 
+        /** Preenche publicado_em: o evento sai da lista de pendentes. */
         @Override
         public void marcarPublicado(String idEvento) {
             jdbc.sql("UPDATE outbox SET publicado_em = :t WHERE id_evento = :id")
@@ -164,10 +202,12 @@ public final class Jdbc {
         }
     }
 
+    /** Instant em UTC, no tipo que o driver JDBC entende para TIMESTAMP WITH TIME ZONE. */
     static OffsetDateTime ts(Instant i) {
         return i.atOffset(ZoneOffset.UTC);
     }
 
+    /** Alternativa para drivers antigos; não é usada (daí o SuppressWarnings, que cala o aviso). */
     @SuppressWarnings("unused")
     private static Timestamp legado(Instant i) {
         return Timestamp.from(i); // se o seu driver não aceitar OffsetDateTime

@@ -15,6 +15,17 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 
+// Papel deste arquivo: a mesma saga do Orquestrador do núcleo, escrita como workflow do Temporal.
+// Chama as atividades de Contratos.Atividades (implementadas em AtividadesImpl) e é registrada no
+// worker por TemporalDemo e pelo TransferenciaWorkflowTest.
+//
+// Como ler este código: cada chamada a antesDoPivo.xxx(...) ou paraFrente.xxx(...) NÃO executa a
+// atividade aqui. Ela pede ao servidor "agende esta atividade" e espera o resultado. O servidor
+// grava o pedido e o resultado no histórico. Se o worker morrer, outro worker roda transferir()
+// de novo desde a primeira linha (replay); nas chamadas que já têm resultado no histórico, o stub
+// devolve o resultado gravado na hora, sem chamar a atividade. Assim o método "volta" ao ponto em
+// que estava, com as mesmas variáveis locais, e segue dali.
+
 // <regiao workflow>
 /**
  * A saga de transferência no Temporal. Compare com {@code exemplos.saga.Orquestrador}: a regra
@@ -24,11 +35,13 @@ public class TransferenciaWorkflowImpl implements TransferenciaWorkflow {
 
     /** Passos antes do pivô: algumas tentativas; falha de negócio não é repetida. */
     private final Atividades antesDoPivo = Workflow.newActivityStub(Atividades.class, ActivityOptions.newBuilder()
-            .setStartToCloseTimeout(Duration.ofSeconds(10))
+            .setStartToCloseTimeout(Duration.ofSeconds(10))    // cada tentativa tem até 10 s
             .setRetryOptions(RetryOptions.newBuilder()
-                    .setInitialInterval(Duration.ofMillis(200))
+                    .setInitialInterval(Duration.ofMillis(200))  // esperas: 200 ms, 400 ms, 800 ms
                     .setBackoffCoefficient(2)
-                    .setMaximumAttempts(4)
+                    .setMaximumAttempts(4)                       // 4 tentativas no total, depois ActivityFailure
+                    // Compara com o nome da classe da exceção lançada na atividade.
+                    // getName() de classe aninhada usa "$": exemplos.saga.Portas$FalhaDefinitiva.
                     .setDoNotRetry(Portas.FalhaDefinitiva.class.getName())
                     .build())
             .build());
@@ -36,23 +49,30 @@ public class TransferenciaWorkflowImpl implements TransferenciaWorkflow {
     /** Passos depois do pivô e compensações: repetem até dar, por até um dia. */
     private final Atividades paraFrente = Workflow.newActivityStub(Atividades.class, ActivityOptions.newBuilder()
             .setStartToCloseTimeout(Duration.ofSeconds(10))
-            .setScheduleToCloseTimeout(Duration.ofDays(1))
-            .setRetryOptions(RetryOptions.newBuilder()
+            .setScheduleToCloseTimeout(Duration.ofDays(1))         // somando todas as tentativas
+            .setRetryOptions(RetryOptions.newBuilder()             // sem MaximumAttempts: ilimitado
                     .setInitialInterval(Duration.ofSeconds(1))
                     .setBackoffCoefficient(2)
-                    .setMaximumInterval(Duration.ofMinutes(5))
+                    .setMaximumInterval(Duration.ofMinutes(5))     // teto entre tentativas
                     .build())
             .build());
 
+    // Um campo comum, sem persistência própria: no replay, o método roda de novo e adiciona as
+    // mesmas linhas na mesma ordem. É o determinismo que garante que ele volta igual.
     private final List<String> historico = new ArrayList<>();
 
     @Override
     public Resultado transferir(Pedido p) {
+        // A id do workflow (a do pedido) é a base das chaves: igual em toda tentativa e todo replay.
         String id = Workflow.getInfo().getWorkflowId();
+        // Saga: utilitário do SDK que guarda uma pilha de compensações. Sem paralelismo, elas
+        // rodam uma de cada vez, da última registrada para a primeira.
         Saga saga = new Saga(new Saga.Options.Builder().setParallelCompensation(false).build());
         String idReserva;
         try {
             idReserva = antesDoPivo.reservar(id + ":reservar", p.bancoOrigem(), p.contaOrigem(), p.centavos());
+            // A compensação é registrada DEPOIS que o passo deu certo: se reservar falhar, não há o
+            // que liberar. As compensações usam o stub paraFrente, porque desfazer não pode desistir.
             saga.addCompensation(paraFrente::liberar, id + ":liberar", idReserva);
             historico.add("ok: reservar");
 
@@ -63,6 +83,8 @@ public class TransferenciaWorkflowImpl implements TransferenciaWorkflow {
             antesDoPivo.creditar(id + ":creditar", p.bancoDestino(), p.contaDestino(), p.centavos()); // pivô
             historico.add("ok: creditar");
         } catch (ActivityFailure falha) {
+            // ActivityFailure chega quando a atividade desistiu: falha definitiva (não repetida) ou
+            // as 4 tentativas esgotadas. A causa traz a exceção original da atividade.
             historico.add("falhou: " + falha.getCause().getMessage() + " -> compensando");
             saga.compensate(); // executa as compensações registradas, da última para a primeira
             historico.add("compensada");
@@ -80,6 +102,7 @@ public class TransferenciaWorkflowImpl implements TransferenciaWorkflow {
 
     @Override
     public List<String> historico() {
+        // Chamado por uma consulta (@QueryMethod) enquanto o workflow roda; não pode mudar estado.
         return List.copyOf(historico);
     }
 }

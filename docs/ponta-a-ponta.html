@@ -18,7 +18,32 @@
   </header>
 
   <section>
+    <h2>Antes de começar</h2>
+    <p>Esta página usa o vocabulário de todos os exemplos. Se algum termo for novo, ele está aqui; cada página de exemplo explica os seus com mais detalhe.</p>
+    <div class="tabela"><table>
+      <thead><tr><th>Termo</th><th>O que é</th><th>Onde aparece</th></tr></thead>
+      <tbody>
+        <tr><td>Pagamento conta a conta</td><td>O dinheiro sai direto da conta bancária do cliente para a conta de quem recebe, sem cartão no meio. É o modelo do Pix e do open finance: a plataforma pede ao banco do cliente que faça a transferência.</td><td>o cenário inteiro</td></tr>
+        <tr><td>Saldo disponível</td><td>Quanto a Ana pode gastar agora. Só o banco sabe o valor verdadeiro; a plataforma trabalha com uma cópia lida há pouco tempo.</td><td>01, 02</td></tr>
+        <tr><td>Reserva de saldo</td><td>Um "bloqueio" que a plataforma anota quando aprova um pagamento: até o banco confirmar, aquele valor já não conta como disponível. Evita que dois pagamentos gastem o mesmo dinheiro.</td><td>02, 03</td></tr>
+        <tr><td>Liquidação</td><td>O momento em que o dinheiro efetivamente mudou de conta no banco. Antes disso o pagamento está "a caminho"; depois, é definitivo. O contrário é a rejeição.</td><td>00, 03, 06</td></tr>
+        <tr><td>EndToEndId (<code>referencia</code>)</td><td>Um identificador único do pagamento que viaja junto com ele por todos os sistemas, inclusive os do banco. É o que permite juntar os pedaços depois.</td><td>03, 06, 07</td></tr>
+        <tr><td>Idempotência</td><td>Fazer a mesma operação duas vezes tem o mesmo efeito que fazer uma. Em rede, toda mensagem pode chegar repetida, então cada serviço precisa aguentar repetição sem duplicar dinheiro.</td><td>todos</td></tr>
+        <tr><td>Evento</td><td>Um registro de algo que já aconteceu ("PagamentoAprovado"), publicado para quem tiver interesse. Quem publica não sabe nem espera quem consome.</td><td>03, 04, 05</td></tr>
+        <tr><td>Broker (Kafka, Redpanda)</td><td>O serviço que guarda e distribui os eventos. O Redpanda fala o mesmo protocolo do Kafka.</td><td>03, 04</td></tr>
+        <tr><td>Outbox</td><td>Uma tabela onde o evento é gravado na mesma transação do dado que o originou; um processo separado (o relay) publica depois. Garante que nenhum evento se perca se o processo cair no meio.</td><td>03</td></tr>
+        <tr><td>Saga</td><td>Uma operação longa feita em passos, cada um em um sistema diferente, em que um passo que falha é desfeito por "compensações" dos anteriores, já que não existe transação única entre bancos.</td><td>04</td></tr>
+        <tr><td>Ledger (razão)</td><td>O livro contábil da plataforma: cada movimento de dinheiro vira um lançamento com débito e crédito que se equilibram.</td><td>05</td></tr>
+        <tr><td>Webhook</td><td>O banco chama uma URL nossa para avisar que algo mudou (ex.: o pagamento liquidou), em vez de nós perguntarmos a toda hora.</td><td>00, 06</td></tr>
+        <tr><td>Reconciliação</td><td>Conferir, no fim do dia, o extrato oficial do banco contra os nossos registros, e listar o que não bate para alguém investigar.</td><td>07</td></tr>
+        <tr><td>"Pelo menos uma vez"</td><td>A garantia de entrega que sistemas distribuídos conseguem dar de verdade: a mensagem chega, talvez repetida. Junto com consumidores idempotentes, dá o efeito de "exatamente uma vez".</td><td>03, 06</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <section>
     <h2>Contêineres (modelo C4, nível 2)</h2>
+    <p>O modelo C4 descreve um sistema em quatro níveis de zoom: contexto, contêineres, componentes e código. No nível 2, cada caixa é um <strong>contêiner</strong>: algo que roda como processo separado e se implanta sozinho (um serviço, um banco de dados, uma fila). O diagrama responde "quais peças existem e quem fala com quem", sem entrar no que cada uma faz por dentro.</p>
     <figure>
       <pre class="mermaid">
 flowchart TB
@@ -52,10 +77,19 @@ flowchart TB
       </pre>
       <figcaption>Cada caixa é um processo que se implanta separadamente. Os bancos de dados e filas ficam no <code>docker-compose.yml</code> da raiz.</figcaption>
     </figure>
+    <p>Como ler:</p>
+    <ol>
+      <li>Dentro do retângulo fica o que é nosso; os bancos, fora dele, são de terceiros. Tudo o que cruza essa fronteira (conector → bancos, bancos → receptor e reconciliação) é onde mais coisas dão errado, e é por isso que três exemplos inteiros (01, 06 e 07) cuidam só dessas bordas.</li>
+      <li>Linhas sem seta (<code>---</code>) ligam um serviço ao armazenamento que só ele usa: a API ao Postgres, a saga ao Temporal. Nenhum outro serviço lê o banco da API; quem precisa de um dado pede à API ou escuta os eventos dela.</li>
+      <li>A API não chama a saga: ela grava um evento, que vai para o Kafka, e a saga consome de lá. Se a saga estiver fora do ar, a API continua aceitando pagamentos e o trabalho espera na fila.</li>
+      <li>A Risk Engine recebe de dois lados: o conector manda os saldos lidos, e a API pergunta se pode aprovar. Ela é o único lugar que conhece as reservas.</li>
+      <li>O ledger e a reconciliação não têm porta HTTP: neste repositório são bibliotecas com demo. A seta do ledger para a reconciliação é um arquivo com os lançamentos do dia.</li>
+    </ol>
   </section>
 
   <section>
     <h2>Sequência completa</h2>
+    <p>Um diagrama de sequência mostra as mensagens trocadas no tempo, de cima para baixo. Cada coluna é um participante. Seta cheia com ponta (<code>-&gt;&gt;</code>) é uma chamada que espera resposta; tracejada (<code>--&gt;&gt;</code>) é a resposta; seta com ponta aberta (<code>-)</code>) é uma mensagem assíncrona, enviada sem esperar. Os números à esquerda das setas são usados no passo a passo abaixo.</p>
     <figure>
       <pre class="mermaid">
 sequenceDiagram
@@ -87,15 +121,24 @@ sequenceDiagram
   WH->>WH: HMAC, inbox, versão
   WH->>Pag: POST /v1/pagamentos/resultados LIQUIDADO
   Pag->>Pag: APROVADO → LIQUIDADO + outbox (uma transação)
-  Pag->>Risk: encerrar reserva (depois do commit; 503 se falhar, o receptor repete)
+  Pag->>Risk: encerrar reserva (depois do commit. Se falhar, 503 e o receptor repete)
   Note over WH,Risk: repetir o aviso é seguro: o status já aplicado não grava nada, e encerrar de novo não faz nada
   Note over Banco,Led: no fim do dia, a reconciliação (07) cruza o extrato camt.053 com o ledger
       </pre>
     </figure>
+    <p>Passo a passo, em quatro fases:</p>
+    <ol>
+      <li><strong>Antes do pagamento (1 a 3).</strong> O conector lê o saldo da Ana no banco Aurora e manda a leitura para a Risk Engine sem esperar resposta. Assim, quando o pagamento chegar, a Risk Engine já tem um saldo recente e não precisa ir ao banco no meio da decisão, que tem poucos milissegundos para acontecer.</li>
+      <li><strong>A decisão (4 a 9).</strong> O app manda o pedido com uma <code>Idempotency-Key</code>: se a rede falhar e o app repetir, a API reconhece a chave e devolve a mesma resposta em vez de criar outro pagamento. A API pergunta à Risk Engine, que confere se o saldo é recente o bastante, aplica as regras e reserva o valor numa operação atômica. Com a aprovação em mãos, a API grava o pagamento e o evento <code>PagamentoAprovado</code> numa só transação (a outbox) e só então responde 201.</li>
+      <li><strong>O dinheiro se move (10 a 14).</strong> O relay publica o evento; a saga o consome e executa os passos: pede ao conector para debitar (com uma chave própria do passo, para o banco não executar duas vezes) e lança o movimento no ledger. O banco responde RECEBIDO: ele aceitou o pedido, mas ainda não liquidou.</li>
+      <li><strong>O banco confirma (15 a 19).</strong> Minutos depois, o banco avisa por webhook que liquidou. O receptor confere a assinatura, descarta repetições e eventos velhos, e avisa a API. A API move o pagamento de APROVADO para LIQUIDADO e, depois de gravar, pede à Risk Engine para encerrar a reserva: o valor deixa de estar "bloqueado" porque já saiu de verdade do saldo do banco.</li>
+    </ol>
+    <p>No fim do dia, a reconciliação cruza o extrato oficial do banco com o ledger: se algum desses passos falhou de um jeito que ninguém percebeu, é ali que aparece.</p>
   </section>
 
   <section>
     <h2>O que protege cada salto</h2>
+    <p>Um <strong>salto</strong> é cada vez que a informação passa de um processo para outro pela rede. Todo salto pode falhar de três jeitos: a mensagem não chega, chega repetida, ou chega mas a resposta se perde (e quem enviou não sabe se deu certo). A tabela lista, para cada salto, o que pode dar errado e a técnica que o exemplo usa para se defender.</p>
     <div class="tabela"><table>
       <thead><tr><th>Salto</th><th>O que pode dar errado</th><th>Garantia</th><th>Exemplo</th></tr></thead>
       <tbody>
@@ -115,6 +158,7 @@ sequenceDiagram
 
   <section>
     <h2>Um identificador para seguir tudo</h2>
+    <p>Com oito processos envolvidos, responder "o que aconteceu com o pagamento da Ana?" exige um fio que atravesse todos eles. Há dois fios, um técnico e um de negócio.</p>
     <p>O conector lê ou cria o cabeçalho <code>traceparent</code> (W3C Trace Context), guarda no <code>context</code> do Go e o repassa a cada chamada ao banco e a cada linha de log. A referência <code>EndToEndId</code> faz o mesmo papel no mundo do negócio: nasce na API de pagamentos, vai ao banco, volta no webhook e aparece no extrato. Com as duas, qualquer pergunta sobre um pagamento se responde com uma busca.</p>
     <figure>
       <pre class="mermaid">
@@ -127,6 +171,10 @@ flowchart LR
   e --> i["lançamento no ledger"]
       </pre>
     </figure>
+    <ul>
+      <li><strong>traceparent</strong> identifica uma cadeia de chamadas técnicas: o mesmo <code>trace_id</code> aparece no log de cada serviço que participou, e cada serviço cria um <code>span</code> novo (um trecho da cadeia) para a sua parte. Ferramentas de observabilidade (OpenTelemetry, Grafana Tempo, Jaeger) desenham a árvore a partir disso.</li>
+      <li><strong>EndToEndId</strong> é o identificador de negócio, definido pelo padrão ISO 20022 e usado pelo Pix: nasce junto com o pagamento e é devolvido pelo banco em todo lugar onde o pagamento aparece, até no extrato. É ele que a reconciliação (07) usa para casar uma linha do extrato com um lançamento do ledger.</li>
+    </ul>
   </section>
 
   <section>

@@ -15,7 +15,7 @@
     <span class="eyebrow">04 · transações distribuídas</span>
     <h1>Saga de transferência</h1>
     <p class="lede">Uma transferência entre dois bancos toca quatro sistemas que não compartilham transação: a Risk Engine, o banco de origem, o banco de destino e o ledger. A saga é o jeito de ir até o fim ou desfazer o que foi feito, mesmo se o processo morrer no meio.</p>
-    <div class="selos"><span class="selo java">Java 25</span><span class="selo">núcleo: orquestrador feito à mão</span><span class="selo java">app-temporal: workflow durável</span><span class="selo aviso">app-temporal não compilado no ambiente de geração</span></div>
+    <div class="selos"><span class="selo java">Java 25</span><span class="selo">núcleo: orquestrador feito à mão</span><span class="selo java">app-temporal: workflow durável</span><span class="selo">app-temporal: compilado e testado no CI</span></div>
   </header>
 
   <section>
@@ -24,29 +24,110 @@
       <p><strong>A Ana manda R$ 200,00 da conta dela na Aurora para a conta dela no Borealis.</strong> O débito na Aurora dá certo. O crédito no Borealis falha: a conta foi encerrada. Os R$ 200 precisam voltar para a Aurora e a reserva na Risk Engine precisa ser liberada.</p>
       <p>Pior: às vezes nada falha no banco, quem falha é o próprio serviço, reciclado pelo Kubernetes entre o débito e o crédito. O dinheiro saiu da origem, não chegou ao destino, e o único registro estava numa variável local.</p>
     </div>
+    <p>Na demo, a Ana começa com R$ 1.500,00 na Aurora e R$ 500,00 no Borealis. São R$ 2.000,00 no total, e esse total é a régua de tudo nesta página: qualquer que seja a falha, no fim ele tem que continuar R$ 2.000,00. Se der R$ 1.800,00, dinheiro sumiu. Se der R$ 2.200,00, dinheiro foi criado.</p>
+  </section>
+
+  <section>
+    <h2>Antes de começar</h2>
+    <p>Esta página usa termos de três mundos: o do domínio (banco e dinheiro), o da técnica (sagas e falhas) e o do Temporal. Os dois primeiros estão aqui; os do Temporal estão na seção <a href="#temporal">O que é o Temporal</a>, mais abaixo, junto dos recursos de Java que aparecem no código.</p>
+    <h3>Domínio</h3>
+    <div class="tabela"><table>
+      <thead><tr><th>Termo</th><th>O que é e que problema resolve</th><th>Onde aparece neste exemplo</th></tr></thead>
+      <tbody>
+        <tr><td>Débito e crédito</td><td>Débito tira dinheiro de uma conta; crédito põe dinheiro numa conta. Numa transferência entre bancos diferentes são duas operações, em dois sistemas, que podem dar certo ou errado separadamente.</td><td>passos 2 (debitar na Aurora) e 3 (creditar no Borealis)</td></tr>
+        <tr><td>Estorno</td><td>Uma operação nova que devolve o valor de um débito anterior. Não apaga o débito: o extrato da Ana mostra as duas linhas, "débito R$ 200" e "estorno R$ 200". É a forma de "desfazer" num sistema que não deixa voltar no tempo.</td><td>compensação do débito, <code>Bancos.estornar</code></td></tr>
+        <tr><td>Reserva de saldo</td><td>A Risk Engine (exemplo 02) "segura" R$ 200 da Ana antes de o dinheiro se mover. Enquanto a reserva está aberta, outra compra não pode usar esse valor. Sem ela, a Ana poderia gastar os mesmos R$ 200 numa loja enquanto a transferência ainda está no meio.</td><td>passo 1 (reservar), compensação (liberar) e passo 5 (encerrar)</td></tr>
+        <tr><td>Liberar × encerrar a reserva</td><td>As duas fecham a reserva, por motivos diferentes. Liberar é desistir: a transferência não aconteceu, o valor volta a ficar disponível. Encerrar é concluir: o débito já aparece no saldo do banco, então a reserva não precisa mais segurar nada. No código, as duas usam a mesma operação <code>liberar</code>, com chaves diferentes.</td><td><code>trf-001:liberar</code> e <code>trf-001:encerrarReserva</code></td></tr>
+        <tr><td>Ledger (livro-razão)</td><td>O registro contábil da própria plataforma: de onde saiu, para onde foi, quanto. É a memória oficial da empresa, separada do saldo nos bancos. No fim do dia, a reconciliação (exemplo 07) confere um contra o outro.</td><td>passo 4 (lançar), exemplo 05</td></tr>
+        <tr><td>Conta encerrada</td><td>Uma conta que não aceita mais movimentação. O banco de destino recusa o crédito, e tentar de novo não adianta: é uma falha definitiva.</td><td>cenário 2 da demo</td></tr>
+        <tr><td>Centavos</td><td>Todo valor anda como número inteiro de centavos (<code>20_000</code> = R$ 200,00). Com <code>double</code>, 0,1 + 0,2 não dá exatamente 0,3, e em dinheiro isso vira diferença no extrato.</td><td><code>Pedido.centavos</code></td></tr>
+      </tbody>
+    </table></div>
+    <h3>Técnica</h3>
+    <div class="tabela"><table>
+      <thead><tr><th>Termo</th><th>O que é e que problema resolve</th><th>Onde aparece neste exemplo</th></tr></thead>
+      <tbody>
+        <tr><td>Transação (e por que não há uma aqui)</td><td>Num banco de dados, uma transação faz várias escritas valerem juntas ou nenhuma (o "tudo ou nada"). Isso só funciona dentro de um mesmo sistema. A Aurora, o Borealis, a Risk Engine e o ledger são sistemas diferentes, de donos diferentes: não existe um "commit" que valha para os quatro.</td><td>o problema inteiro</td></tr>
+        <tr><td>Two-phase commit (2PC)</td><td>Protocolo que tenta fazer uma transação valer em vários sistemas: um coordenador pergunta a todos "pode?", e só depois manda todos confirmarem. Exige que todos falem o protocolo e travem os dados enquanto esperam. Bancos externos não oferecem isso, por isso a saga.</td><td>pergunta de entrevista</td></tr>
+        <tr><td>Saga</td><td>Uma sequência de passos, cada um com efeito próprio e confirmado no seu sistema, em que cada passo que pode ser desfeito tem uma ação de "desfazer" de negócio. Se um passo falha de vez, a saga executa os "desfazer" dos anteriores. Troca o "tudo ou nada" instantâneo por "tudo ou nada, no fim".</td><td><code>Orquestrador</code> e <code>TransferenciaWorkflowImpl</code></td></tr>
+        <tr><td>Compensação</td><td>O "desfazer" de negócio de um passo: estornar um débito, liberar uma reserva. Não é um rollback (o rollback faz de conta que nada aconteceu); a compensação é uma operação nova, visível, que anula o efeito da anterior.</td><td><code>Orquestrador.compensar</code>, <code>saga.addCompensation</code></td></tr>
+        <tr><td>Passo compensável, pivô, repetível</td><td>As três naturezas de passo (termos de Chris Richardson, no livro <em>Microservices Patterns</em>). Compensável tem "desfazer". Pivô é o ponto sem volta: se der certo, a saga tem que terminar. Repetível vem depois do pivô e só falha por indisponibilidade, então é repetido até dar.</td><td>lista <code>PASSOS</code> no <code>Orquestrador</code></td></tr>
+        <tr><td>Orquestração × coreografia</td><td>Duas formas de conduzir uma saga. Na orquestração, um componente central (o orquestrador) chama cada passo e decide o próximo. Na coreografia, não há centro: cada serviço reage a um evento e publica o seu. Este exemplo é orquestrado.</td><td>tabela de comparação, exercício médio</td></tr>
+        <tr><td>Falha transitória × definitiva</td><td>Transitória é técnica e pode passar sozinha (timeout, 503, banco fora do ar): vale tentar de novo. Definitiva é de negócio (saldo insuficiente, conta encerrada): tentar de novo dá o mesmo erro. Distinguir as duas é o que permite decidir sozinho entre "repetir" e "compensar".</td><td><code>Portas.FalhaTransitoria</code>, <code>Portas.FalhaDefinitiva</code></td></tr>
+        <tr><td>Retry com backoff exponencial</td><td>Tentar de novo esperando cada vez mais entre as tentativas (5 ms, 10 ms, 20 ms... no núcleo; 200 ms, 400 ms, 800 ms no Temporal). Esperar dá tempo ao sistema de voltar; esperar cada vez mais evita afogar um serviço que já está com problema.</td><td><code>executarComRetry</code>, <code>RetryOptions</code></td></tr>
+        <tr><td>Idempotência e chave de idempotência</td><td>Uma operação é idempotente quando fazê-la duas vezes tem o mesmo efeito de fazê-la uma. Para um débito isso não vale naturalmente; vale se o pedido levar uma chave e o banco guardar "esta chave já foi feita, o resultado foi deb-1". Aqui a chave é <code>idDoPedido:passo</code>, por exemplo <code>trf-001:debitar</code>: igual em toda repetição daquele passo, diferente entre passos.</td><td><code>Estado.chave</code>, todos os métodos das <code>Portas</code></td></tr>
+        <tr><td>Estado persistido da saga</td><td>Um registro gravado fora da memória do processo (numa tabela, em produção) dizendo em que passo a saga está e os ids do que já foi feito. É o que sobrevive quando o processo morre e permite a alguém continuar.</td><td><code>Transferencia.Estado</code>, <code>RepositorioDeSagas</code></td></tr>
+        <tr><td>Retomada</td><td>Ao subir, o serviço procura sagas que não chegaram a um estado final e continua cada uma a partir do último estado gravado.</td><td><code>inacabadas()</code> e <code>retomar()</code>, cenários 3 e 4</td></tr>
+        <tr><td>"Efetivamente uma vez"</td><td>Nenhuma rede garante entregar uma mensagem exatamente uma vez. O que se consegue é "pelo menos uma vez" (repetir até ter certeza) somado a um receptor idempotente (que ignora a repetição). O efeito visível é o de uma vez só.</td><td>gravar depois de cada passo + chave por passo</td></tr>
+        <tr><td>Queda do processo (kill -9)</td><td>O processo para sem aviso: deploy, falta de memória (OOM), máquina reciclada pelo Kubernetes. Nenhum <code>catch</code> nem <code>finally</code> roda. Tudo o que estava só em variáveis se perde.</td><td><code>Orquestrador.QuedaDoProcesso</code>, cenário 3</td></tr>
+        <tr><td>Isolamento (e a falta dele)</td><td>Numa transação, ninguém vê o estado pela metade. Numa saga, vê: entre o débito e o estorno, o saldo da Ana aparece R$ 200 menor. As sagas não têm isolamento, e o projeto precisa conviver com isso.</td><td>seção Limites; a reserva vem primeiro por isso</td></tr>
+        <tr><td>Porta</td><td>Na arquitetura hexagonal, uma interface que o núcleo define e o mundo externo implementa. O núcleo não sabe se do outro lado há HTTP, um banco de verdade ou um falso de teste.</td><td><code>Portas</code> (implementadas por <code>Falsos</code>)</td></tr>
+      </tbody>
+    </table></div>
   </section>
 
   <section>
     <h2>Os passos e a sua natureza</h2>
+    <p>O diagrama abaixo é o mapa da saga: os cinco passos na ordem em que acontecem (linha de cima, setas cheias) e o que acontece quando um deles falha (setas tracejadas). Repare onde as setas tracejadas saem: só dos passos até o pivô. Do ledger em diante não há volta, só repetição.</p>
     <figure>
       <pre class="mermaid">
 flowchart LR
   r["1 reservar<br/>compensável"] --> d["2 debitar origem<br/>compensável"] --> c["3 creditar destino<br/>PIVÔ"] --> l["4 lançar no ledger<br/>repetível"] --> e["5 encerrar reserva<br/>repetível"]
-  d -. falhou depois .-> est["estornar débito"]
-  r -. falhou depois .-> lib["liberar reserva"]
+  d -. "débito recusado" .-> lib["liberar reserva"]
+  c -. "crédito recusado" .-> est["estornar débito"]
   est --> lib
+  l -. "fora do ar: tenta de novo" .-> l
+  e -. "fora do ar: tenta de novo" .-> e
       </pre>
       <figcaption>Antes do pivô, uma falha definitiva desfaz os passos anteriores, na ordem inversa. Depois do pivô, não há volta: os passos seguintes são repetidos até darem certo.</figcaption>
     </figure>
+    <p>Lendo o diagrama:</p>
+    <ol>
+      <li><strong>reservar</strong>: a Risk Engine segura R$ 200 da Ana. Vem primeiro porque é o passo mais barato de desfazer e porque protege o saldo durante todo o resto (ninguém mais gasta esse valor enquanto a saga roda).</li>
+      <li><strong>debitar origem</strong>: a Aurora tira R$ 200 da conta. Se falhar de vez (saldo insuficiente), a seta tracejada vai direto para "liberar reserva": só a reserva aconteceu, só ela é desfeita.</li>
+      <li><strong>creditar destino</strong>, o pivô: o Borealis põe R$ 200 na conta. Se for recusado (conta encerrada), a saga volta pela seta tracejada: primeiro estorna o débito, depois libera a reserva. É a ordem inversa da ida, como tirar roupas: o último que entrou é o primeiro que sai.</li>
+      <li><strong>lançar no ledger</strong>: se o crédito deu certo, o dinheiro já está no destino. Desfazer agora seria pedir ao Borealis para devolver dinheiro que a Ana já pode ter usado. Por isso o laço tracejado aponta para o próprio passo: se o ledger estiver fora do ar, tenta de novo, nem que seja horas depois.</li>
+      <li><strong>encerrar reserva</strong>: mesma lógica. O débito já aparece no saldo da Aurora, a reserva não precisa mais segurar o valor, e fechar a reserva nunca falha por regra de negócio.</li>
+    </ol>
     <div class="grade">
       <div class="caixa"><h3>Compensável</h3><p>Tem um "desfazer" de negócio: estornar, liberar. Não é um rollback: o débito aconteceu e o extrato vai mostrar débito e estorno.</p></div>
       <div class="caixa"><h3>Pivô</h3><p>O ponto sem volta. Se der certo, a saga tem que terminar. Escolha como pivô o passo que é mais difícil de desfazer.</p></div>
       <div class="caixa"><h3>Repetível</h3><p>Não pode falhar de vez por regra de negócio, só por indisponibilidade. É repetido, com backoff, até dar.</p></div>
     </div>
+    <p>Por que o crédito é o pivô, e não o débito? Porque é o passo mais difícil de desfazer: um débito na Aurora se estorna com uma chamada ao banco da própria plataforma, enquanto desfazer um crédito no Borealis exige pedir o dinheiro de volta a outro banco, com a Ana talvez já tendo gastado. E tudo o que pode ser recusado por regra de negócio (saldo, conta de destino) fica até o pivô, para que uma recusa ainda encontre caminho de volta.</p>
+  </section>
+
+  <section>
+    <h2>Os estados de uma saga</h2>
+    <p>Cada saga carrega um <code>Status</code>, gravado junto com o resto do estado. O diagrama mostra os estados possíveis e o que faz a saga passar de um para outro. Observe que há dois estados intermediários (de onde uma retomada continua) e três finais (de onde não se sai).</p>
+    <figure>
+      <pre class="mermaid">
+stateDiagram-v2
+  [*] --> EM_ANDAMENTO: iniciar grava o estado inicial
+  EM_ANDAMENTO --> EM_ANDAMENTO: passo ok, ou falha depois do pivô
+  EM_ANDAMENTO --> COMPENSANDO: falha definitiva até o pivô
+  EM_ANDAMENTO --> CONCLUIDA: último passo ok
+  COMPENSANDO --> COMPENSADA: estorno e liberação ok
+  COMPENSANDO --> FALHOU: compensação esgotou as tentativas
+  CONCLUIDA --> [*]
+  COMPENSADA --> [*]
+  FALHOU --> [*]
+      </pre>
+      <figcaption>EM_ANDAMENTO e COMPENSANDO aparecem em <code>inacabadas()</code> e são retomados; CONCLUIDA, COMPENSADA e FALHOU são finais. FALHOU é o único que pede uma pessoa.</figcaption>
+    </figure>
+    <ol>
+      <li><strong>[*] → EM_ANDAMENTO</strong>: <code>iniciar</code> grava o estado antes do primeiro passo. Se o processo morrer durante a reserva, a saga já existe no repositório e será encontrada.</li>
+      <li><strong>EM_ANDAMENTO → EM_ANDAMENTO</strong>: cada passo bem-sucedido avança <code>proximoPasso</code> e grava. Uma falha depois do pivô (ledger fora do ar) também deixa a saga aqui: nada é desfeito, e a retomada tenta de novo (cenário 4).</li>
+      <li><strong>EM_ANDAMENTO → COMPENSANDO</strong>: uma falha definitiva, ou transitória que esgotou as tentativas, em reservar, debitar ou creditar. O status COMPENSANDO é gravado antes da primeira compensação; se o processo cair no meio do estorno, a retomada continua compensando, e não tenta creditar de novo.</li>
+      <li><strong>EM_ANDAMENTO → CONCLUIDA</strong>: os cinco passos deram certo.</li>
+      <li><strong>COMPENSANDO → COMPENSADA</strong>: estorno e liberação deram certo (cenário 2). O total da Ana voltou a R$ 2.000,00 com o dinheiro na origem.</li>
+      <li><strong>COMPENSANDO → FALHOU</strong>: nem desfazer deu certo (por exemplo, a Aurora ficou fora do ar durante todas as tentativas de estorno). É o "dead letter" de uma saga: precisa de alerta e de alguém para resolver à mão.</li>
+    </ol>
   </section>
 
   <section>
     <h2>Orquestrador feito à mão</h2>
+    <p>Primeiro, o problema. À esquerda, a versão ingênua: procure onde fica guardado o fato de que o débito aconteceu. Só na variável local <code>debito</code>. Repare também nos <code>UUID.randomUUID()</code> passados como chave: uma chave nova em cada chamada é o mesmo que nenhuma chave. À direita, a primeira peça da solução: o <code>Estado</code>, um objeto que vai para o repositório depois de cada passo. Procure os campos <code>proximoPasso</code> (onde retomar) e <code>idDebito</code>/<code>idReserva</code> (o que desfazer), e o método <code>chave</code>, que dá ao mesmo passo da mesma saga sempre a mesma chave.</p>
     <div class="codigo-par">
       <div class="bloco"><span class="rotulo antes">antes: SagaIngenua.java</span><pre class="codigo" data-regiao="04-saga-de-transferencia/nucleo/src/main/java/exemplos/saga/SagaIngenua.java#ingenua">/**
  * A versão "antes": chama os passos em sequência e, se der erro, tenta desfazer num catch.
@@ -60,25 +141,34 @@ public final class SagaIngenua {
     private final Risco risco;
     private final Bancos bancos;
     private final Ledger ledger;
+    /** Para a demo: se verdadeiro, o "processo morre" logo depois do débito. */
     public volatile boolean cairDepoisDoDebito;
 
+    /** Recebe as mesmas portas do Orquestrador, mas nenhum repositório: não há o que gravar. */
     public SagaIngenua(Risco risco, Bancos bancos, Ledger ledger) {
         this.risco = risco;
         this.bancos = bancos;
         this.ledger = ledger;
     }
 
+    /** Reserva, debita, credita e lança, nessa ordem, tudo dentro desta chamada. */
     public void transferir(Pedido p) {
+        // Cada chamada usa um UUID aleatório como "chave": é o mesmo que não ter chave, porque
+        // uma repetição nunca reaproveita a chave anterior e o banco executa tudo de novo.
         String reserva = risco.reservar(java.util.UUID.randomUUID().toString(), p.bancoOrigem(), p.contaOrigem(), p.centavos());
         String debito = bancos.debitar(java.util.UUID.randomUUID().toString(), p.bancoOrigem(), p.contaOrigem(), p.centavos());
         if (cairDepoisDoDebito) throw new Orquestrador.QuedaDoProcesso();
         try {
             bancos.creditar(java.util.UUID.randomUUID().toString(), p.bancoDestino(), p.contaDestino(), p.centavos());
         } catch (RuntimeException e) {
+            // O "desfazer" só existe enquanto esta thread está viva. Se o estorno falhar, ninguém
+            // tenta de novo e a reserva também fica aberta para sempre.
             bancos.estornar(java.util.UUID.randomUUID().toString(), p.bancoOrigem(), debito);
             risco.liberar(java.util.UUID.randomUUID().toString(), reserva);
             throw e;
         }
+        // Se o ledger estiver fora do ar, a exceção sobe: o dinheiro já mudou de banco, mas o
+        // lançamento nunca é feito, e a reserva nunca é encerrada (não há passo para isso aqui).
         ledger.lancar(java.util.UUID.randomUUID().toString(), p.contaOrigem(), p.contaDestino(), p.centavos());
     }
 }</pre></div>
@@ -92,12 +182,13 @@ public static final class Estado {
     public final Pedido pedido;
     public Status status = Status.EM_ANDAMENTO;
     public int proximoPasso;               // índice do próximo passo a executar
-    public String idReserva;
-    public String idDebito;
+    public String idReserva;               // preenchido = reserva aberta (a compensação libera)
+    public String idDebito;                // preenchido = débito feito e não estornado
     public String idCredito;
     public String motivoDaFalha;
     public final List&lt;String&gt; historico = new ArrayList&lt;&gt;();
 
+    /** Estado inicial de uma saga nova: em andamento, no passo 0 (reservar). */
     public Estado(Pedido pedido) {
         this.pedido = pedido;
     }
@@ -107,6 +198,7 @@ public static final class Estado {
         return pedido.id() + ":" + passo;
     }
 
+    /** Cópia independente (inclusive do histórico), para o repositório não compartilhar objetos. */
     public Estado copia() {
         Estado e = new Estado(pedido);
         e.status = status;
@@ -120,19 +212,23 @@ public static final class Estado {
     }
 }</pre></div>
     </div>
+    <p>Sem o <code>Estado</code> gravado, uma queda entre o débito e o crédito tira R$ 200 da Ana sem deixar nada que diga "falta creditar". Sem a chave estável, quem tentasse retomar repetindo tudo debitaria a Ana uma segunda vez.</p>
+    <p>Agora o motor. À esquerda, <code>conduzir</code>: um laço que pega o próximo passo, executa (com retry para falhas transitórias), grava e avança. Procure três coisas: o <code>if</code> que separa passos <code>REPETIVEL</code> (ficam em andamento) dos outros (vão compensar); o <code>repositorio.salvar(e)</code> <em>depois</em> de cada passo; e o <code>throw new QuedaDoProcesso()</code>, que simula a morte do processo bem no pior momento, quando o passo aconteceu e o estado ainda não foi gravado. À direita, <code>compensar</code>: desfaz na ordem inversa (estorno antes da liberação), só o que tem id preenchido, e zera e grava cada id logo depois de desfazê-lo.</p>
     <div class="codigo-par">
       <div class="bloco"><span class="rotulo">Orquestrador.java</span><pre class="codigo" data-regiao="04-saga-de-transferencia/nucleo/src/main/java/exemplos/saga/Orquestrador.java#conduzir">private Estado conduzir(Estado e) {
     while (e.status == Status.EM_ANDAMENTO &amp;&amp; e.proximoPasso &lt; PASSOS.size()) {
         Passo passo = PASSOS.get(e.proximoPasso);
         try {
             executarComRetry(passo, e);
-        } catch (FalhaDefinitiva | FalhaTransitoria falha) {
+        } catch (FalhaDefinitiva | FalhaTransitoria falha) { // multi-catch: um bloco para os dois tipos
             if (passo.natureza() == Natureza.REPETIVEL) {
                 // Depois do pivô não se desfaz nada: fica em andamento para ser retomada.
                 e.historico.add("passo %s ainda falhando (%s); será retomado".formatted(passo.nome(), falha.getMessage()));
                 repositorio.salvar(e);
                 return e;
             }
+            // Antes do pivô (ou no pivô): desistir e desfazer. Grava COMPENSANDO antes de
+            // compensar, para que uma queda durante a compensação seja retomada compensando.
             e.motivoDaFalha = passo.nome() + ": " + falha.getMessage();
             e.status = Status.COMPENSANDO;
             e.historico.add("falhou em " + passo.nome() + " -&gt; compensando");
@@ -162,10 +258,11 @@ public static final class Estado {
  */
 private void compensar(Estado e) {
     try {
+        // Um id preenchido quer dizer "este passo aconteceu e ainda não foi desfeito".
         if (e.idDebito != null) {
             repetirAteDar(() -&gt; bancos.estornar(e.chave("estornar"), e.pedido.bancoOrigem(), e.idDebito));
             e.historico.add("compensado: estorno do débito " + e.idDebito);
-            e.idDebito = null;
+            e.idDebito = null;       // zerado e gravado: uma retomada não estorna duas vezes
             repositorio.salvar(e);
         }
         if (e.idReserva != null) {
@@ -182,35 +279,91 @@ private void compensar(Estado e) {
     repositorio.salvar(e);
 }</pre></div>
     </div>
+    <p>Por que gravar <em>depois</em> e não antes do passo? Se gravasse "debitar feito" antes de debitar e o processo caísse, a retomada pularia o débito e creditaria o Borealis sem ter tirado da Aurora: dinheiro criado. Gravando depois, o pior caso é repetir um passo que já aconteceu, e a chave de idempotência torna essa repetição inofensiva. E por que zerar <code>idDebito</code> logo após o estorno? Para que uma queda entre o estorno e a liberação não leve a retomada a estornar de novo (a chave também protegeria, mas o estado fica honesto).</p>
   </section>
 
   <section>
     <h2>Queda no meio e retomada</h2>
+    <p>Este é o cenário 3 da demo, passo a passo. O diagrama mostra as mensagens entre o orquestrador, o repositório onde ele grava o estado e os três sistemas externos. O que observar: o "buraco" entre o débito e a gravação seguinte, onde o processo morre, e o débito repetido na retomada, que o banco reconhece pela chave e não aplica de novo.</p>
     <figure>
       <pre class="mermaid">
 sequenceDiagram
   participant O as Orquestrador
-  participant Rep as estado da saga
+  participant Rep as Repositório de sagas
+  participant Ri as Risk Engine
   participant Au as Aurora
   participant Bo as Borealis
-  O->>Rep: grava passo 0 (início)
-  O->>Au: reservar (chave trf-001:reservar)
-  O->>Rep: grava passo 1
-  O->>Au: debitar (chave trf-001:debitar)
+  participant L as Ledger
+  O->>Rep: grava trf-001, próximo passo 0
+  O->>Ri: reservar (chave trf-001:reservar)
+  Ri-->>O: rsv-1
+  O->>Rep: grava próximo passo 1
+  O->>Au: debitar R$ 200 (chave trf-001:debitar)
+  Au-->>O: deb-1, saldo agora R$ 1.300
   Note over O: o processo morre aqui,<br/>antes de gravar o passo 2
-  Note over O: ... reinicia, lista sagas inacabadas
-  O->>Rep: lê trf-001: próximo passo = debitar
+  Note over O,Rep: o serviço sobe de novo e lista as sagas inacabadas
+  O->>Rep: lê trf-001, próximo passo 1
   O->>Au: debitar (MESMA chave)
-  Au-->>O: já feito: devolve o mesmo id, não debita de novo
-  O->>Bo: creditar
+  Au-->>O: já feito, devolve deb-1 sem debitar de novo
+  O->>Rep: grava próximo passo 2
+  O->>Bo: creditar R$ 200 (chave trf-001:creditar)
+  O->>Rep: grava próximo passo 3
+  O->>L: lançar (chave trf-001:lancar)
+  O->>Ri: encerrar reserva rsv-1
   O->>Rep: grava CONCLUIDA
       </pre>
       <figcaption>Gravar depois de cada passo garante que nenhum passo é esquecido; a chave por passo garante que um passo repetido não tem efeito dobrado. As duas coisas juntas dão "efetivamente uma vez".</figcaption>
     </figure>
+    <ol>
+      <li><strong>grava trf-001, próximo passo 0</strong>: a saga passa a existir antes de qualquer efeito. Uma queda a partir daqui sempre deixa rastro.</li>
+      <li><strong>reservar → rsv-1 → grava passo 1</strong>: a reserva está feita e registrada, com o id <code>rsv-1</code> guardado para uma eventual liberação.</li>
+      <li><strong>debitar → deb-1</strong>: a Aurora tirou R$ 200. Mas o orquestrador morre antes da gravação: no repositório, o próximo passo ainda é 1 (debitar). O estado gravado está "atrasado" em relação ao mundo, e isso é esperado.</li>
+      <li><strong>sobe de novo, lista inacabadas, lê passo 1</strong>: o novo processo não sabe nada da memória do anterior; tudo o que ele tem é o repositório. Ele conclui: "falta debitar".</li>
+      <li><strong>debitar com a MESMA chave → deb-1 sem debitar</strong>: é aqui que a chave paga o seu preço. A Aurora já viu <code>trf-001:debitar</code> e devolve o resultado da primeira vez. Na demo, o contador de operações nos bancos termina em 2 (um débito e um crédito), não em 3.</li>
+      <li><strong>creditar, lançar, encerrar, grava CONCLUIDA</strong>: a saga segue normalmente. Saldos finais: R$ 1.300,00 na Aurora e R$ 700,00 no Borealis, total R$ 2.000,00.</li>
+    </ol>
+    <p>O teste <code>quedaERetomada</code> repete este roteiro derrubando o processo depois de <em>cada um</em> dos cinco passos e confere, em todos, que a Ana foi debitada e creditada exatamente uma vez.</p>
+  </section>
+
+  <section>
+    <h2>Recusa do crédito e compensação</h2>
+    <p>O cenário 2 da demo: o Borealis recusa o crédito porque a conta foi encerrada. O diagrama mostra como o orquestrador desfaz o caminho. Observe a ordem (o estorno vem antes da liberação, o inverso da ida) e que cada compensação tem a sua própria chave e é seguida de uma gravação.</p>
+    <figure>
+      <pre class="mermaid">
+sequenceDiagram
+  participant O as Orquestrador
+  participant Rep as Repositório de sagas
+  participant Ri as Risk Engine
+  participant Au as Aurora
+  participant Bo as Borealis
+  O->>Ri: reservar
+  Ri-->>O: rsv-1
+  O->>Au: debitar R$ 200
+  Au-->>O: deb-1
+  O->>Bo: creditar R$ 200
+  Bo-->>O: FalhaDefinitiva, conta de destino recusou
+  O->>Rep: grava COMPENSANDO e o motivo
+  O->>Au: estornar deb-1 (chave trf-001:estornar)
+  O->>Rep: grava, idDebito apagado
+  O->>Ri: liberar rsv-1 (chave trf-001:liberar)
+  O->>Rep: grava, idReserva apagado
+  O->>Rep: grava COMPENSADA
+      </pre>
+      <figcaption>Falha definitiva antes do pivô: a saga desfaz, na ordem inversa, só o que chegou a ser feito. O extrato da Ana na Aurora mostra um débito e um estorno de R$ 200.</figcaption>
+    </figure>
+    <ol>
+      <li><strong>reservar e debitar</strong>: correm como no caminho feliz; os ids <code>rsv-1</code> e <code>deb-1</code> ficam no estado.</li>
+      <li><strong>creditar → FalhaDefinitiva</strong>: o orquestrador não repete (repetir "conta encerrada" não muda nada). Se fosse uma falha transitória, ele tentaria de novo antes; só depois de 3 tentativas sem sucesso trataria como desistência.</li>
+      <li><strong>grava COMPENSANDO</strong>: antes de desfazer qualquer coisa. Uma queda daqui em diante é retomada compensando.</li>
+      <li><strong>estornar deb-1</strong>: devolve os R$ 200 à Aurora. Se a Aurora estiver instável, <code>repetirAteDar</code> tenta até 9 vezes; se ainda assim falhar, a saga vai para FALHOU.</li>
+      <li><strong>liberar rsv-1</strong>: o valor volta a ficar disponível para outras compras da Ana.</li>
+      <li><strong>grava COMPENSADA</strong>: estado final. Saldos: R$ 1.500,00 e R$ 500,00, como no início.</li>
+    </ol>
   </section>
 
   <section>
     <h2>Simulador</h2>
+    <p>Escolha o que dá errado e o tipo de orquestração e clique em executar. Compare principalmente "processo cai depois do débito" nos dois modos: na ingênua, o total fica R$ 1.800; na saga com estado, volta a R$ 2.000.</p>
     <div class="sim">
       <div class="controles">
         <div><span class="hint">O que dá errado</span><div class="botoes" id="cenarios">
@@ -235,9 +388,104 @@ sequenceDiagram
     </div>
   </section>
 
+  <section id="temporal">
+    <h2>O que é o Temporal</h2>
+    <p>Olhe de novo o <code>Orquestrador</code>: quase todo o código dele não é sobre transferências, é sobre sobreviver a falhas (gravar estado, retomar, repetir com backoff). O Temporal é um produto que faz essa parte para você. Ele se define como uma plataforma de <strong>execução durável</strong>: você escreve a saga como um método Java comum, e o Temporal garante que esse método vai até o fim, mesmo que o processo que o executa morra no meio, quantas vezes for.</p>
+    <p>Como ele consegue: cada vez que o seu método pede algo ao mundo externo, o pedido e a resposta são gravados num histórico, num servidor separado. Se o processo morrer, outro processo roda o método de novo desde a primeira linha, mas, em vez de chamar o mundo externo de novo, recebe as respostas que já estão no histórico. Em poucos milissegundos o método "volta" exatamente ao ponto em que estava, com as mesmas variáveis locais, e continua dali.</p>
+    <div class="tabela"><table>
+      <thead><tr><th>Termo</th><th>O que é e que problema resolve</th><th>Onde aparece neste exemplo</th></tr></thead>
+      <tbody>
+        <tr><td>Servidor Temporal</td><td>Um serviço à parte (no compose, a porta 7233; a interface web, 8233) que guarda o histórico de cada execução e distribui as tarefas. Não executa o seu código; só lembra e coordena.</td><td><code>docker compose up -d temporal</code>; nos testes, um servidor em memória</td></tr>
+        <tr><td>Worker</td><td>O seu processo Java. Ele se conecta ao servidor, escuta uma fila e executa o código do workflow e das atividades. Pode haver vários; se um morre, outro pega o trabalho.</td><td><code>WorkerFactory</code> e <code>Worker</code> em <code>TemporalDemo</code></td></tr>
+        <tr><td>Workflow</td><td>O método que descreve o processo inteiro (aqui, <code>transferir</code>). Ele só decide: "agora chame reservar; se deu certo, chame debitar...". Não faz I/O. Pode durar segundos ou meses.</td><td><code>TransferenciaWorkflowImpl</code></td></tr>
+        <tr><td>Atividade</td><td>Uma unidade de trabalho com efeito no mundo real: chamar um banco, a Risk Engine, o ledger. Pode falhar, demorar e ser repetida pelo Temporal (o que exige idempotência do lado de lá). Aqui pode tudo: rede, relógio, aleatoriedade.</td><td><code>Contratos.Atividades</code>, <code>AtividadesImpl</code></td></tr>
+        <tr><td>Histórico de eventos</td><td>A lista, gravada no servidor, de tudo o que aconteceu numa execução: "workflow iniciado", "atividade debitar agendada", "atividade debitar concluída com deb-1", "tentativa 2 falhou"... É o equivalente ao <code>RepositorioDeSagas</code>, só que escrito pelo Temporal.</td><td>visível na UI em http://localhost:8233</td></tr>
+        <tr><td>Replay</td><td>Reexecutar o método do workflow do começo, usando o histórico como resposta de cada chamada já feita. É como o Temporal reconstrói o estado do workflow num worker novo (ou no mesmo, depois de tirá-lo da memória).</td><td>acontece sozinho; é o motivo da regra do determinismo</td></tr>
+        <tr><td>Determinismo</td><td>O replay só funciona se o método, recebendo as mesmas respostas, tomar exatamente as mesmas decisões. Por isso o código do workflow não pode usar <code>Math.random</code>, <code>System.currentTimeMillis</code>, <code>Thread.sleep</code>, variáveis globais mutáveis nem I/O direto: num replay, dariam outro resultado, e o workflow seguiria um caminho diferente do gravado. No lugar deles, use <code>Workflow.currentTimeMillis()</code>, <code>Workflow.sleep</code>, <code>Workflow.randomUUID()</code> e atividades.</td><td>nota abaixo do código; <code>Workflow.getInfo().getWorkflowId()</code></td></tr>
+        <tr><td>Fila de tarefas (task queue)</td><td>O endereço onde o servidor deixa as tarefas e os workers as buscam. Quem inicia um workflow e quem o executa só precisam concordar no nome da fila.</td><td><code>Contratos.FILA = "transferencias"</code></td></tr>
+        <tr><td>Stub de atividade</td><td>Um objeto que implementa a interface das atividades, mas, em vez de executar, pede ao servidor para agendar a atividade e espera o resultado (ou o lê do histórico, no replay). Cada stub carrega as suas opções de timeout e retry.</td><td><code>antesDoPivo</code> e <code>paraFrente</code></td></tr>
+        <tr><td>Política de retry</td><td>Quantas vezes, com que espera e com que teto o Temporal repete uma atividade que falhou. <code>setDoNotRetry</code> lista os tipos de erro que não devem ser repetidos (as falhas de negócio).</td><td><code>RetryOptions</code> nos dois stubs</td></tr>
+        <tr><td>Timeouts de atividade</td><td><code>StartToClose</code> é o limite de uma tentativa (se o worker morrer no meio, a tentativa vence e é repetida). <code>ScheduleToClose</code> é o limite da atividade somando todas as tentativas.</td><td>10 s por tentativa; até 1 dia no total para <code>paraFrente</code></td></tr>
+        <tr><td><code>Saga</code> (classe do SDK)</td><td>Um utilitário do SDK Java que guarda uma pilha de compensações. Você registra o "desfazer" logo depois de cada passo dar certo, e <code>compensate()</code> executa todos, do último para o primeiro.</td><td><code>saga.addCompensation</code>, <code>saga.compensate()</code></td></tr>
+        <tr><td>Query (consulta)</td><td>Um método do workflow que pode ser chamado de fora enquanto ele roda, só para ler. Não pode mudar o estado.</td><td><code>@QueryMethod historico()</code></td></tr>
+        <tr><td><code>TestWorkflowEnvironment</code></td><td>Um servidor Temporal de teste, dentro do próprio processo do JUnit. Não precisa de Docker e "pula" o tempo: uma espera de 5 minutos entre tentativas passa na hora.</td><td><code>TransferenciaWorkflowTest</code></td></tr>
+      </tbody>
+    </table></div>
+    <p>O diagrama abaixo mostra quem é quem. O que observar: o seu código (as duas caixas do worker) nunca fala com o servidor para "gravar estado"; ele só pede atividades e devolve resultados, e o servidor grava tudo no histórico por conta própria.</p>
+    <figure>
+      <pre class="mermaid">
+flowchart LR
+  cli["Cliente<br/>TemporalDemo, ou a API de pagamentos"] -->|"1 inicia o workflow trf-001"| hist
+  subgraph srv["Servidor Temporal :7233"]
+    hist[("Histórico de eventos<br/>de trf-001")]
+    fila["Fila transferencias"]
+  end
+  hist --> fila
+  fila -->|"2 entrega a tarefa"| wf
+  subgraph w["Worker, o seu processo Java"]
+    wf["TransferenciaWorkflowImpl<br/>decide o próximo passo"]
+    at["AtividadesImpl<br/>faz o trabalho"]
+  end
+  wf -->|"3 agende debitar"| hist
+  fila -->|"4 entrega a atividade"| at
+  at -->|"5 chama, com a chave"| ext["Bancos, Risk Engine, ledger"]
+  at -->|"6 resultado deb-1"| hist
+      </pre>
+      <figcaption>O servidor guarda e distribui; o worker decide (workflow) e executa (atividades). Tudo o que atravessa a fronteira do worker fica gravado no histórico.</figcaption>
+    </figure>
+    <ol>
+      <li><strong>O cliente inicia o workflow</strong> com a id <code>trf-001</code>. O servidor grava "workflow iniciado" no histórico. Se alguém tentar iniciar outro <code>trf-001</code> enquanto este está aberto, o servidor recusa: a mesma transferência não roda duas vezes em paralelo.</li>
+      <li><strong>A fila entrega uma tarefa de workflow</strong> a algum worker que escuta <code>transferencias</code>.</li>
+      <li><strong>O workflow decide</strong> e devolve ao servidor um comando: "agende a atividade debitar com estes argumentos". O workflow não chama o banco.</li>
+      <li><strong>A fila entrega a tarefa de atividade</strong> a um worker (pode ser outro).</li>
+      <li><strong>A atividade faz o trabalho</strong>: chama o banco, passando a chave <code>trf-001:debitar</code>.</li>
+      <li><strong>O resultado volta ao histórico</strong>: "debitar concluída, deb-1". Isso gera uma nova tarefa de workflow, que decide o passo seguinte, e o ciclo se repete até o método retornar.</li>
+    </ol>
+    <p>E quando o worker morre? O diagrama seguinte é o cenário 3 da demo, agora no Temporal. O que observar: o worker 2 não recebe um "estado"; recebe o histórico e roda o método desde a primeira linha, e o débito não é chamado de novo.</p>
+    <figure>
+      <pre class="mermaid">
+sequenceDiagram
+  participant S as Servidor Temporal
+  participant W1 as Worker 1
+  participant W2 as Worker 2
+  participant Au as Aurora
+  S->>W1: tarefa de workflow, começar trf-001
+  W1->>S: agende reservar
+  Note over S: reservar concluída, rsv-1 no histórico
+  W1->>S: agende debitar
+  S->>W1: execute debitar
+  W1->>Au: debitar (chave trf-001:debitar)
+  Au-->>W1: deb-1
+  W1-->>S: debitar concluída, deb-1 no histórico
+  Note over W1: o worker 1 morre
+  Note over S: a próxima tarefa de workflow fica sem dono e, após um prazo curto, vai para outro worker
+  S->>W2: tarefa de workflow com o histórico inteiro
+  Note over W2: replay, transferir roda desde a primeira linha.<br/>reservar e debitar já estão no histórico,<br/>o stub devolve rsv-1 e deb-1 sem chamar ninguém
+  W2->>S: agende creditar
+  S->>W2: execute creditar
+  W2-->>S: creditar concluída
+      </pre>
+      <figcaption>O replay reconstrói as variáveis locais (<code>idReserva</code>, <code>idDebito</code>) a partir do histórico. O banco só é chamado para o que ainda não tem resultado gravado.</figcaption>
+    </figure>
+    <ol>
+      <li><strong>O worker 1 começa</strong> e avança normalmente: cada atividade concluída vira um evento no histórico.</li>
+      <li><strong>O worker 1 morre</strong> depois de o débito estar gravado. Nenhum estado se perde, porque nenhum estado importante estava só nele.</li>
+      <li><strong>O servidor entrega a tarefa ao worker 2</strong> com o histórico inteiro de <code>trf-001</code>.</li>
+      <li><strong>Replay</strong>: o worker 2 cria um <code>TransferenciaWorkflowImpl</code> novo e chama <code>transferir</code>. Na linha do <code>reservar</code>, o stub encontra o resultado no histórico e devolve <code>rsv-1</code> na hora; o mesmo para <code>debitar</code>. O <code>historico</code> (a lista em memória) é preenchido de novo com as mesmas linhas, na mesma ordem. É por isso que o código precisa ser determinístico: se ele tomasse outro caminho no replay, o Temporal detecta a divergência (erro de não determinismo) e não deixa o workflow avançar.</li>
+      <li><strong>Creditar é novo</strong>: não há resultado no histórico, então o stub pede ao servidor para agendar a atividade de verdade.</li>
+    </ol>
+    <div class="nota">E se o worker morrer <em>durante</em> o débito, depois de a Aurora debitar e antes de o resultado chegar ao servidor? Aí o histórico não tem o resultado. A tentativa vence pelo <code>StartToCloseTimeout</code> (10 s) e o Temporal executa a atividade de novo. O Temporal garante que o workflow continua; não garante que uma atividade roda uma vez só. Por isso a chave de idempotência continua necessária nas atividades, exatamente como no orquestrador feito à mão.</div>
+  </section>
+
   <section>
     <h2>A mesma saga no Temporal</h2>
-    <p>O Temporal é um motor de execução durável. Você escreve o workflow como um método comum; o servidor grava cada passo num histórico e, se o worker morrer, outro worker reexecuta o método, reaproveitando os resultados já gravados. Some o repositório de sagas, a retomada e o laço de retry: compare o tamanho dos dois.</p>
+    <p>Agora o código. Compare com o <code>conduzir</code> e o <code>compensar</code> lá de cima: somem o repositório de sagas, a retomada e o laço de retry. O que procurar no trecho:</p>
+    <ul>
+      <li><strong>Dois stubs com políticas diferentes.</strong> <code>antesDoPivo</code> tenta até 4 vezes e nunca repete <code>FalhaDefinitiva</code>: depois disso, o workflow desiste e compensa. <code>paraFrente</code> não tem limite de tentativas (só o prazo de um dia) e espera até 5 minutos entre elas: é usado depois do pivô e nas compensações, onde desistir não é opção.</li>
+      <li><strong>A compensação é registrada logo depois do passo dar certo</strong> (<code>saga.addCompensation</code>), e não antes: se o débito falhar, não há estorno na pilha.</li>
+      <li><strong>O <code>catch (ActivityFailure ...)</code></strong> só envolve os passos até o pivô. É a mesma fronteira do <code>if (REPETIVEL)</code> do núcleo, escrita com a estrutura do código.</li>
+      <li><strong>Nenhuma chamada proibida</strong>: nada de relógio, aleatoriedade ou I/O. Até a base das chaves vem de <code>Workflow.getInfo().getWorkflowId()</code>.</li>
+    </ul>
     <div class="bloco"><span class="rotulo">app-temporal: TransferenciaWorkflowImpl.java</span><pre class="codigo" data-regiao="04-saga-de-transferencia/app-temporal/src/main/java/exemplos/saga/temporal/TransferenciaWorkflowImpl.java#workflow">/**
  * A saga de transferência no Temporal. Compare com {@code exemplos.saga.Orquestrador}: a regra
  * é a mesma, mas sumiram a gravação de estado, a retomada e o laço de retry. O Temporal faz as três.
@@ -246,11 +494,13 @@ public class TransferenciaWorkflowImpl implements TransferenciaWorkflow {
 
     /** Passos antes do pivô: algumas tentativas; falha de negócio não é repetida. */
     private final Atividades antesDoPivo = Workflow.newActivityStub(Atividades.class, ActivityOptions.newBuilder()
-            .setStartToCloseTimeout(Duration.ofSeconds(10))
+            .setStartToCloseTimeout(Duration.ofSeconds(10))    // cada tentativa tem até 10 s
             .setRetryOptions(RetryOptions.newBuilder()
-                    .setInitialInterval(Duration.ofMillis(200))
+                    .setInitialInterval(Duration.ofMillis(200))  // esperas: 200 ms, 400 ms, 800 ms
                     .setBackoffCoefficient(2)
-                    .setMaximumAttempts(4)
+                    .setMaximumAttempts(4)                       // 4 tentativas no total, depois ActivityFailure
+                    // Compara com o nome da classe da exceção lançada na atividade.
+                    // getName() de classe aninhada usa "$": exemplos.saga.Portas$FalhaDefinitiva.
                     .setDoNotRetry(Portas.FalhaDefinitiva.class.getName())
                     .build())
             .build());
@@ -258,23 +508,30 @@ public class TransferenciaWorkflowImpl implements TransferenciaWorkflow {
     /** Passos depois do pivô e compensações: repetem até dar, por até um dia. */
     private final Atividades paraFrente = Workflow.newActivityStub(Atividades.class, ActivityOptions.newBuilder()
             .setStartToCloseTimeout(Duration.ofSeconds(10))
-            .setScheduleToCloseTimeout(Duration.ofDays(1))
-            .setRetryOptions(RetryOptions.newBuilder()
+            .setScheduleToCloseTimeout(Duration.ofDays(1))         // somando todas as tentativas
+            .setRetryOptions(RetryOptions.newBuilder()             // sem MaximumAttempts: ilimitado
                     .setInitialInterval(Duration.ofSeconds(1))
                     .setBackoffCoefficient(2)
-                    .setMaximumInterval(Duration.ofMinutes(5))
+                    .setMaximumInterval(Duration.ofMinutes(5))     // teto entre tentativas
                     .build())
             .build());
 
+    // Um campo comum, sem persistência própria: no replay, o método roda de novo e adiciona as
+    // mesmas linhas na mesma ordem. É o determinismo que garante que ele volta igual.
     private final List&lt;String&gt; historico = new ArrayList&lt;&gt;();
 
     @Override
     public Resultado transferir(Pedido p) {
+        // A id do workflow (a do pedido) é a base das chaves: igual em toda tentativa e todo replay.
         String id = Workflow.getInfo().getWorkflowId();
+        // Saga: utilitário do SDK que guarda uma pilha de compensações. Sem paralelismo, elas
+        // rodam uma de cada vez, da última registrada para a primeira.
         Saga saga = new Saga(new Saga.Options.Builder().setParallelCompensation(false).build());
         String idReserva;
         try {
             idReserva = antesDoPivo.reservar(id + ":reservar", p.bancoOrigem(), p.contaOrigem(), p.centavos());
+            // A compensação é registrada DEPOIS que o passo deu certo: se reservar falhar, não há o
+            // que liberar. As compensações usam o stub paraFrente, porque desfazer não pode desistir.
             saga.addCompensation(paraFrente::liberar, id + ":liberar", idReserva);
             historico.add("ok: reservar");
 
@@ -285,6 +542,8 @@ public class TransferenciaWorkflowImpl implements TransferenciaWorkflow {
             antesDoPivo.creditar(id + ":creditar", p.bancoDestino(), p.contaDestino(), p.centavos()); // pivô
             historico.add("ok: creditar");
         } catch (ActivityFailure falha) {
+            // ActivityFailure chega quando a atividade desistiu: falha definitiva (não repetida) ou
+            // as 4 tentativas esgotadas. A causa traz a exceção original da atividade.
             historico.add("falhou: " + falha.getCause().getMessage() + " -&gt; compensando");
             saga.compensate(); // executa as compensações registradas, da última para a primeira
             historico.add("compensada");
@@ -302,10 +561,13 @@ public class TransferenciaWorkflowImpl implements TransferenciaWorkflow {
 
     @Override
     public List&lt;String&gt; historico() {
+        // Chamado por uma consulta (@QueryMethod) enquanto o workflow roda; não pode mudar estado.
         return List.copyOf(historico);
     }
 }</pre></div>
-    <div class="nota">O código do workflow precisa ser determinístico: nada de <code>Math.random</code>, <code>System.currentTimeMillis</code>, <code>Thread.sleep</code> ou I/O direto. Use <code>Workflow.*</code> e atividades. É a regra que o Temporal cobra em troca da durabilidade.</div>
+    <p>O que o código <em>não</em> mostra, mas o Temporal faz: se o ledger ficar fora do ar por três horas, o workflow não ocupa uma thread esperando. Ele sai da memória do worker e, quando uma tentativa de <code>lancar</code> finalmente der certo, um worker qualquer faz o replay e continua. No núcleo, o mesmo cenário deixa a saga EM_ANDAMENTO e depende de alguém chamar <code>retomar</code>.</p>
+    <div class="nota">O código do workflow precisa ser determinístico: nada de <code>Math.random</code>, <code>System.currentTimeMillis</code>, <code>Thread.sleep</code> ou I/O direto. Use <code>Workflow.*</code> e atividades. É a regra que o Temporal cobra em troca da durabilidade. Um exemplo do que daria errado: se o workflow escolhesse o banco de destino com <code>Math.random()</code>, o replay poderia sortear outro banco, e o método seguiria por um caminho diferente do histórico.</div>
+    <p>A tabela compara as três formas de conduzir uma saga. Leia por linha: cada uma é uma pergunta que você faria antes de escolher.</p>
     <div class="tabela"><table>
       <thead><tr><th></th><th>Orquestrador à mão</th><th>Temporal</th><th>Coreografia (eventos)</th></tr></thead>
       <tbody>
@@ -316,10 +578,32 @@ public class TransferenciaWorkflowImpl implements TransferenciaWorkflow {
         <tr><td>Quando</td><td>uma ou duas sagas simples</td><td>muitas sagas, longas, com prazos</td><td>poucos passos, times independentes</td></tr>
       </tbody>
     </table></div>
+    <h3>Recursos de Java que aparecem no código</h3>
+    <div class="tabela"><table>
+      <thead><tr><th>Recurso</th><th>O que faz</th><th>Onde</th></tr></thead>
+      <tbody>
+        <tr><td><code>record</code></td><td>Declara uma classe imutável só com dados; o compilador gera construtor, acessores (<code>p.centavos()</code>), <code>equals</code>, <code>hashCode</code> e <code>toString</code>.</td><td><code>Pedido</code>, <code>Passo</code>, <code>Resultado</code></td></tr>
+        <tr><td><code>enum</code></td><td>Um tipo com um conjunto fechado de valores.</td><td><code>Status</code>, <code>Natureza</code></td></tr>
+        <tr><td><code>switch</code> com <code>-&gt;</code></td><td>Cada caso executa só o que está à direita da seta, sem <code>break</code> e sem "cair" no caso seguinte.</td><td><code>Orquestrador.executar</code></td></tr>
+        <tr><td>multi-catch <code>catch (A | B e)</code></td><td>Um bloco que trata dois tipos de exceção do mesmo jeito.</td><td><code>conduzir</code></td></tr>
+        <tr><td><code>Error</code> × <code>RuntimeException</code></td><td>As duas são exceções não verificadas, mas <code>catch (RuntimeException e)</code> não pega <code>Error</code>. A queda simulada estende <code>Error</code> para atravessar esses <code>catch</code>, como uma morte real.</td><td><code>QuedaDoProcesso</code></td></tr>
+        <tr><td><code>volatile</code></td><td>Garante que uma escrita num campo feita por uma thread seja vista pelas outras.</td><td><code>cairDepoisDoPasso</code></td></tr>
+        <tr><td><code>computeIfAbsent</code></td><td>No mapa: se a chave não existe, calcula o valor, guarda e devolve; se existe, devolve o guardado sem calcular. É a idempotência dos falsos em uma linha.</td><td><code>Falsos</code></td></tr>
+        <tr><td><code>var</code></td><td>O compilador deduz o tipo da variável pelo lado direito. Continua tipado.</td><td><code>SagaDemo</code>, testes</td></tr>
+        <tr><td>Referência a método <code>paraFrente::liberar</code></td><td>Passa o método como valor, para ser chamado depois.</td><td><code>saga.addCompensation</code></td></tr>
+      </tbody>
+    </table></div>
   </section>
 
   <section>
     <h2>Saída da demo do núcleo</h2>
+    <p>A saída real de <code>SagaDemo</code>, com os quatro cenários. Para cada um, confira a última linha: a soma dos saldos tem que ser R$ 2.000,00 e "reservas abertas" tem que ser 0.</p>
+    <ul>
+      <li><strong>1. Caminho feliz</strong>: as 2 falhas transitórias no crédito não aparecem no histórico, porque o retry as absorveu (a terceira tentativa deu certo).</li>
+      <li><strong>2. Destino recusa</strong>: "falhou em creditar", seguido das duas compensações na ordem inversa. Saldos de volta ao início e nenhum lançamento no ledger.</li>
+      <li><strong>3. Queda depois do débito</strong>: a ingênua termina com R$ 1.300 + R$ 500 = R$ 1.800 (R$ 200 sumiram). A orquestrada fica, logo após a queda, EM_ANDAMENTO no passo 1; a retomada conclui com 2 operações nos bancos.</li>
+      <li><strong>4. Ledger fora do ar</strong>: a saga para no passo 3 (lançar) sem desfazer nada; quando o ledger volta, a retomada conclui. O histórico mostra a linha "ainda falhando; será retomado".</li>
+    </ul>
     <pre class="saida" data-saida="04-saga">1. Caminho feliz, com 2 falhas transitórias no crédito
   resultado: CONCLUIDA
     - ok: reservar
@@ -369,15 +653,27 @@ public class TransferenciaWorkflowImpl implements TransferenciaWorkflow {
       <li>Sagas não têm isolamento: entre o débito e o estorno, alguém pode ver o saldo reduzido. É por isso que a reserva na Risk Engine vem antes de tudo.</li>
       <li>Compensação pode falhar. O estado <code>FALHOU</code> existe para isso e precisa de alerta e de gente.</li>
       <li>O repositório de sagas do núcleo é em memória. Numa tabela, grave o estado e o efeito do passo com o mesmo cuidado da outbox (exemplo 03).</li>
+      <li><strong>Falha ambígua não é tratada.</strong> Se o débito der timeout depois de a Aurora ter debitado, o passo termina como falha e <code>idDebito</code> nunca é preenchido (no Temporal, a compensação do estorno nunca é registrada). Se as tentativas se esgotarem, a saga compensa só a reserva, e os R$ 200 ficam debitados. O mesmo vale para um crédito que deu timeout mas aconteceu: a saga estornaria a origem com o destino já creditado. Na prática, antes de compensar um passo cuja resposta se perdeu, consulte o banco pela chave (o conector do exemplo 01 devolve <code>504 resultado-desconhecido</code> justamente para esse caso).</li>
+      <li>Ninguém chama <code>retomar</code> sozinho no núcleo: a demo e os testes chamam à mão. Um serviço de verdade precisa de um laço que, ao subir e de tempos em tempos, leia <code>inacabadas()</code>, e de um jeito de impedir que duas instâncias retomem a mesma saga ao mesmo tempo (um lock ou uma versão na linha da tabela).</li>
+      <li>O <code>RiscoFalso.liberar</code> não distingue liberar de encerrar. Na Risk Engine de verdade (exemplo 02), encerrar uma reserva e liberá-la têm efeitos diferentes na auditoria.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Na vida real</h2>
+    <ul>
+      <li>Nos bancos, um estorno costuma ser uma nova movimentação, e não o apagamento da anterior. É por isso que a compensação aqui é "estornar", e não "cancelar o débito".</li>
+      <li>O Temporal é open source e pode ser operado por você ou contratado como serviço gerenciado. Outros motores de workflow resolvem problemas parecidos com modelos próprios (por exemplo, AWS Step Functions e Camunda); compare o modelo de programação e o custo de operação antes de escolher.</li>
+      <li>Orquestrador à mão é comum e legítimo para uma ou duas sagas. O sinal de que ele virou produto é quando você começa a escrever prazos, versionamento de fluxo, painel de sagas travadas e reprocessamento manual.</li>
     </ul>
   </section>
 
   <section>
     <h2>Exercícios para evoluir</h2>
-    <div class="exercicio"><span class="nivel">básico</span><p>Adicione um prazo: se a transferência não concluir em 10 minutos, compense (no núcleo, com relógio injetado; no Temporal, com <code>Workflow.newTimer</code> e <code>Async</code>).</p></div>
-    <div class="exercicio"><span class="nivel">médio</span><p>Implemente a versão coreografada: cada passo publica um evento e o próximo serviço reage. Escreva o mesmo teste de "queda em qualquer passo" e compare.</p></div>
-    <div class="exercicio"><span class="nivel">médio</span><p>Troque os falsos das atividades por clientes HTTP do conector (01) e da Risk Engine (02) e rode contra o simulador com caos.</p></div>
-    <div class="exercicio"><span class="nivel">avançado</span><p>Versione o workflow: mude a ordem de dois passos com <code>Workflow.getVersion</code> sem quebrar os workflows que já estão em andamento.</p></div>
+    <div class="exercicio"><span class="nivel">básico</span><p>Adicione um prazo: se a transferência não concluir em 10 minutos, compense (no núcleo, com relógio injetado; no Temporal, com <code>Workflow.newTimer</code> e <code>Async</code>).</p><p><strong>Por onde começar:</strong> no núcleo, guarde no <code>Estado</code> o instante de início e passe um <code>java.time.Clock</code> ao <code>Orquestrador</code>; no começo de cada volta do laço de <code>conduzir</code>, se o prazo passou e o pivô ainda não aconteceu, mude para COMPENSANDO. Escreva o teste primeiro, com um relógio que você avança à mão. Lembre: depois do pivô, prazo vencido não pode compensar.</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>Implemente a versão coreografada: cada passo publica um evento e o próximo serviço reage. Escreva o mesmo teste de "queda em qualquer passo" e compare.</p><p><strong>Por onde começar:</strong> modele os eventos (<code>ReservaFeita</code>, <code>DebitoFeito</code>, <code>CreditoRecusado</code>...) e um barramento em memória, uma fila simples. Cada "serviço" é um consumidor que reage a um tipo de evento. Depois copie o teste <code>quedaERetomada</code> e descubra onde o estado da saga passou a morar.</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>Troque os falsos das atividades por clientes HTTP do conector (01) e da Risk Engine (02) e rode contra o simulador com caos.</p><p><strong>Por onde começar:</strong> implemente <code>Portas.Bancos</code> com <code>java.net.http.HttpClient</code> chamando o contrato da seção 4.5 da especificação (<code>POST /v1/pagamentos</code> do conector) e decida como a chave do passo chega ao banco (o contrato tem o campo <code>referencia</code>). Mapeie <code>422</code> para <code>FalhaDefinitiva</code> e <code>503</code> para <code>FalhaTransitoria</code>, e decida o que fazer com <code>504 resultado-desconhecido</code> (veja o limite da falha ambígua).</p></div>
+    <div class="exercicio"><span class="nivel">avançado</span><p>Versione o workflow: mude a ordem de dois passos com <code>Workflow.getVersion</code> sem quebrar os workflows que já estão em andamento.</p><p><strong>Por onde começar:</strong> com o <code>TestWorkflowEnvironment</code>, inicie um workflow que fica parado no ledger (muitas falhas), troque a implementação e veja o erro de não determinismo no replay. Depois envolva a mudança em <code>Workflow.getVersion("ordem-dos-passos", Workflow.DEFAULT_VERSION, 1)</code> e faça os dois caminhos conviverem.</p></div>
   </section>
 
   <section>
@@ -385,10 +681,18 @@ public class TransferenciaWorkflowImpl implements TransferenciaWorkflow {
     <details><summary>Saga ou two-phase commit?</summary><p>2PC precisa que todos os participantes suportem o protocolo e travem recursos até o fim; bancos externos não fazem isso. A saga aceita consistência eventual e troca o rollback por compensações de negócio.</p></details>
     <details><summary>Como escolher o pivô?</summary><p>É o passo a partir do qual desfazer é mais caro ou impossível. Tudo que pode falhar por regra de negócio deve vir antes dele; depois dele, só passos que falham por indisponibilidade.</p></details>
     <details><summary>Por que cada passo tem a sua chave de idempotência?</summary><p>Porque, numa retomada, o passo cujo fim não foi gravado vai ser executado de novo. A chave faz o banco devolver o resultado da primeira execução em vez de repetir o efeito.</p></details>
+    <details><summary>Por que gravar o estado depois do passo, e não antes?</summary><p>Gravando antes, uma queda faria a retomada acreditar que um passo aconteceu sem ter acontecido, e pulá-lo (por exemplo, creditar sem ter debitado). Gravando depois, o pior caso é repetir um passo que já aconteceu, e isso a chave de idempotência neutraliza. Um erro de "a mais" que se corrige sozinho é melhor que um erro de "a menos" que ninguém vê.</p></details>
+    <details><summary>O que acontece se a compensação falhar?</summary><p>Ela é repetida, porque desistir de desfazer deixa dinheiro fora do lugar. Se mesmo assim não der, a saga vai para um estado final de falha (aqui, <code>FALHOU</code>) que dispara alerta e intervenção humana. Não existe compensação da compensação: em algum ponto, alguém precisa olhar.</p></details>
+    <details><summary>Orquestração ou coreografia?</summary><p>Orquestração deixa o fluxo num lugar só: fácil de ler, testar e acompanhar, ao custo de um componente central que conhece todos os passos. Coreografia deixa cada serviço independente, mas o fluxo fica implícito, espalhado nos consumidores de eventos, e difícil de enxergar sem tracing. Para fluxos com compensação e mais de três passos, a orquestração costuma ser mais fácil de manter.</p></details>
+    <details><summary>Por que o código de um workflow do Temporal precisa ser determinístico?</summary><p>Porque o Temporal reconstrói o estado do workflow reexecutando o método do começo (replay) com as respostas gravadas no histórico. Se o método tomar outra decisão no replay (porque leu o relógio, sorteou um número ou leu um arquivo), ele diverge do histórico e o Temporal não tem como continuar. Tudo o que não é determinístico vai para atividades ou para as APIs <code>Workflow.*</code>, cujos resultados também são gravados.</p></details>
+    <details><summary>Se o Temporal já guarda o histórico, por que as atividades ainda precisam de chave de idempotência?</summary><p>Porque o Temporal garante que o workflow continua, não que cada atividade roda exatamente uma vez. Se o worker morrer depois de o banco debitar e antes de o resultado chegar ao servidor, a tentativa vence pelo timeout e a atividade roda de novo. Sem chave, a Ana seria debitada duas vezes.</p></details>
+    <details><summary>E se o débito der timeout, mas tiver acontecido no banco?</summary><p>É a falha ambígua: não se sabe se o efeito aconteceu. Repetir com a mesma chave é seguro e resolve na maioria dos casos. Se for preciso desistir, não dá para compensar às cegas: primeiro consulte o banco pela chave para saber se há um débito a estornar. Tratar timeout como "não aconteceu" é a forma clássica de perder dinheiro numa saga.</p></details>
+    <details><summary>Por que a reserva vem antes do débito?</summary><p>Porque a saga não tem isolamento. Entre o primeiro e o último passo, outras operações enxergam o estado pela metade. A reserva na Risk Engine é uma contramedida: ela "segura" o valor desde o início, para que nenhuma outra compra aprovada conte com dinheiro que esta transferência já vai usar.</p></details>
   </section>
 
   <section>
     <h2>Rodando</h2>
+    <p>Os dois primeiros comandos não precisam de nada além do JDK 25. Os testes do Temporal usam o servidor em memória; só a demo do Temporal precisa do servidor de verdade, pelo Docker.</p>
     <pre class="saida">./mvnw -q -pl 04-saga-de-transferencia/nucleo compile exec:java     # demo do orquestrador
 ./mvnw -q -pl 04-saga-de-transferencia/nucleo test
 
@@ -396,6 +700,7 @@ public class TransferenciaWorkflowImpl implements TransferenciaWorkflow {
 ./mvnw -Pframeworks -pl 04-saga-de-transferencia/app-temporal -am verify
 # demo contra o servidor do compose (UI em http://localhost:8233)
 docker compose up -d temporal
+./mvnw -q -Pframeworks -pl 04-saga-de-transferencia/app-temporal -am install -DskipTests
 ./mvnw -q -Pframeworks -pl 04-saga-de-transferencia/app-temporal exec:java</pre>
   </section>
 </main>

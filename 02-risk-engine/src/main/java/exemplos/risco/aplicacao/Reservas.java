@@ -1,3 +1,7 @@
+// Papel no exemplo: a reserva atômica de saldo, o "depois" do gasto duplo. O MotorDeRisco
+// chama reservarSeCouber quando todas as regras passaram; a rota HTTP de encerramento chama
+// encerrar (via MotorDeRisco.encerrarReserva) quando a API de pagamentos avisa que o
+// pagamento terminou. Os tipos Reserva vêm de dominio/Tipos.
 package exemplos.risco.aplicacao;
 
 import exemplos.risco.dominio.Tipos.Reserva;
@@ -26,10 +30,14 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class Reservas {
 
+    // "banco/conta" -> reservas abertas. A lista (ArrayList, não thread-safe) só é lida ou
+    // alterada dentro de compute/computeIfPresent, que dão exclusividade por chave.
     private final Map<String, List<Reserva>> porConta = new ConcurrentHashMap<>();
+    // id da reserva -> reserva, para achar a conta na hora de encerrar.
     private final Map<String, Reserva> porId = new ConcurrentHashMap<>();
     private final Clock relogio;
 
+    /** O relógio marca {@code criadaEm}, que um exercício usa para expirar reservas esquecidas. */
     public Reservas(Clock relogio) {
         this.relogio = relogio;
     }
@@ -39,7 +47,11 @@ public final class Reservas {
      * Checagem e reserva acontecem juntas, dentro do {@code compute}.
      */
     public Optional<Reserva> reservarSeCouber(String chaveDaConta, String idTransacao, long centavos, long saldoDoBanco) {
+        // Array de uma posição: a lambda não pode atribuir a uma variável local, então o
+        // resultado sai por dentro do array.
         Reserva[] criada = new Reserva[1];
+        // compute: enquanto esta função roda, nenhuma outra thread roda compute na mesma chave.
+        // Ler o comprometido, comparar e acrescentar a reserva viram um passo só.
         porConta.compute(chaveDaConta, (chave, abertas) -> {
             List<Reserva> lista = abertas == null ? new ArrayList<>() : abertas;
             long comprometido = lista.stream().mapToLong(Reserva::centavos).sum();
@@ -50,6 +62,8 @@ public final class Reservas {
             }
             return lista;
         });
+        // Fora do compute: por um instante a reserva já conta no saldo mas ainda não é achável
+        // pelo id. Não afeta a checagem de saldo, que só olha porConta.
         if (criada[0] != null) {
             porId.put(criada[0].id(), criada[0]);
         }
@@ -61,6 +75,9 @@ public final class Reservas {
      * ou quando falhou (o dinheiro volta a ficar disponível). Nos dois casos a reserva sai.
      */
     public boolean encerrar(String idReserva) {
+        // remove é atômico: se dois avisos de encerramento chegam juntos, só um recebe a
+        // reserva; o outro vê null e devolve false (vira 404, que a API de pagamentos trata
+        // como "já encerrada"). Encerrar duas vezes nunca devolve saldo duas vezes.
         Reserva r = porId.remove(idReserva);
         if (r == null) {
             return false;
@@ -72,6 +89,7 @@ public final class Reservas {
         return true;
     }
 
+    /** Quanto da conta já está prometido a reservas abertas, em centavos (0 se não há nenhuma). */
     public long comprometido(String chaveDaConta) {
         // Lê por dentro do computeIfPresent para não ver a lista no meio de uma alteração.
         long[] total = new long[1];

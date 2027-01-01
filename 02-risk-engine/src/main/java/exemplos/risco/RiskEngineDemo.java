@@ -1,3 +1,7 @@
+// Papel no exemplo: a demo, sem rede. Roda os cinco cenários da página (gasto duplo,
+// idempotência, frescor e orçamento, ingestão fora de ordem, modo sombra) montando as peças
+// em memória de adaptadores/EmMemoria. A saída é copiada para docs/02-risk-engine.html por
+// scripts/docs.py, então mudar um texto impresso aqui muda a página.
 package exemplos.risco;
 
 import exemplos.risco.adaptadores.EmMemoria;
@@ -29,8 +33,9 @@ import java.util.concurrent.Future;
  */
 public final class RiskEngineDemo {
 
-    static final Clock RELOGIO = Clock.systemUTC();
+    static final Clock RELOGIO = Clock.systemUTC(); // relógio real: o cenário 3 mede o tempo de verdade
 
+    /** Roda os cinco cenários em sequência; cada um monta suas peças do zero, sem estado compartilhado. */
     public static void main(String[] args) throws Exception {
         gastoDuplo();
         idempotencia();
@@ -40,9 +45,13 @@ public final class RiskEngineDemo {
     }
 
     // ------------------------------------------------------------------ 1
+    /**
+     * Cenário 1: as mesmas 50 transações simultâneas contra o ingênuo e contra a reserva
+     * atômica. A política {@code soSaldo} não tem regras, para que só o saldo decida.
+     */
     static void gastoDuplo() throws Exception {
         titulo("1. Gasto duplo: 50 transações de R$ 80,00 ao mesmo tempo numa conta com R$ 1.000,00");
-        for (boolean ingenuo : new boolean[]{true, false}) {
+        for (boolean ingenuo : new boolean[]{true, false}) { // primeira volta: antes; segunda: depois
             var armazem = new EmMemoria.Armazem();
             armazem.aceitar(snapshot("aurora", "ana-001", 100_000, Instant.now()));
             AvaliadorDeRisco avaliador = ingenuo ? new MotorIngenuo(armazem)
@@ -56,6 +65,11 @@ public final class RiskEngineDemo {
     }
 
     // ------------------------------------------------------------------ 2
+    /**
+     * Cenário 2: cinco pedidos simultâneos com o mesmo idTransacao. A conta tem R$ 100 e cada
+     * pedido é de R$ 60: sem idempotência, o primeiro reservaria e os outros seriam negados,
+     * dando decisões diferentes para a mesma transação.
+     */
     static void idempotencia() throws Exception {
         titulo("2. Idempotência: a API de pagamentos repete o mesmo pedido 5 vezes (timeouts)");
         var armazem = new EmMemoria.Armazem();
@@ -68,6 +82,11 @@ public final class RiskEngineDemo {
     }
 
     // ------------------------------------------------------------------ 3
+    /**
+     * Cenário 3: o saldo guardado é de R$ 500 e o "de verdade" (o que o leitor falso devolve)
+     * é de R$ 450. Se a decisão mostra R$ 450, releu; se mostra R$ 500, usou o guardado.
+     * Cada caso é {descrição, idade do guardado, latência do conector, há saldo guardado?}.
+     */
     static void frescorEOrcamento() {
         titulo("3. Frescor do dado e orçamento de leitura (300 ms)");
         var casos = List.of(
@@ -91,6 +110,7 @@ public final class RiskEngineDemo {
     }
 
     // ------------------------------------------------------------------ 4
+    /** Cenário 4: a leitura das 10:00:03 chega depois da das 10:00:05 e precisa ser descartada. */
     static void foraDeOrdem() {
         titulo("4. Ingestão fora de ordem: a leitura das 10:00:05 chega antes da das 10:00:03");
         var armazem = new EmMemoria.Armazem();
@@ -102,6 +122,11 @@ public final class RiskEngineDemo {
     }
 
     // ------------------------------------------------------------------ 5
+    /**
+     * Cenário 5: a v1 (limite R$ 5.000) decide de verdade e a v2 (limite R$ 3.000) roda em
+     * sombra. Os três valores acima de R$ 3.000 aparecem como divergências; a decisão
+     * devolvida continua sendo a da v1.
+     */
     static void modoSombra() {
         titulo("5. Modo sombra: a política v2 (limite de R$ 3.000) decide junto com a v1 (R$ 5.000), sem efeito");
         var armazem = new EmMemoria.Armazem();
@@ -123,36 +148,43 @@ public final class RiskEngineDemo {
 
     // ------------------------------------------------------------------ apoio
 
+    /** Um MotorDeRisco sem desafiante, com reservas novas. */
     static MotorDeRisco motor(Politica p, EmMemoria.Armazem a, EmMemoria.LeitorFalso l, EmMemoria.AuditoriaEmMemoria au) {
         return new MotorDeRisco(p, null, a, l, new Reservas(RELOGIO), au, RELOGIO);
     }
 
+    /** Política sem regras: só a reserva de saldo decide (isola o efeito do cenário). */
     static Politica soSaldo() {
         return new Politica("so-saldo", List.of(), ModoDeFalha.FECHADA, Duration.ofMinutes(2), Duration.ofMillis(300));
     }
 
+    /** Um snapshot com id de evento derivado da data de leitura. */
     static SnapshotDeSaldo snapshot(String banco, String conta, long centavos, Instant lidoEm) {
         return new SnapshotDeSaldo("evt-" + lidoEm.toEpochMilli(), banco, conta, centavos, lidoEm);
     }
 
+    /** Cria o i-ésimo pedido de uma rajada. */
     interface Fabrica {
         PedidoDeDecisao criar(int i);
     }
 
     /** Dispara n decisões em paralelo, uma virtual thread por decisão. */
     static List<Decisao> emParalelo(int n, Fabrica f, AvaliadorDeRisco a) throws Exception {
+        // try-with-resources num ExecutorService (Java 19+): o close() espera todas as tarefas terminarem.
         try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
             List<Callable<Decisao>> tarefas = new ArrayList<>();
             for (int i = 0; i < n; i++) {
-                int k = i;
+                int k = i; // cópia "efetivamente final" de i, para a lambda poder usar
                 tarefas.add(() -> a.decidir(f.criar(k)));
             }
             List<Decisao> out = new ArrayList<>();
+            // invokeAll dispara todas de uma vez e espera; a ordem do resultado é a das tarefas.
             for (Future<Decisao> fu : executor.invokeAll(tarefas)) out.add(fu.get());
             return out;
         }
     }
 
+    /** Linha em branco e título do cenário. */
     static void titulo(String t) {
         System.out.println();
         System.out.println(t);

@@ -15,6 +15,9 @@ import (
 // Testes de contrato contra o simulador: garantem que cada adaptador entende o formato
 // e o jeito de falhar do seu banco.
 
+// subir inicia o simulador (00-bancos-simulados) num servidor HTTP de teste, com o caos
+// pedido, e devolve o simulador (para inspecionar os pagamentos) e a URL. t.Cleanup desliga
+// o servidor quando o teste acaba; t.Helper faz os erros apontarem para a linha do teste.
 func subir(t *testing.T, caos map[string]simulador.Caos) (*simulador.Servidor, string) {
 	t.Helper()
 	sim := simulador.Novo(simulador.Config{Caos: caos})
@@ -23,6 +26,8 @@ func subir(t *testing.T, caos map[string]simulador.Caos) (*simulador.Servidor, s
 	return sim, srv.URL
 }
 
+// Garantia: do Borealis, o adaptador usa o saldo "available", e não o primeiro da lista
+// ("booked"). Como prova: a conta ana-101 tem disponível R$ 500,00 no simulador.
 func TestBorealisUsaSaldoDisponivelENaoOContabil(t *testing.T) {
 	_, url := subir(t, nil)
 	s, err := NovoBorealis(url, http.DefaultClient).LerSaldo(context.Background(), "ana-101")
@@ -31,6 +36,9 @@ func TestBorealisUsaSaldoDisponivelENaoOContabil(t *testing.T) {
 	}
 }
 
+// Garantia: o adaptador do Cerrado lê o código do corpo, e não o HTTP 200. Como prova: a
+// vírgula decimal vira centavos certos, e conta inexistente (HTTP 200, código de erro) vira
+// falha definitiva em vez de sucesso.
 func TestCerradoTraduzCodigosDoCorpo(t *testing.T) {
 	_, url := subir(t, nil)
 	c := NovoCerrado(url, http.DefaultClient)
@@ -44,6 +52,8 @@ func TestCerradoTraduzCodigosDoCorpo(t *testing.T) {
 	}
 }
 
+// Garantia: "sistema indisponível" (código 99) é transitório, portanto repetível. Como prova:
+// com 100% de erro no simulador, a falha sai com Tipo Transitoria.
 func TestCerradoIndisponivelETransitorio(t *testing.T) {
 	_, url := subir(t, map[string]simulador.Caos{simulador.Cerrado: {TaxaErro: 1}})
 	_, err := NovoCerrado(url, http.DefaultClient).LerSaldo(context.Background(), "eva-202")
@@ -52,6 +62,9 @@ func TestCerradoIndisponivelETransitorio(t *testing.T) {
 	}
 }
 
+// Garantia: repetir um pagamento no Cerrado com o mesmo NSU não paga duas vezes e não é
+// erro. Como prova: dois Pagar com a mesma referência, os dois sem erro, e o simulador com
+// um único pagamento registrado.
 func TestCerradoNSUDuplicadoContaComoSucesso(t *testing.T) {
 	sim, url := subir(t, nil)
 	c := NovoCerrado(url, http.DefaultClient)
@@ -66,6 +79,8 @@ func TestCerradoNSUDuplicadoContaComoSucesso(t *testing.T) {
 	}
 }
 
+// Garantia: um POST que saiu e não teve resposta é classificado como ambíguo. Como prova: o
+// simulador executa e nunca responde; o prazo de 200 ms acaba e a falha sai como Ambigua.
 func TestPostSemRespostaEAmbiguo(t *testing.T) {
 	_, url := subir(t, map[string]simulador.Caos{simulador.Borealis: {TaxaRespostaPerdida: 1}})
 	ctx, cancelar := context.WithTimeout(context.Background(), 200*time.Millisecond)
@@ -76,6 +91,8 @@ func TestPostSemRespostaEAmbiguo(t *testing.T) {
 	}
 }
 
+// Garantia: um 429 traz o Retry-After do banco para dentro da Falha. Como prova: com limite
+// de 1/s, a segunda leitura seguida toma 429 e a Falha vem com RetryAfter de 1 s.
 func TestLimiteDaAuroraTrazRetryAfter(t *testing.T) {
 	_, url := subir(t, map[string]simulador.Caos{simulador.Aurora: {LimitePorSegundo: 1}})
 	a := NovoAurora(url, http.DefaultClient)

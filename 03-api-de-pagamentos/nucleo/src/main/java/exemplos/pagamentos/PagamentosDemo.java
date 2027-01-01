@@ -1,3 +1,6 @@
+// Papel no exemplo: a demo do núcleo. Roda os sete cenários da página (antes e depois) com os
+// adaptadores em memória de EmMemoria.java, sem rede nem Docker. A saída fica gravada em
+// docs/saidas/ e aparece na página docs/03-api-de-pagamentos.html.
 package exemplos.pagamentos;
 
 import exemplos.pagamentos.adaptadores.EmMemoria;
@@ -30,8 +33,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class PagamentosDemo {
 
     static final Clock RELOGIO = Clock.systemUTC();
+    // A Ana paga R$ 120,00 (12_000 centavos; o "_" é só separador visual) à loja do bairro.
     static final PedidoDePagamento PEDIDO = new PedidoDePagamento("aurora", "ana-001", 12_000, "loja-do-bairro");
 
+    /** Roda os cenários em ordem. {@code throws Exception}: o cenário 3 espera threads. */
     public static void main(String[] args) throws Exception {
         retryDoCliente();
         mesmaChaveOutroCorpo();
@@ -42,6 +47,7 @@ public final class PagamentosDemo {
         resultadoDoBanco();
     }
 
+    /** Cenário 1: o mesmo pedido três vezes, sem e com Idempotency-Key. */
     static void retryDoCliente() {
         titulo("1. O app do cliente repete o POST 3 vezes (timeout no 4G)");
         var db = new EmMemoria(RELOGIO);
@@ -57,6 +63,7 @@ public final class PagamentosDemo {
                 respostas.stream().distinct().count() == 1 ? "sim" : "não", respostas.getFirst().pagamentoId());
     }
 
+    /** Cenário 2: a chave já usada, agora com outro valor e destino. Tem que ser 422, não a resposta antiga. */
     static void mesmaChaveOutroCorpo() {
         titulo("2. A mesma chave reaproveitada com outro valor");
         var db = new EmMemoria(RELOGIO);
@@ -66,6 +73,7 @@ public final class PagamentosDemo {
         System.out.printf("  HTTP %d: %s%n", r.status(), r.detalhe());
     }
 
+    /** Cenário 3: dez threads com a mesma chave ao mesmo tempo. Só uma pode ganhar a chave. */
     static void chaveConcorrente() throws Exception {
         titulo("3. Dez requisições simultâneas com a mesma chave (o usuário clicou várias vezes)");
         var db = new EmMemoria(RELOGIO);
@@ -75,6 +83,8 @@ public final class PagamentosDemo {
         List<Callable<Resposta>> tarefas = new ArrayList<>();
         for (int i = 0; i < 10; i++) tarefas.add(() -> criar.executar("chave-clique", PEDIDO));
         Map<Integer, Integer> porStatus = new TreeMap<>();
+        // Virtual threads: threads leves do Java 21+, uma por tarefa. O try-with-resources espera
+        // todas terminarem ao fechar o executor; invokeAll dispara as dez juntas.
         try (var ex = Executors.newVirtualThreadPerTaskExecutor()) {
             for (Future<Resposta> f : ex.invokeAll(tarefas)) porStatus.merge(f.get().status(), 1, Integer::sum);
         }
@@ -82,6 +92,7 @@ public final class PagamentosDemo {
         System.out.println("  (409 = \"ainda em processamento, tente de novo\"; as repetições depois do fim recebem o 201 original)");
     }
 
+    /** Cenário 4: o processo morre logo depois do INSERT. Escrita dupla perde o evento; outbox não. */
     static void escritaDupla() {
         titulo("4. O processo cai logo depois de gravar o pagamento");
         var db = new EmMemoria(RELOGIO);
@@ -101,6 +112,7 @@ public final class PagamentosDemo {
                 publicados, broker2.recebidos.getFirst().tipo());
     }
 
+    /** Cenário 5: o broker está fora do ar. A API não depende dele para responder; o relay espera. */
     static void brokerForaDoAr() {
         titulo("5. O broker está fora do ar quando o pagamento é criado");
         var db = new EmMemoria(RELOGIO);
@@ -115,10 +127,14 @@ public final class PagamentosDemo {
                 r.status(), tentativa1, tentativa2);
     }
 
+    /**
+     * Cenário 6: a gravação na outbox falha depois do INSERT do pagamento, dentro da transação.
+     * O rollback desfaz o INSERT e a chave é liberada, então a repetição funciona.
+     */
     static void quedaDentroDaTransacao() {
         titulo("6. Falha no meio da transação (depois do INSERT, antes do commit)");
         var db = new EmMemoria(RELOGIO);
-        var falharUmaVez = new AtomicBoolean(true);
+        var falharUmaVez = new AtomicBoolean(true); // getAndSet(false): falha na primeira chamada e nunca mais
         Outbox outboxQueFalha = new Outbox() {
             public void guardar(Evento e) {
                 if (falharUmaVez.getAndSet(false)) throw new IllegalStateException("disco cheio");
@@ -137,6 +153,8 @@ public final class PagamentosDemo {
     }
 
     // <regiao demo-resultado>
+    // Cenário 7: o aviso do banco chega pelo receptor (06). Mostra o antes (reserva aberta), o
+    // aviso aplicado, repetido, contraditório e a Risk Engine fora do ar no encerramento.
     static void resultadoDoBanco() {
         titulo("7. O banco avisa como o pagamento terminou (webhook, exemplo 06)");
         var db = new EmMemoria(RELOGIO);
@@ -170,14 +188,17 @@ public final class PagamentosDemo {
     }
     // </regiao demo-resultado>
 
+    /** Quantos eventos de um tipo há na outbox (publicados ou não). */
     static long contar(EmMemoria db, String tipo) {
         return db.eventosNaOutbox().stream().filter(e -> e.tipo().equals(tipo)).count();
     }
 
+    /** Monta o CriarPagamento com as portas em memória: é o papel da Composicao no app-spring. */
     static CriarPagamento caso(EmMemoria db, EmMemoria.RiscoFalso risco) {
         return new CriarPagamento(db.idempotencia, db.repositorio, db.outboxPorta, db, risco, RELOGIO);
     }
 
+    /** Linha em branco e o título do cenário. */
     static void titulo(String t) {
         System.out.println();
         System.out.println(t);

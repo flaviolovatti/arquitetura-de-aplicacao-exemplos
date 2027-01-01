@@ -1,3 +1,6 @@
+// Papel no exemplo: o "antes", de propósito errado. Implementa a mesma porta AvaliadorDeRisco
+// que o MotorDeRisco, para que a demo (RiskEngineDemo, cenário 1) dispare as mesmas 50
+// transações contra os dois e mostre a diferença. Não é usado pela API HTTP.
 package exemplos.risco.aplicacao;
 
 import exemplos.risco.aplicacao.Portas.ArmazemDeSaldos;
@@ -22,14 +25,22 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class MotorIngenuo implements AvaliadorDeRisco {
 
     private final ArmazemDeSaldos armazem;
+    // "banco/conta" -> total já aprovado. Cada get e cada put são seguros sozinhos; a sequência não.
     private final Map<String, Long> comprometido = new ConcurrentHashMap<>();
 
+    /** Só precisa do armazém: não relê saldo, não audita, não tem política. */
     public MotorIngenuo(ArmazemDeSaldos armazem) {
         this.armazem = armazem;
     }
 
+    /**
+     * Lê, checa e grava em três passos soltos. Entre o passo 1 e o 3, outra thread pode fazer
+     * o mesmo passo 1 e ler o mesmo valor: as duas aprovam, e a segunda gravação apaga a
+     * primeira ("lost update"). Com 50 threads, quase todas passam.
+     */
     @Override
     public Decisao decidir(PedidoDeDecisao p) {
+        // var: o compilador deduz o tipo (aqui, Optional<SnapshotDeSaldo>).
         var saldo = armazem.ultimo(p.banco(), p.conta());
         if (saldo.isEmpty()) {
             return new Decisao.Negada(p.idTransacao(), List.of(new Motivo("NEGADO", "")));

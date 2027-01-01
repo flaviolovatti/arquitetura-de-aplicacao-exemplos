@@ -3,12 +3,28 @@ package exemplos.saga;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Tipos da transferência: o pedido, o estado persistido da saga e o resultado. */
+/**
+ * Tipos da transferência: o pedido, o estado persistido da saga e o resultado.
+ *
+ * <p>O {@link Orquestrador} lê e grava o {@link Estado}; o {@code Pedido} também é a entrada do
+ * workflow no app-temporal (o Temporal o serializa em JSON para guardar no histórico).
+ */
 public final class Transferencia {
     private Transferencia() {}
 
+    /**
+     * O que a Ana pediu: de qual conta, para qual conta, quanto (em centavos, para não ter erro
+     * de arredondamento de ponto flutuante). O {@code id} é a identidade da saga e a base de todas
+     * as chaves de idempotência dos passos. record: imutável, com getters {@code id()},
+     * {@code centavos()}... gerados pelo compilador.
+     */
     public record Pedido(String id, String bancoOrigem, String contaOrigem, String bancoDestino, String contaDestino, long centavos) {}
 
+    /**
+     * Onde a saga está. EM_ANDAMENTO e COMPENSANDO são intermediários (a saga será retomada);
+     * CONCLUIDA, COMPENSADA e FALHOU são finais. FALHOU quer dizer que nem desfazer deu certo e
+     * alguém precisa olhar.
+     */
     public enum Status { EM_ANDAMENTO, COMPENSANDO, CONCLUIDA, COMPENSADA, FALHOU }
 
     // <regiao estado-da-saga>
@@ -22,12 +38,13 @@ public final class Transferencia {
         public final Pedido pedido;
         public Status status = Status.EM_ANDAMENTO;
         public int proximoPasso;               // índice do próximo passo a executar
-        public String idReserva;
-        public String idDebito;
+        public String idReserva;               // preenchido = reserva aberta (a compensação libera)
+        public String idDebito;                // preenchido = débito feito e não estornado
         public String idCredito;
         public String motivoDaFalha;
         public final List<String> historico = new ArrayList<>();
 
+        /** Estado inicial de uma saga nova: em andamento, no passo 0 (reservar). */
         public Estado(Pedido pedido) {
             this.pedido = pedido;
         }
@@ -37,6 +54,7 @@ public final class Transferencia {
             return pedido.id() + ":" + passo;
         }
 
+        /** Cópia independente (inclusive do histórico), para o repositório não compartilhar objetos. */
         public Estado copia() {
             Estado e = new Estado(pedido);
             e.status = status;

@@ -1,3 +1,7 @@
+// Papel no exemplo: o caso de uso central, a versão "depois". Recebe um PedidoDeDecisao (da
+// API HTTP, da demo ou dos testes, pela porta AvaliadorDeRisco), busca o saldo pelas portas
+// ArmazemDeSaldos e LeitorDeSaldo, aplica as regras da Politica (dominio/), reserva o saldo em
+// Reservas e registra tudo na Auditoria. É o único lugar que conhece a ordem dos passos.
 package exemplos.risco.aplicacao;
 
 import exemplos.risco.aplicacao.Portas.ArmazemDeSaldos;
@@ -36,19 +40,32 @@ import java.util.concurrent.ConcurrentHashMap;
  *   <li>se tudo passou, reserva o saldo de forma atômica (é aqui que o gasto duplo morre);</li>
  *   <li>avalia a política desafiante em modo sombra (shadow), sem efeito, e audita tudo.</li>
  * </ol>
+ *
+ * <p>Thread safety: {@code decidir} é chamado ao mesmo tempo por muitas virtual threads (uma
+ * por requisição HTTP). Todo estado mutável fica em {@code ConcurrentHashMap} e é alterado só
+ * dentro de {@code compute}/{@code putIfAbsent}, que são atômicos por chave.
  */
 public final class MotorDeRisco implements AvaliadorDeRisco {
 
     private final Politica politica;
-    private final Politica desafiante; // pode ser null
+    private final Politica desafiante; // pode ser null (sem modo sombra)
     private final ArmazemDeSaldos armazem;
     private final LeitorDeSaldo leitor;
     private final Reservas reservas;
     private final Auditoria auditoria;
     private final Clock relogio;
+    // idTransacao -> decisão (ou a promessa dela, enquanto é calculada). CompletableFuture é um
+    // valor que ficará pronto depois: quem chama join() espera até alguém chamar complete().
+    // Nunca é limpo: em produção isto seria uma tabela com prazo de retenção (ver Limites na página).
     private final Map<String, CompletableFuture<Decisao>> decididas = new ConcurrentHashMap<>();
+    // "banco/conta" -> instantes das tentativas recentes, para a regra de velocidade.
     private final Map<String, Deque<Instant>> tentativasPorConta = new ConcurrentHashMap<>();
 
+    /**
+     * Recebe todas as dependências prontas (injeção pelo construtor): quem monta é o
+     * RiskEngineApp, a demo ou o teste. O {@code Clock} também vem de fora para que os testes
+     * controlem o tempo sem {@code Thread.sleep}.
+     */
     public MotorDeRisco(Politica politica, Politica desafiante, ArmazemDeSaldos armazem, LeitorDeSaldo leitor,
                         Reservas reservas, Auditoria auditoria, Clock relogio) {
         this.politica = politica;
@@ -67,9 +84,10 @@ public final class MotorDeRisco implements AvaliadorDeRisco {
         // chamadas simultâneas com o mesmo id esperam o mesmo futuro. Nenhuma reserva em dobro,
         // mesmo se a API de pagamentos repetir a chamada por timeout.
         CompletableFuture<Decisao> meu = new CompletableFuture<>();
+        // putIfAbsent é atômico: de N chamadas simultâneas, exatamente uma vê null e calcula.
         CompletableFuture<Decisao> existente = decididas.putIfAbsent(pedido.idTransacao(), meu);
         if (existente != null) {
-            return existente.join();
+            return existente.join(); // espera a primeira terminar (ou devolve na hora, se já terminou)
         }
         try {
             Decisao d = calcular(pedido);
@@ -83,14 +101,23 @@ public final class MotorDeRisco implements AvaliadorDeRisco {
     }
     // </regiao idempotencia-da-decisao>
 
+    /**
+     * O cálculo de fato, sem idempotência (quem garante que roda uma vez por transação é o
+     * {@code decidir}). A ordem importa: saldo, contagem de velocidade, sombra, principal,
+     * auditoria.
+     */
     private Decisao calcular(PedidoDeDecisao pedido) {
         long inicio = System.nanoTime();
         Instant agora = relogio.instant();
         Optional<SnapshotDeSaldo> snapshot = snapshotConfiavel(pedido, agora);
+        // Conta e registra esta tentativa antes das regras: tentativas negadas também contam,
+        // que é justamente o que pega um robô testando valores.
         int naJanela = contarTentativas(pedido.chaveDaConta(), agora);
 
         // A sombra é avaliada ANTES da principal, para não enxergar a reserva que a principal
-        // está prestes a criar para esta mesma transação.
+        // está prestes a criar para esta mesma transação. Ela usa o mesmo snapshot e a mesma
+        // contagem da principal: compara só as regras e o modo de falha, não a idade para reler.
+        // Optional.map aplica a função se houver snapshot; orElseGet diz o que fazer se não houver.
         Decisao sombra = desafiante == null ? null : snapshot
                 .map(s -> avaliar(desafiante, pedido, s, agora, naJanela, false))
                 .orElseGet(() -> semDado(desafiante, pedido));
@@ -98,6 +125,9 @@ public final class MotorDeRisco implements AvaliadorDeRisco {
                 .map(s -> avaliar(politica, pedido, s, agora, naJanela, true))
                 .orElseGet(() -> semDado(politica, pedido));
 
+        // Audita depois de decidir e antes de responder. Com armazenamento durável, reserva e
+        // registro iriam na mesma transação: senão, uma queda entre os dois deixa uma reserva
+        // sem auditoria.
         auditoria.registrar(new RegistroDeDecisao(pedido, decisao, politica.versao(), agora,
                 snapshot.map(SnapshotDeSaldo::lidoEm).orElse(null),
                 snapshot.map(SnapshotDeSaldo::disponivelCentavos).orElse(0L),
@@ -114,16 +144,24 @@ public final class MotorDeRisco implements AvaliadorDeRisco {
      */
     private Optional<SnapshotDeSaldo> snapshotConfiavel(PedidoDeDecisao p, Instant agora) {
         Optional<SnapshotDeSaldo> guardado = armazem.ultimo(p.banco(), p.conta());
+        // Sem snapshot nenhum, orElse(true): "não ter" conta como "velho" e também dispara a leitura.
         boolean velho = guardado.map(s -> Duration.between(s.lidoEm(), agora).compareTo(politica.idadeParaReler()) > 0).orElse(true);
         if (!velho) {
             return guardado;
         }
         Optional<SnapshotDeSaldo> novo = leitor.lerAgora(p.banco(), p.conta(), politica.orcamentoDeLeitura());
-        novo.ifPresent(armazem::aceitar);
-        return novo.isPresent() ? novo : guardado;
+        novo.ifPresent(armazem::aceitar); // a leitura nova também atualiza o armazém, para os próximos pedidos
+        return novo.isPresent() ? novo : guardado; // leitura falhou: fica o velho (a regra DadoFresco julga se ainda serve)
     }
     // </regiao frescor>
 
+    /**
+     * Roda todas as regras da política e junta os resultados: qualquer reprovação nega; senão,
+     * qualquer dúvida manda para revisão; senão, a última palavra é do saldo. Todas rodam (não
+     * para na primeira) para que a decisão traga todos os motivos de uma vez.
+     *
+     * @param comEfeito {@code false} na sombra: calcula sem reservar nada
+     */
     private Decisao avaliar(Politica pol, PedidoDeDecisao pedido, SnapshotDeSaldo snapshot, Instant agora,
                             int naJanela, boolean comEfeito) {
         var ctx = new Regra.Contexto(pedido, snapshot, agora, naJanela);
@@ -148,6 +186,8 @@ public final class MotorDeRisco implements AvaliadorDeRisco {
 
     // <regiao checar-saldo>
     private Decisao checarSaldo(PedidoDeDecisao pedido, SnapshotDeSaldo snapshot, boolean comEfeito) {
+        // Este "comprometido" serve só para a sombra e para o texto do motivo. A checagem que
+        // vale é a de dentro de reservarSeCouber, atômica com a reserva.
         long comprometido = reservas.comprometido(pedido.chaveDaConta());
         if (!comEfeito) {
             // Modo sombra: só calcula, não reserva nada.
@@ -155,6 +195,8 @@ public final class MotorDeRisco implements AvaliadorDeRisco {
                     ? new Decisao.Aprovada(pedido.idTransacao(), null, List.of())
                     : new Decisao.Negada(pedido.idTransacao(), List.of(new Motivo("SALDO_INSUFICIENTE", "sombra")));
         }
+        // .<Decisao>map: diz ao compilador que o Optional resultante é de Decisao (e não de
+        // Aprovada), para que o orElseGet possa devolver uma Negada.
         return reservas.reservarSeCouber(pedido.chaveDaConta(), pedido.idTransacao(), pedido.valorCentavos(), snapshot.disponivelCentavos())
                 .<Decisao>map(r -> new Decisao.Aprovada(pedido.idTransacao(), r.id(), List.of(Motivo.de("SALDO_OK",
                         "disponível %s, já comprometido %s", Tipos.reais(snapshot.disponivelCentavos()), Tipos.reais(comprometido)))))
@@ -164,8 +206,13 @@ public final class MotorDeRisco implements AvaliadorDeRisco {
     }
     // </regiao checar-saldo>
 
+    /**
+     * Sem nenhum saldo em que se apoiar, a política decide pelo modo de falha. Note que ABERTA
+     * aprova sem reserva: não há saldo conhecido para descontar, e o risco é aceito de olhos abertos.
+     */
     private Decisao semDado(Politica pol, PedidoDeDecisao pedido) {
         var motivo = new Motivo("SEM_DADO", "nenhum saldo confiável e a leitura no banco não respondeu a tempo");
+        // switch sobre enum como expressão: sem default, o compilador exige os três valores.
         return switch (pol.semDadoConfiavel()) {
             case FECHADA -> new Decisao.Negada(pedido.idTransacao(), List.of(motivo));
             case ABERTA -> new Decisao.Aprovada(pedido.idTransacao(), null, List.of(motivo));
@@ -173,12 +220,20 @@ public final class MotorDeRisco implements AvaliadorDeRisco {
         };
     }
 
-    /** Conta as tentativas da conta na janela da regra de velocidade (e registra esta). */
+    /**
+     * Conta as tentativas da conta na janela da regra de velocidade (e registra esta). Janela
+     * deslizante: antes de contar, tira da fila os instantes mais velhos que a janela. Devolve
+     * quantas havia ANTES desta. Se a política não tem regra de velocidade, usa 1 min só para
+     * manter a fila pequena.
+     */
     private int contarTentativas(String conta, Instant agora) {
         Duration janela = politica.regras().stream()
                 .filter(r -> r instanceof Regra.Velocidade).map(r -> ((Regra.Velocidade) r).janela())
                 .findFirst().orElse(Duration.ofMinutes(1));
+        // Array de uma posição: uma lambda só pode usar variáveis locais "efetivamente finais",
+        // então o resultado sai por dentro do array.
         int[] antes = new int[1];
+        // Dentro do compute, a fila da conta só é tocada por uma thread por vez (ArrayDeque não é thread-safe).
         tentativasPorConta.compute(conta, (k, fila) -> {
             Deque<Instant> f = fila == null ? new ArrayDeque<>() : fila;
             while (!f.isEmpty() && f.peekFirst().isBefore(agora.minus(janela))) f.pollFirst();
@@ -189,7 +244,11 @@ public final class MotorDeRisco implements AvaliadorDeRisco {
         return antes[0];
     }
 
-    /** Encerra a reserva de uma transação aprovada (liquidou ou falhou). */
+    /**
+     * Encerra a reserva de uma transação aprovada (liquidou ou falhou). Chamado pela rota
+     * {@code POST /v1/reservas/{id}/encerrar}, que a API de pagamentos usa depois de gravar o
+     * resultado do banco. {@code false} quando a reserva não existe (ou já foi encerrada).
+     */
     public boolean encerrarReserva(String idReserva) {
         return reservas.encerrar(idReserva);
     }

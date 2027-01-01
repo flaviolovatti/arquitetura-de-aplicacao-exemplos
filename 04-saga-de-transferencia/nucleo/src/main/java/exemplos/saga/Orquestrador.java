@@ -26,6 +26,11 @@ import java.util.concurrent.ConcurrentHashMap;
  *   <li><b>repetíveis</b>: depois do pivô, só podem ir para a frente, com retry até dar (ledger).</li>
  * </ul>
  *
+ * <p>Como se liga aos outros arquivos: recebe as {@link Portas} (implementadas por
+ * {@link Falsos} na demo e nos testes), grava um {@link Transferencia.Estado} no
+ * {@link RepositorioDeSagas} depois de cada passo e é exercitado por {@link SagaDemo} e
+ * {@code OrquestradorTest}. {@link SagaIngenua} é a versão "antes", sem nada disso.
+ *
  * <p>Este orquestrador é propositalmente pequeno. Ele mostra o que um motor de execução durável
  * (Temporal, no módulo app-temporal) faz por você: persistir o estado, retomar depois de uma
  * queda, repetir com backoff, controlar prazos. Escrever isso à mão para uma saga é didático;
@@ -33,33 +38,56 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class Orquestrador {
 
-    /** Onde o estado das sagas fica gravado. Em produção, uma tabela. */
+    /**
+     * Onde o estado das sagas fica gravado. Em produção, uma tabela. Guarda e devolve
+     * <em>cópias</em>: assim o que está "no banco" só muda quando alguém chama {@link #salvar},
+     * como num banco de dados de verdade. Se guardasse a própria referência, uma alteração em
+     * memória feita pouco antes da queda apareceria "gravada" sem ter sido, e a demo da queda
+     * não provaria nada.
+     */
     public static final class RepositorioDeSagas {
         private final Map<String, Estado> sagas = new ConcurrentHashMap<>();
 
+        /** Grava (ou sobrescreve) o estado da saga, pela id do pedido. */
         public void salvar(Estado e) {
             sagas.put(e.pedido.id(), e.copia());
         }
 
+        /** Lê o último estado gravado da saga, se existir. */
         public Optional<Estado> buscar(String id) {
             return Optional.ofNullable(sagas.get(id)).map(Estado::copia);
         }
 
+        /**
+         * Sagas que não chegaram a um estado final. É o que um serviço lê ao subir, para retomar
+         * o que ficou pela metade quando a instância anterior morreu.
+         */
         public List<Estado> inacabadas() {
             return sagas.values().stream().filter(e -> e.status == Status.EM_ANDAMENTO || e.status == Status.COMPENSANDO)
                     .map(Estado::copia).toList();
         }
     }
 
-    /** Simula o processo morrendo (kill -9): não é uma exceção que o código trata. */
+    /**
+     * Simula o processo morrendo (kill -9): não é uma exceção que o código trata. Estende
+     * {@code Error}, e não {@code RuntimeException}, justamente para passar por cima dos
+     * {@code catch (RuntimeException ...)} do caminho, como uma morte de verdade passaria.
+     */
     public static final class QuedaDoProcesso extends Error {
-        private static final long serialVersionUID = 1L;
+        private static final long serialVersionUID = 1L; // exigido pelo -Xlint:all, pois Error é Serializable
     }
 
+    /** A natureza de um passo decide o que fazer quando ele falha (veja o comentário da classe). */
     enum Natureza { COMPENSAVEL, PIVO, REPETIVEL }
 
+    /** record: classe imutável com construtor, getters ({@code nome()}), equals e hashCode gerados. */
     record Passo(String nome, Natureza natureza) {}
 
+    /**
+     * A ordem da saga. A ordem é a decisão de projeto mais importante: tudo o que pode ser recusado
+     * por regra de negócio (saldo, conta de destino) vem antes do pivô; depois dele, só passos
+     * que falham por indisponibilidade e podem ser repetidos até dar.
+     */
     static final List<Passo> PASSOS = List.of(
             new Passo("reservar", Natureza.COMPENSAVEL),
             new Passo("debitar", Natureza.COMPENSAVEL),
@@ -72,10 +100,14 @@ public final class Orquestrador {
     private final Bancos bancos;
     private final Ledger ledger;
     private final RepositorioDeSagas repositorio;
-    private final int tentativas;
-    /** Para a demo: índice do passo depois do qual o processo "cai" antes de gravar o estado (-1 = nunca). */
+    private final int tentativas; // tentativas por passo antes de desistir (as repetíveis ganham o dobro)
+    /**
+     * Para a demo: índice do passo depois do qual o processo "cai" antes de gravar o estado (-1 = nunca).
+     * volatile: garante que a escrita feita por uma thread é vista pelas outras.
+     */
     public volatile int cairDepoisDoPasso = -1;
 
+    /** Monta o orquestrador com as portas, o repositório e o número de tentativas por passo. */
     public Orquestrador(Risco risco, Bancos bancos, Ledger ledger, RepositorioDeSagas repositorio, int tentativas) {
         this.risco = risco;
         this.bancos = bancos;
@@ -84,6 +116,10 @@ public final class Orquestrador {
         this.tentativas = tentativas;
     }
 
+    /**
+     * Começa uma saga nova. O estado inicial é gravado ANTES do primeiro passo: se o processo cair
+     * durante a reserva, a saga já existe no repositório e será encontrada na retomada.
+     */
     public Estado iniciar(Pedido pedido) {
         Estado e = new Estado(pedido);
         repositorio.salvar(e);
@@ -95,19 +131,25 @@ public final class Orquestrador {
         return conduzir(repositorio.buscar(id).orElseThrow());
     }
 
+    /**
+     * O laço central: executa o próximo passo, grava, repete. Serve tanto para uma saga nova
+     * quanto para uma retomada, porque tudo o que ele precisa saber está no {@code Estado}.
+     */
     // <regiao conduzir>
     private Estado conduzir(Estado e) {
         while (e.status == Status.EM_ANDAMENTO && e.proximoPasso < PASSOS.size()) {
             Passo passo = PASSOS.get(e.proximoPasso);
             try {
                 executarComRetry(passo, e);
-            } catch (FalhaDefinitiva | FalhaTransitoria falha) {
+            } catch (FalhaDefinitiva | FalhaTransitoria falha) { // multi-catch: um bloco para os dois tipos
                 if (passo.natureza() == Natureza.REPETIVEL) {
                     // Depois do pivô não se desfaz nada: fica em andamento para ser retomada.
                     e.historico.add("passo %s ainda falhando (%s); será retomado".formatted(passo.nome(), falha.getMessage()));
                     repositorio.salvar(e);
                     return e;
                 }
+                // Antes do pivô (ou no pivô): desistir e desfazer. Grava COMPENSANDO antes de
+                // compensar, para que uma queda durante a compensação seja retomada compensando.
                 e.motivoDaFalha = passo.nome() + ": " + falha.getMessage();
                 e.status = Status.COMPENSANDO;
                 e.historico.add("falhou em " + passo.nome() + " -> compensando");
@@ -132,8 +174,15 @@ public final class Orquestrador {
     }
     // </regiao conduzir>
 
+    /**
+     * Tenta o passo algumas vezes, com backoff exponencial, enquanto a falha for transitória.
+     * Uma {@code FalhaDefinitiva} não é capturada aqui: sobe na primeira vez, porque repetir
+     * "saldo insuficiente" só gastaria tempo.
+     */
     private void executarComRetry(Passo passo, Estado e) {
         FalhaTransitoria ultima = null;
+        // Passos depois do pivô não têm a opção de desistir, então ganham mais tentativas antes
+        // de a saga ser deixada EM_ANDAMENTO para uma retomada futura.
         int limite = passo.natureza() == Natureza.REPETIVEL ? tentativas * 2 : tentativas;
         for (int i = 0; i < limite; i++) {
             try {
@@ -141,19 +190,27 @@ public final class Orquestrador {
                 return;
             } catch (FalhaTransitoria t) {
                 ultima = t;
-                dormir(5L << i); // backoff exponencial curto (a demo não quer esperar)
+                dormir(5L << i); // backoff exponencial curto: 5, 10, 20, 40 ms... (a demo não quer esperar)
             }
         }
         throw ultima;
     }
 
+    /**
+     * Executa um passo, passando a chave de idempotência do passo ({@code idDoPedido:passo}) e
+     * guardando no estado o id que o sistema externo devolveu. É esse id que a compensação usa
+     * depois (estornar precisa do id do débito; liberar, do id da reserva).
+     */
     private void executar(String passo, Estado e) {
         Pedido p = e.pedido;
+        // switch com "->": cada caso é uma expressão ou bloco, sem "break" e sem cair no caso seguinte.
         switch (passo) {
             case "reservar" -> e.idReserva = risco.reservar(e.chave(passo), p.bancoOrigem(), p.contaOrigem(), p.centavos());
             case "debitar" -> e.idDebito = bancos.debitar(e.chave(passo), p.bancoOrigem(), p.contaOrigem(), p.centavos());
             case "creditar" -> e.idCredito = bancos.creditar(e.chave(passo), p.bancoDestino(), p.contaDestino(), p.centavos());
             case "lancar" -> ledger.lancar(e.chave(passo), p.bancoOrigem() + "/" + p.contaOrigem(), p.bancoDestino() + "/" + p.contaDestino(), p.centavos());
+            // A reserva encerrada deixa de ser compensável: zerar o id impede que uma compensação
+            // futura tente liberar de novo algo que já foi fechado.
             case "encerrarReserva" -> { risco.liberar(e.chave(passo), e.idReserva); e.idReserva = null; }
             default -> throw new IllegalStateException(passo);
         }
@@ -167,10 +224,11 @@ public final class Orquestrador {
      */
     private void compensar(Estado e) {
         try {
+            // Um id preenchido quer dizer "este passo aconteceu e ainda não foi desfeito".
             if (e.idDebito != null) {
                 repetirAteDar(() -> bancos.estornar(e.chave("estornar"), e.pedido.bancoOrigem(), e.idDebito));
                 e.historico.add("compensado: estorno do débito " + e.idDebito);
-                e.idDebito = null;
+                e.idDebito = null;       // zerado e gravado: uma retomada não estorna duas vezes
                 repositorio.salvar(e);
             }
             if (e.idReserva != null) {
@@ -188,6 +246,11 @@ public final class Orquestrador {
     }
     // </regiao compensar>
 
+    /**
+     * Repete uma compensação enquanto a falha for transitória. Compensar não pode "desistir"
+     * com facilidade (desistir aqui é deixar dinheiro fora do lugar), por isso o triplo de
+     * tentativas. O teto no deslocamento ({@code Math.min(i, 6)}) limita a espera a 320 ms.
+     */
     private void repetirAteDar(Runnable r) {
         RuntimeException ultima = null;
         for (int i = 0; i < tentativas * 3; i++) {
@@ -202,6 +265,7 @@ public final class Orquestrador {
         throw ultima;
     }
 
+    /** Espera sem propagar a interrupção como exceção, mas sem engoli-la (reacende a flag). */
     private static void dormir(long ms) {
         try {
             Thread.sleep(ms);

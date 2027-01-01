@@ -1,3 +1,10 @@
+// receptor_test.go testa as garantias do receptor uma a uma: assinatura (assinatura.go),
+// ordem por versão e máquina de estados (estado.go), o fluxo completo por HTTP sob caos
+// (http.go + processador.go) e a DLQ com reprocessamento.
+//
+// Os avisos são gerados pelo simulador do exemplo 00 (simulador.Assinar, simulador.GerarEnvios),
+// o mesmo código que o banco simulado usa: se o formato do banco mudar, estes testes quebram.
+// É um teste de contrato entre os dois exemplos.
 package receptor
 
 import (
@@ -17,6 +24,11 @@ import (
 
 const segredo = "s3"
 
+// Garante: VerificarAssinatura aceita o que o banco assinou (inclusive com o segredo antigo
+// durante a rotação) e recusa, com o erro certo, corpo alterado, segredo errado, replay e
+// cabeçalho quebrado.
+// Como: tabela de casos com um relógio fixo ("agora"), para o teste não depender da hora real.
+// t.Run cria um subteste por caso, com nome próprio na saída do go test.
 func TestAssinatura(t *testing.T) {
 	agora := time.Unix(1_800_000_000, 0)
 	corpo := []byte(`{"id_evento":"e1"}`)
@@ -46,6 +58,9 @@ func TestAssinatura(t *testing.T) {
 	}
 }
 
+// Garante: um evento com versão menor que a atual é Obsoleto (não desfaz o LIQUIDADO) e sair
+// de um status final é Invalido, mesmo com versão maior.
+// Como: aplica v3 LIQUIDADO, depois v2 atrasado, depois um v4 REJEITADO, e confere o status.
 func TestEstadosIgnoramEventoAtrasado(t *testing.T) {
 	e := NovosEstados()
 	if r, _ := e.Aplicar(Evento{PagamentoID: "p", Status: "LIQUIDADO", Versao: 3}); r != Aplicado {
@@ -62,6 +77,11 @@ func TestEstadosIgnoramEventoAtrasado(t *testing.T) {
 	}
 }
 
+// Garante: pelo HTTP de verdade, com metade dos avisos duplicados e metade dos pagamentos com
+// os avisos invertidos, todos os 50 pagamentos terminam LIQUIDADO, e as duplicatas foram
+// percebidas (o caos aconteceu mesmo).
+// Como: sobe o Receptor num httptest.Server, manda os envios do simulador e espera a fila
+// esvaziar. A semente fixa (3, 3) faz o sorteio ser o mesmo a cada execução.
 func TestTempestadeTerminaNoEstadoCerto(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	estados := NovosEstados()
@@ -72,6 +92,7 @@ func TestTempestadeTerminaNoEstadoCerto(t *testing.T) {
 
 	rnd := rand.New(rand.NewPCG(3, 3))
 	for i := range 50 {
+		// ids de duas letras ("aA", "bA", ..., "xB"), só para serem distintos
 		p := simulador.Pagamento{ID: string(rune('a'+i%26)) + string(rune('A'+i/26)), Status: simulador.StatusLiquidado}
 		for _, env := range simulador.GerarEnvios(p, segredo, simulador.CaosWebhook{TaxaDuplicado: 0.5, TaxaForaDeOrdem: 0.5}, rnd, time.Now()) {
 			req, _ := http.NewRequest(http.MethodPost, srv.URL+"/webhooks", bytes.NewReader(env.Corpo))
@@ -94,6 +115,10 @@ func TestTempestadeTerminaNoEstadoCerto(t *testing.T) {
 	}
 }
 
+// Garante: quando o efeito falha em todas as tentativas, o evento vai para a DLQ e o status NÃO
+// muda; depois de a causa ser corrigida, Reprocessar aplica o evento e esvazia a DLQ.
+// Como: um destino controlado pela variável "quebrado". Ela é lida pelo trabalhador e escrita
+// pelo teste, mas nunca ao mesmo tempo: Esperar() separa as duas fases, e o -race não reclama.
 func TestFalhaPersistenteVaiParaDLQESaiDepois(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	quebrado := true

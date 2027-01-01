@@ -39,6 +39,31 @@ flowchart LR
       </pre>
       <figcaption>Setas cheias: chamadas ou eventos do caminho principal. Tracejada: a Risk Engine pede uma leitura nova quando o saldo que tem é velho. A <a href="ponta-a-ponta.html">página ponta a ponta</a> mostra a sequência completa, passo a passo.</figcaption>
     </figure>
+    <p>Lendo o diagrama da esquerda para a direita, na ordem em que um pagamento acontece:</p>
+    <ol>
+      <li>O <strong>conector (01)</strong> é o único serviço que fala com os bancos. Cada banco tem uma API diferente e falha de um jeito; o conector esconde essas diferenças e as falhas do resto da plataforma.</li>
+      <li>A <strong>Risk Engine (02)</strong> decide se um pagamento pode sair: há saldo? a regra permite? Ela guarda os saldos que o conector leu e reserva o valor aprovado, para dois pagamentos não gastarem o mesmo dinheiro.</li>
+      <li>A <strong>API de pagamentos (03)</strong> é a porta de entrada: recebe o pedido do app, pergunta à Risk Engine, grava o pagamento e avisa o resto da plataforma por um evento.</li>
+      <li>A <strong>saga (04)</strong> executa a transferência em passos (debitar, lançar, creditar) e sabe desfazer os anteriores se um passo falhar.</li>
+      <li>O <strong>ledger (05)</strong> é o registro contábil: cada centavo que se move vira um lançamento com débito e crédito que se equilibram.</li>
+      <li>O <strong>receptor de webhooks (06)</strong> recebe do banco o aviso de que o pagamento liquidou (ou foi rejeitado) e passa essa notícia à API, que encerra a reserva.</li>
+      <li>A <strong>reconciliação (07)</strong>, no fim do dia, confere o extrato do banco contra o ledger e aponta o que não bate.</li>
+    </ol>
+    <p>Os <strong>bancos simulados (00)</strong> não fazem parte da plataforma: são o "mundo lá fora", com falhas que você liga e desliga para ver cada técnica trabalhar.</p>
+  </section>
+
+  <section>
+    <h2>Como cada página está organizada</h2>
+    <p>Todas as páginas de exemplo seguem a mesma ordem, para você saber onde procurar:</p>
+    <ol>
+      <li><strong>Caso de uso:</strong> uma situação concreta, com a Ana e um banco, que mostra o problema.</li>
+      <li><strong>Antes de começar:</strong> os conceitos que a página usa, explicados do zero.</li>
+      <li><strong>Diagramas</strong> com um passo a passo de leitura, e <strong>trechos de código</strong> copiados do repositório (sempre em dia com ele: um script confere). Muitos aparecem em par, "antes" (o jeito ingênuo, com o defeito) e "depois" (a técnica aplicada).</li>
+      <li><strong>Simulador</strong>, quando faz sentido: botões para provocar a falha e ver a técnica reagir.</li>
+      <li><strong>Saída da demo:</strong> o que o programa de demonstração imprime de verdade.</li>
+      <li><strong>Quando não usar, na vida real, exercícios e perguntas de entrevista</strong> (com resposta).</li>
+    </ol>
+    <p class="hint">Dica: leia a página com o código aberto ao lado. Cada arquivo começa com um comentário dizendo o seu papel, e os comentários explicam o porquê de cada decisão.</p>
   </section>
 
   <section>

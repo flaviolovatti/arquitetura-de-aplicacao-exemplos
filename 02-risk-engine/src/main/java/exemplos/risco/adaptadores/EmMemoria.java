@@ -1,3 +1,6 @@
+// Papel no exemplo: implementações em memória das portas de aplicacao/Portas (armazém de
+// saldos, auditoria e um leitor de saldo falso). Usadas pela demo, pelos testes e pelo
+// RiskEngineApp; trocar por Postgres ou Redis é escrever outra classe com a mesma interface.
 package exemplos.risco.adaptadores;
 
 import exemplos.risco.aplicacao.Portas.ArmazemDeSaldos;
@@ -29,11 +32,14 @@ public final class EmMemoria {
      */
     public static final class Armazem implements ArmazemDeSaldos {
         private final Map<String, SnapshotDeSaldo> porConta = new ConcurrentHashMap<>();
+        // AtomicInteger: contador que várias threads incrementam sem perder contagem.
         public final AtomicInteger descartados = new AtomicInteger();
 
         @Override
         public boolean aceitar(SnapshotDeSaldo novo) {
             boolean[] aceito = new boolean[1];
+            // compute: comparar com o atual e substituir é um passo só. Com get + put soltos, duas
+            // ingestões simultâneas poderiam deixar a mais velha por último.
             porConta.compute(novo.chaveDaConta(), (k, atual) -> {
                 if (atual != null && !novo.lidoEm().isAfter(atual.lidoEm())) {
                     return atual; // duplicado ou fora de ordem: fica o que já temos
@@ -52,7 +58,13 @@ public final class EmMemoria {
     }
     // </regiao armazem>
 
+    /**
+     * Auditoria em memória, só de acréscimo. Em produção seria uma tabela sem UPDATE nem
+     * DELETE (ou um tópico compactado nunca), guardada pelo prazo que a regulação pedir.
+     */
     public static final class AuditoriaEmMemoria implements Auditoria {
+        // CopyOnWriteArrayList: cada escrita copia a lista, então ler enquanto outra thread
+        // escreve é seguro. Caro para escrever muito, mas serve para o exemplo.
         private final List<RegistroDeDecisao> registros = new CopyOnWriteArrayList<>();
 
         @Override
@@ -77,10 +89,13 @@ public final class EmMemoria {
      */
     public static final class LeitorFalso implements LeitorDeSaldo {
         private final Clock relogio;
+        // volatile: a mudança feita pelo teste numa thread é vista pelas virtual threads que chamam lerAgora.
         public volatile Duration latencia = Duration.ofMillis(50);
+        // (banco, conta) -> saldo em centavos; null quer dizer "o banco não tem essa conta".
         public volatile BiFunction<String, String, Long> saldo = (b, c) -> null;
-        public final AtomicInteger chamadas = new AtomicInteger();
+        public final AtomicInteger chamadas = new AtomicInteger(); // os testes conferem se houve releitura
 
+        /** O relógio carimba o {@code lidoEm} das leituras: no teste, é o relógio ajustável. */
         public LeitorFalso(Clock relogio) {
             this.relogio = relogio;
         }
@@ -88,6 +103,8 @@ public final class EmMemoria {
         @Override
         public Optional<SnapshotDeSaldo> lerAgora(String banco, String conta, Duration orcamento) {
             chamadas.incrementAndGet();
+            // Imita o timeout de um cliente HTTP: se a resposta demoraria mais que o orçamento,
+            // espera só o orçamento e desiste. Quem chamou esperou 300 ms, não 800.
             if (latencia.compareTo(orcamento) > 0) {
                 dormir(orcamento); // esperou o orçamento inteiro e desistiu
                 return Optional.empty();
@@ -98,6 +115,7 @@ public final class EmMemoria {
                     : Optional.of(new SnapshotDeSaldo("leitura-direta", banco, conta, v, relogio.instant()));
         }
 
+        /** Espera sem propagar a interrupção como exceção, mas sem engoli-la (restaura a marca). */
         private static void dormir(Duration d) {
             try {
                 Thread.sleep(d);

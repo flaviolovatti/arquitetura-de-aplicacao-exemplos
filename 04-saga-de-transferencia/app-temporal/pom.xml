@@ -3,8 +3,11 @@
   A mesma saga de transferência, agora como workflow do Temporal (execução durável).
   Reaproveita as portas e os falsos do módulo saga-nucleo.
 
-  ATENÇÃO: este módulo foi escrito num ambiente sem acesso ao Maven Central e NÃO foi
-  compilado antes da entrega. O CI do GitHub compila com: ./mvnw -B -Pframeworks verify
+  Fica no perfil Maven "frameworks" (POM da raiz), para que o núcleo continue compilando mesmo
+  se uma versão do SDK do Temporal mudar de API. Compilado e testado no CI (job java-frameworks):
+    ./mvnw -B -Pframeworks -pl 04-saga-de-transferencia/app-temporal -am verify
+  Os testes usam o servidor em memória do temporal-testing; só a demo precisa do Temporal do
+  docker-compose.
 -->
 <project xmlns="http://maven.apache.org/POM/4.0.0"
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
@@ -31,16 +34,19 @@
     </dependencyManagement>
 
     <dependencies>
+        <!-- O núcleo: Portas, Pedido e os Falsos usados pelas atividades, pela demo e pelos testes. -->
         <dependency>
             <groupId>exemplos</groupId>
             <artifactId>saga-nucleo</artifactId>
             <version>${project.version}</version>
         </dependency>
+        <!-- O SDK Java do Temporal: Workflow, Saga, stubs de atividade, worker e cliente gRPC. -->
         <dependency>
             <groupId>io.temporal</groupId>
             <artifactId>temporal-sdk</artifactId>
             <version>${temporal.version}</version>
         </dependency>
+        <!-- O SDK loga via SLF4J; sem uma implementação, os logs (e as tentativas) somem. -->
         <dependency>
             <groupId>org.slf4j</groupId>
             <artifactId>slf4j-simple</artifactId>

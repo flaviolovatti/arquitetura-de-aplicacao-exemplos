@@ -1,3 +1,6 @@
+// Papel no exemplo: implementa em memória todas as portas de aplicacao/Portas.java, para a
+// PagamentosDemo e os testes rodarem sem Postgres, Kafka nem Risk Engine. O app-spring troca
+// cada peça daqui por um adaptador de verdade (persistencia/Jdbc.java, integracao/Integracoes.java).
 package exemplos.pagamentos.adaptadores;
 
 import exemplos.pagamentos.aplicacao.Portas;
@@ -35,10 +38,16 @@ import java.util.function.Supplier;
  * e os testes mostrem a outbox funcionando sem Postgres. Cada alteração feita dentro de uma
  * transação registra como se desfazer; se a transação lançar exceção, as alterações são
  * desfeitas na ordem inversa. É uma versão de brinquedo do que o banco faz com o log de undo.
+ *
+ * <p>Simplificações: uma trava global deixa só uma transação rodar por vez (o Postgres permite
+ * várias e resolve conflitos linha a linha), e não há isolamento de leitura: quem lê fora de
+ * uma transação vê alterações ainda não confirmadas.
  */
 public final class EmMemoria implements UnidadeDeTrabalho {
 
-    private final ReentrantLock trava = new ReentrantLock();
+    private final ReentrantLock trava = new ReentrantLock(); // uma transação por vez
+    // ThreadLocal: cada thread vê a sua própria pilha de "como desfazer". As alterações feitas
+    // pela thread que está na transação se registram aqui; fora de transação, a pilha é null.
     private final ThreadLocal<Deque<Runnable>> desfazer = new ThreadLocal<>();
     private final Clock relogio;
 
@@ -51,10 +60,12 @@ public final class EmMemoria implements UnidadeDeTrabalho {
     /** Quanto tempo uma chave pode ficar "em andamento" antes de ser considerada abandonada. */
     public Duration prazoDeAndamento = Duration.ofSeconds(30);
 
+    /** O relógio é injetado (e não Instant.now() direto) para os testes poderem controlar o tempo. */
     public EmMemoria(Clock relogio) {
         this.relogio = relogio;
     }
 
+    /** Roda {@code trabalho} como uma transação: se ele lançar exceção, tudo o que gravou é desfeito. */
     @Override
     public <T> T executar(Supplier<T> trabalho) {
         trava.lock();
@@ -71,14 +82,16 @@ public final class EmMemoria implements UnidadeDeTrabalho {
         }
     }
 
+    /** Registra como desfazer a alteração que acabou de ser feita. Fora de transação, não registra nada (autocommit). */
     private void aoDesfazer(Runnable r) {
         Deque<Runnable> d = desfazer.get();
-        if (d != null) d.push(r);
+        if (d != null) d.push(r); // push põe no topo: o rollback desfaz da última para a primeira
     }
 
     // ------------------------------------------------------------------ repositório
 
-    public final RepositorioDePagamentos repositorio = new RepositorioDePagamentos() {
+    /** A "tabela pagamento". Guarda cópias, para quem tem o objeto não alterar o gravado sem passar por atualizar. */
+    public final RepositorioDePagamentos repositorio = new RepositorioDePagamentos() { // classe anônima: implementa a interface aqui mesmo
         @Override
         public void inserir(Pagamento p) {
             p.versaoGravada(1);
@@ -94,6 +107,7 @@ public final class EmMemoria implements UnidadeDeTrabalho {
             // Equivalente a: UPDATE pagamento SET ..., versao = versao + 1 WHERE id = ? AND versao = ?
             long lida = p.versao();
             Long atual = versoes.get(p.id());
+            // replace(chave, esperado, novo) é atômico: troca só se o valor ainda for o lido.
             if (atual == null || atual != lida || !versoes.replace(p.id(), lida, lida + 1)) {
                 throw new Portas.ConflitoDeVersao(p.id());
             }
@@ -125,6 +139,7 @@ public final class EmMemoria implements UnidadeDeTrabalho {
         }
     };
 
+    /** Cópia independente do pagamento, como uma linha lida do banco é independente do objeto que a gravou. */
     private static Pagamento copia(Pagamento p) {
         return Pagamento.reconstituir(p.id(), p.banco(), p.conta(), p.valorCentavos(), p.destino(), p.referencia(),
                 p.criadoEm(), p.status(), p.idReservaNoRisco(), p.motivo(), p.versao());
@@ -132,6 +147,7 @@ public final class EmMemoria implements UnidadeDeTrabalho {
 
     // ------------------------------------------------------------------ idempotência
 
+    /** A "tabela chave_idempotencia". Cada valor é um array {hash do pedido, resposta ou null, iniciada em}. */
     public final ArmazemDeIdempotencia idempotencia = new ArmazemDeIdempotencia() {
         @Override
         public Situacao iniciar(String chave, String hash) {
@@ -143,6 +159,8 @@ public final class EmMemoria implements UnidadeDeTrabalho {
             if (!existente[0].equals(hash)) return new Situacao.CorpoDiferente();
             if (existente[1] != null) return new Situacao.Concluida((Resposta) existente[1]);
             // Em andamento há tempo demais: o processo que pegou a chave provavelmente morreu.
+            // O replace só troca se ninguém trocou antes: de dois pedidos que acham a chave
+            // abandonada ao mesmo tempo, só um a assume.
             if (Duration.between((Instant) existente[2], agora).compareTo(prazoDeAndamento) > 0
                     && chaves.replace(chave, existente, novo)) {
                 return new Situacao.Nova();
@@ -153,22 +171,25 @@ public final class EmMemoria implements UnidadeDeTrabalho {
         @Override
         public void concluir(String chave, Resposta resposta) {
             Object[] antes = chaves.get(chave);
-            chaves.put(chave, new Object[]{antes[0], resposta, antes[2]});
+            chaves.put(chave, new Object[]{antes[0], resposta, antes[2]}); // como um UPDATE: grava a resposta
             aoDesfazer(() -> chaves.put(chave, antes));
         }
 
         @Override
         public void liberar(String chave) {
+            // Devolver null no computeIfPresent apaga a entrada: é o "DELETE ... WHERE status_http IS NULL".
+            // Uma chave já concluída nunca é apagada.
             chaves.computeIfPresent(chave, (k, v) -> v[1] == null ? null : v);
         }
     };
 
     // ------------------------------------------------------------------ outbox
 
+    /** A "tabela outbox". O LinkedHashMap guarda a ordem de inserção, como a coluna posicao do SQL. */
     public final Outbox outboxPorta = new Outbox() {
         @Override
         public void guardar(Evento e) {
-            synchronized (outbox) { outbox.put(e.id(), e); }
+            synchronized (outbox) { outbox.put(e.id(), e); } // synchronized: LinkedHashMap não aguenta acesso concorrente
             aoDesfazer(() -> { synchronized (outbox) { outbox.remove(e.id()); } });
         }
 
@@ -192,6 +213,7 @@ public final class EmMemoria implements UnidadeDeTrabalho {
         public final List<Evento> recebidos = new CopyOnWriteArrayList<>();
         public volatile boolean falhar;
 
+        /** Guarda o evento, ou lança exceção se estiver "fora do ar". */
         @Override
         public void publicar(Evento e) {
             if (falhar) throw new IllegalStateException("broker indisponível");
@@ -214,10 +236,12 @@ public final class EmMemoria implements UnidadeDeTrabalho {
         public final AtomicInteger pedidosDeEncerrar = new AtomicInteger();
         public volatile boolean falharAoEncerrar;
 
+        /** Aprova valores até {@code limite} centavos; acima disso, nega com LIMITE_POR_TRANSACAO. */
         public RiscoFalso(long limite) {
             this.limite = limite;
         }
 
+        /** Espera a latência configurada e decide. Mesma transação, mesma reserva. */
         @Override
         public DecisaoDeRisco decidir(String idTransacao, String banco, String conta, long valor, String destino) {
             if (latenciaMs > 0) {
@@ -225,9 +249,11 @@ public final class EmMemoria implements UnidadeDeTrabalho {
             }
             if (valor > limite) return new DecisaoDeRisco.Negada("LIMITE_POR_TRANSACAO");
             // Idempotente como a Risk Engine de verdade: mesma transação, mesma reserva.
+            // computeIfAbsent: cria a reserva só se esta transação ainda não tem uma, atomicamente.
             return new DecisaoDeRisco.Aprovada(reservas.computeIfAbsent(idTransacao, k -> "rsv-" + reservas.size()));
         }
 
+        /** Encerra a reserva (ou finge estar fora do ar). Encerrar de novo não é erro, como na Risk Engine. */
         @Override
         public void encerrar(String idReserva) {
             if (falharAoEncerrar) throw new IllegalStateException("Risk Engine indisponível");

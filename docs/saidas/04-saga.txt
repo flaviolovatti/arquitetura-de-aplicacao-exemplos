@@ -1,0 +1,42 @@
+
+1. Caminho feliz, com 2 falhas transitórias no crédito
+  resultado: CONCLUIDA
+    - ok: reservar
+    - ok: debitar
+    - ok: creditar
+    - ok: lancar
+    - ok: encerrarReserva
+  saldos: aurora/ana-001 R$ 1.300,00, borealis/ana-101 R$ 700,00; reservas abertas: 0; lançamentos no ledger: 1
+
+2. A conta de destino recusa o crédito (falha definitiva antes do pivô)
+  resultado: COMPENSADA (creditar: conta de destino recusou o crédito: borealis/ana-101)
+    - ok: reservar
+    - ok: debitar
+    - falhou em creditar -> compensando
+    - compensado: estorno do débito deb-1
+    - compensado: reserva rsv-1 liberada
+  saldos: aurora/ana-001 R$ 1.500,00, borealis/ana-101 R$ 500,00; reservas abertas: 0; lançamentos no ledger: 0
+
+3. O processo morre logo depois do débito
+  ingênua: origem R$ 1.300,00, destino R$ 500,00 -> R$ 200,00 sumiram e não há registro para retomar
+  orquestrada, logo após a queda: origem R$ 1.300,00, destino R$ 500,00, saga EM_ANDAMENTO no passo 1
+  ao reiniciar, 1 saga inacabada encontrada; retomando...
+  resultado: CONCLUIDA
+    - ok: reservar
+    - ok: debitar
+    - ok: creditar
+    - ok: lancar
+    - ok: encerrarReserva
+  saldos: aurora/ana-001 R$ 1.300,00, borealis/ana-101 R$ 700,00; reservas abertas: 0; lançamentos no ledger: 1
+  operações nos bancos: 2 (o débito repetido na retomada não debitou de novo: mesma chave)
+
+4. O ledger fica fora do ar depois do crédito (depois do pivô)
+  saga EM_ANDAMENTO, parada no passo 3. Nada é desfeito: o crédito já aconteceu.
+  resultado: CONCLUIDA
+    - ok: reservar
+    - ok: debitar
+    - ok: creditar
+    - passo lancar ainda falhando (ledger fora do ar); será retomado
+    - ok: lancar
+    - ok: encerrarReserva
+  saldos: aurora/ana-001 R$ 1.300,00, borealis/ana-101 R$ 700,00; reservas abertas: 0; lançamentos no ledger: 1

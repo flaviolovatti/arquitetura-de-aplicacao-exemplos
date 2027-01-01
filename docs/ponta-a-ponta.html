@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ponta a ponta: a vida de um pagamento</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;600&family=Space+Grotesk:wght@500;600;700&display=swap">
+<link rel="stylesheet" href="assets/estilo.css">
+<script type="module" src="assets/pagina.js"></script>
+</head>
+<body>
+<main>
+  <header class="topo">
+    <nav class="serie" aria-label="Páginas"></nav>
+    <span class="eyebrow">visão geral</span>
+    <h1>A vida de um pagamento, ponta a ponta</h1>
+    <p class="lede">A Ana paga R$ 120,00 na loja do bairro a partir da conta dela na Aurora. Esta página acompanha esse pagamento por todos os serviços e mostra, em cada salto, qual garantia o protege e qual exemplo a implementa.</p>
+  </header>
+
+  <section>
+    <h2>Contêineres (modelo C4, nível 2)</h2>
+    <figure>
+      <pre class="mermaid">
+flowchart TB
+  subgraph plataforma["Plataforma de pagamentos"]
+    direction TB
+    pag["API de pagamentos<br/>Spring Boot · :8084"]
+    risk["Risk Engine<br/>Java · :8083"]
+    saga["Worker da saga<br/>Temporal"]
+    con["Conector bancário<br/>Go · :8082"]
+    wh["Receptor de webhooks<br/>Go · :8086"]
+    led["Ledger<br/>Rust"]
+    rec["Reconciliação<br/>Rust · job diário"]
+    pg[("Postgres")]
+    kafka[("Redpanda / Kafka")]
+    temporal[("Temporal")]
+  end
+  bancos[("Bancos<br/>simulador · :8081")]
+  pag --- pg
+  pag -->|outbox| kafka
+  kafka --> saga
+  saga --- temporal
+  pag --> risk
+  con --> risk
+  saga --> con
+  saga --> led
+  con --> bancos
+  bancos --> wh
+  wh --> pag
+  bancos --> rec
+  led --> rec
+      </pre>
+      <figcaption>Cada caixa é um processo que se implanta separadamente. Os bancos de dados e filas ficam no <code>docker-compose.yml</code> da raiz.</figcaption>
+    </figure>
+  </section>
+
+  <section>
+    <h2>Sequência completa</h2>
+    <figure>
+      <pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant App as App da Ana
+  participant Pag as API de pagamentos (03)
+  participant Risk as Risk Engine (02)
+  participant Con as Conector (01)
+  participant Banco as Banco Aurora (00)
+  participant Saga as Saga (04)
+  participant Led as Ledger (05)
+  participant WH as Webhooks (06)
+  Note over Con,Risk: antes: leituras de saldo são ingeridas continuamente
+  Con->>Banco: GET saldo (timeout, retry, disjuntor)
+  Banco-->>Con: R$ 1.500,00
+  Con-)Risk: SaldoLido (assíncrono, fila limitada)
+  App->>Pag: POST /v1/pagamentos + Idempotency-Key
+  Pag->>Risk: POST /v1/decisoes (id derivado da chave)
+  Risk->>Risk: frescor ok, regras ok, reserva atômica
+  Risk-->>Pag: APROVADA + id da reserva
+  Pag->>Pag: INSERT pagamento + INSERT outbox (uma transação)
+  Pag-->>App: 201 (a mesma resposta em qualquer repetição)
+  Pag-)Saga: relay publica PagamentoAprovado
+  Saga->>Con: debitar (chave = saga:passo)
+  Con->>Banco: POST pagamento + Idempotency-Key
+  Banco-->>Con: 201 RECEBIDO
+  Saga->>Led: lançar (dupla entrada, idempotente)
+  Banco-)WH: webhook LIQUIDADO (assinado, pode duplicar e desordenar)
+  WH->>WH: HMAC, inbox, versão
+  WH->>Pag: status LIQUIDADO
+  Pag->>Risk: encerrar reserva
+  Note over WH,Pag: os passos 17 e 18 ligam serviços que já existem: fica como exercício (página 06)
+  Note over Banco,Led: no fim do dia, a reconciliação (07) cruza o extrato camt.053 com o ledger
+      </pre>
+    </figure>
+  </section>
+
+  <section>
+    <h2>O que protege cada salto</h2>
+    <div class="tabela"><table>
+      <thead><tr><th>Salto</th><th>O que pode dar errado</th><th>Garantia</th><th>Exemplo</th></tr></thead>
+      <tbody>
+        <tr><td>Conector → banco</td><td>banco lento, fora do ar, 429, resposta perdida depois de executar</td><td>timeout por tentativa, retry só do que é seguro, disjuntor, anteparo, consulta antes de repetir</td><td><a href="01-conector-bancario.html">01</a></td></tr>
+        <tr><td>Conector → Risk Engine</td><td>Risk Engine lenta, eventos fora de ordem</td><td>publicação assíncrona com fila limitada; armazém só aceita snapshot mais novo</td><td><a href="01-conector-bancario.html">01</a>, <a href="02-risk-engine.html">02</a></td></tr>
+        <tr><td>App → API de pagamentos</td><td>retry do app, clique duplo</td><td>Idempotency-Key com hash do pedido; 409 enquanto processa</td><td><a href="03-api-de-pagamentos.html">03</a></td></tr>
+        <tr><td>API → Risk Engine</td><td>duas transações gastando o mesmo saldo; repetição da mesma decisão</td><td>reserva atômica por conta; decisão idempotente pelo id da transação</td><td><a href="02-risk-engine.html">02</a></td></tr>
+        <tr><td>API → broker</td><td>queda entre gravar e publicar (escrita dupla)</td><td>transactional outbox + relay "pelo menos uma vez"</td><td><a href="03-api-de-pagamentos.html">03</a></td></tr>
+        <tr><td>Saga → bancos</td><td>queda no meio, crédito recusado depois do débito</td><td>estado gravado por passo, compensações, pivô, chaves por passo</td><td><a href="04-saga-de-transferencia.html">04</a></td></tr>
+        <tr><td>Saga → ledger</td><td>lançamento desbalanceado, duplicado, concorrente</td><td>tipo validado, chave idempotente, versão otimista</td><td><a href="05-ledger.html">05</a></td></tr>
+        <tr><td>Banco → receptor</td><td>webhook forjado, repetido, atrasado, fora de ordem, rajada</td><td>HMAC + janela, inbox, versão, 503 com fila limitada, DLQ</td><td><a href="06-receptor-de-webhooks.html">06</a></td></tr>
+        <tr><td>Fim do dia</td><td>tudo o que escapou acima</td><td>reconciliação contra a fonte da verdade do banco</td><td><a href="07-reconciliacao.html">07</a></td></tr>
+      </tbody>
+    </table></div>
+    <div class="nota">Repare no padrão: <strong>nenhum salto confia em "exatamente uma vez"</strong>. Todo produtor entrega pelo menos uma vez, todo consumidor é idempotente, e a reconciliação existe porque, mesmo assim, algo vai escapar.</div>
+  </section>
+
+  <section>
+    <h2>Um identificador para seguir tudo</h2>
+    <p>O conector lê ou cria o cabeçalho <code>traceparent</code> (W3C Trace Context), guarda no <code>context</code> do Go e o repassa a cada chamada ao banco e a cada linha de log. A referência <code>EndToEndId</code> faz o mesmo papel no mundo do negócio: nasce na API de pagamentos, vai ao banco, volta no webhook e aparece no extrato. Com as duas, qualquer pergunta sobre um pagamento se responde com uma busca.</p>
+    <figure>
+      <pre class="mermaid">
+flowchart LR
+  a["traceparent 00-4bf9...-a1-01"] --> b["log do conector<br/>trace_id=4bf9..."]
+  a --> c["cabeçalho para o banco<br/>mesmo trace, span novo"]
+  e["EndToEndId E2EPG1"] --> f["pedido ao banco"]
+  e --> g["webhook de status"]
+  e --> h["linha do camt.053"]
+  e --> i["lançamento no ledger"]
+      </pre>
+    </figure>
+  </section>
+
+  <section>
+    <h2>Rodando tudo junto</h2>
+    <p>As demos de cada exemplo rodam sozinhas, sem rede. Para ver os serviços conversando de verdade, em terminais separados:</p>
+    <pre class="saida">go run ./00-bancos-simulados/cmd/bancos -porta 8081 -webhook http://localhost:8086/webhooks
+go run ./06-receptor-de-webhooks/cmd/receptor -porta 8086
+./mvnw -q -pl 02-risk-engine compile exec:java -Dexec.mainClass=exemplos.risco.RiskEngineApp -Dexec.args="8083 http://localhost:8082"
+go run ./01-conector-bancario/cmd/conector -porta 8082 -bancos http://localhost:8081 -risk http://localhost:8083
+
+# o conector lê o saldo e o publica para a Risk Engine
+curl localhost:8082/v1/contas/aurora/ana-001/saldo
+# a Risk Engine decide com o saldo ingerido
+curl -X POST localhost:8083/v1/decisoes -d '{"id_transacao":"tx-1","banco":"aurora","conta":"ana-001","valor_centavos":12000}'
+# ligue o caos no banco e veja o conector reagir (logs e /metrics)
+curl -X PUT localhost:8081/admin/caos/aurora -d '{"latencia_ms":200,"taxa_erro":0.5}'</pre>
+    <p class="hint">A API de pagamentos (Spring Boot) e o worker do Temporal entram com <code>docker compose up -d</code> e o perfil <code>-Pframeworks</code>; veja as páginas <a href="03-api-de-pagamentos.html">03</a> e <a href="04-saga-de-transferencia.html">04</a>.</p>
+  </section>
+</main>
+</body>
+</html>

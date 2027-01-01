@@ -1,0 +1,16 @@
+# Workspace Rust: o ledger (05) e a reconciliação (07).
+# Só a biblioteca padrão, de propósito; cada módulo diz qual crate você usaria em produção.
+[workspace]
+resolver = "3"
+members = ["05-ledger", "07-reconciliacao"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+version = "0.1.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"

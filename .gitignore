@@ -1,0 +1,16 @@
+# Java
+target/
+!.mvn/wrapper/maven-wrapper.properties
+# Rust
+/target
+# IDEs
+.idea/
+*.iml
+.vscode/
+.classpath
+.project
+.settings/
+out/
+bin/
+# Sistema
+.DS_Store

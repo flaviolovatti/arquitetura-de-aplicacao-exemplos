@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Exemplos de arquitetura de aplicação: pagamentos conta a conta</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;600&family=Space+Grotesk:wght@500;600;700&display=swap">
+<link rel="stylesheet" href="assets/estilo.css">
+<script type="module" src="assets/pagina.js"></script>
+</head>
+<body>
+<main>
+  <header class="topo">
+    <nav class="serie" aria-label="Páginas"></nav>
+    <span class="eyebrow">arquitetura-de-aplicacao-exemplos · 7 aplicações + simulador</span>
+    <h1>Pagamentos conta a conta, do saldo à reconciliação</h1>
+    <p class="lede">Sete aplicações pequenas, mas completas, que juntas formam o caminho de um pagamento: ler o saldo no banco, decidir o risco, criar o pagamento, movimentar o dinheiro, registrar no razão, receber o aviso do banco e conferir o extrato no fim do dia. Cada uma aplica um punhado de técnicas de mercado, com o código "antes" que mostra o problema e o "depois" que resolve.</p>
+    <div class="selos"><span class="selo go">Go</span><span class="selo java">Java 25</span><span class="selo rust">Rust</span><span class="selo">comentários em português</span></div>
+  </header>
+
+  <section>
+    <h2>Como as peças se encaixam</h2>
+    <p>Os bancos são fictícios (Aurora, Borealis e Cerrado) e rodam num simulador com falhas ajustáveis. Tudo o mais conversa com eles como conversaria com um banco de verdade.</p>
+    <figure>
+      <pre class="mermaid">
+flowchart LR
+  cli(["Cliente / app"]) -->|POST /v1/pagamentos| pag["03 API de pagamentos<br/>Java · Spring Boot"]
+  pag -->|decisão| risk["02 Risk Engine<br/>Java"]
+  con["01 Conector bancário<br/>Go"] -->|saldo lido| risk
+  risk -.->|leitura fresca| con
+  pag -->|outbox: PagamentoAprovado| saga["04 Saga de transferência<br/>Java · Temporal"]
+  saga -->|debitar / creditar| con
+  saga -->|lançar| led["05 Ledger<br/>Rust"]
+  con --> bancos[("00 Bancos simulados<br/>Aurora · Borealis · Cerrado")]
+  bancos -->|webhook de status| wh["06 Receptor de webhooks<br/>Go"]
+  wh -->|status liquidado| pag
+  bancos -->|extrato camt.053| rec["07 Reconciliação<br/>Rust"]
+  led -->|lançamentos do dia| rec
+      </pre>
+      <figcaption>Setas cheias: chamadas ou eventos do caminho principal. Tracejada: a Risk Engine pede uma leitura nova quando o saldo que tem é velho. A <a href="ponta-a-ponta.html">página ponta a ponta</a> mostra a sequência completa, passo a passo.</figcaption>
+    </figure>
+  </section>
+
+  <section>
+    <h2>Seu progresso</h2>
+    <p class="hint">A ordem abaixo é a recomendada: cada exemplo usa o vocabulário do anterior. A marcação fica só neste navegador.</p>
+    <div class="progresso" role="progressbar" aria-label="Exemplos estudados" aria-valuemin="0" aria-valuemax="8"><i id="barra"></i></div>
+    <p id="contagem" class="hint">0 de 8 estudados</p>
+    <div class="cartoes" id="cartoes">
+      <div class="cartao" data-id="00"><a href="00-bancos-simulados.html"><span class="num">00 · Go · infraestrutura de teste</span><h3>Bancos simulados</h3><span class="desc">Três bancos fictícios com APIs diferentes e caos configurável: latência, erros, travamentos, limite de taxa, respostas perdidas.</span></a><label><input type="checkbox"> estudado</label></div>
+      <div class="cartao" data-id="01"><a href="01-conector-bancario.html"><span class="num">01 · Go</span><h3>Conector bancário resiliente</h3><span class="desc">Camada anticorrupção por banco, timeout, retry com jitter, circuit breaker, bulkhead, limitador e o caso ambíguo do POST sem resposta.</span></a><label><input type="checkbox"> estudado</label></div>
+      <div class="cartao" data-id="02"><a href="02-risk-engine.html"><span class="num">02 · Java</span><h3>Risk Engine</h3><span class="desc">Ingestão de saldos, frescor do dado com orçamento de latência, reserva atômica contra gasto duplo, regras como dados, modo sombra e auditoria.</span></a><label><input type="checkbox"> estudado</label></div>
+      <div class="cartao" data-id="03"><a href="03-api-de-pagamentos.html"><span class="num">03 · Java · Spring Boot</span><h3>API de pagamentos</h3><span class="desc">Chave de idempotência com hash do pedido, transactional outbox, relay, Problem Details, controle otimista e Spring Modulith.</span></a><label><input type="checkbox"> estudado</label></div>
+      <div class="cartao" data-id="04"><a href="04-saga-de-transferencia.html"><span class="num">04 · Java · Temporal</span><h3>Saga de transferência</h3><span class="desc">Passos compensáveis, pivô e repetíveis; orquestrador escrito à mão ao lado do mesmo fluxo como workflow durável no Temporal.</span></a><label><input type="checkbox"> estudado</label></div>
+      <div class="cartao" data-id="05"><a href="05-ledger.html"><span class="num">05 · Rust</span><h3>Ledger de dupla entrada</h3><span class="desc">Event sourcing, invariante garantida pelo tipo ("parse, don't validate"), controle otimista por versão e testes baseados em propriedades.</span></a><label><input type="checkbox"> estudado</label></div>
+      <div class="cartao" data-id="06"><a href="06-receptor-de-webhooks.html"><span class="num">06 · Go</span><h3>Receptor de webhooks</h3><span class="desc">HMAC com janela anti-replay e rotação de segredo, inbox contra duplicatas, ordem por versão, backpressure e fila de mensagens mortas.</span></a><label><input type="checkbox"> estudado</label></div>
+      <div class="cartao" data-id="07"><a href="07-reconciliacao.html"><span class="num">07 · Rust</span><h3>Reconciliação</h3><span class="desc">Leitura em streaming do ISO 20022 camt.053 e conciliação em etapas: exata, tolerante e em lote, com o relatório de pendências.</span></a><label><input type="checkbox"> estudado</label></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Por que três linguagens</h2>
+    <div class="grade">
+      <div class="caixa"><h3><span class="selo go">Go</span> onde há rede</h3><p>Conector, receptor de webhooks e simulador: muito I/O, concorrência simples com goroutines e <code>context</code>, binário pequeno. É a linguagem mais comum hoje em serviços de integração.</p></div>
+      <div class="caixa"><h3><span class="selo java">Java</span> onde há regra</h3><p>Risk Engine, API de pagamentos e saga: records, tipos selados, pattern matching e virtual threads deixam a regra de negócio explícita, e o ecossistema (Spring, Temporal) é o padrão do mercado financeiro.</p></div>
+      <div class="caixa"><h3><span class="selo rust">Rust</span> onde errar custa caro</h3><p>Ledger e reconciliação: dinheiro que não pode sumir. O sistema de tipos transforma invariantes em erros de compilação, e o desempenho permite processar extratos enormes.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Rodando</h2>
+    <div class="tabela"><table>
+      <thead><tr><th>O quê</th><th>Comando</th><th>Precisa de</th></tr></thead>
+      <tbody>
+        <tr><td>Todas as demos, sem infraestrutura</td><td><code>make demos</code></td><td>Go 1.25+, JDK 25, Rust 1.85+</td></tr>
+        <tr><td>Todos os testes</td><td><code>make testes</code></td><td>idem</td></tr>
+        <tr><td>Módulos com framework (Spring Boot, Temporal)</td><td><code>./mvnw -Pframeworks verify</code></td><td>acesso ao Maven Central</td></tr>
+        <tr><td>Infraestrutura local</td><td><code>docker compose up -d</code></td><td>Docker: Postgres, Redpanda, Temporal, Grafana</td></tr>
+        <tr><td>Conferir estas páginas contra o código</td><td><code>python3 scripts/docs.py</code></td><td>Python 3.10+</td></tr>
+      </tbody>
+    </table></div>
+    <p class="hint">Este repositório continua o <a href="https://github.com/flaviolovatti/arquitetura-de-aplicacao">caderno de arquitetura de aplicação</a>: lá cada técnica aparece isolada; aqui elas aparecem juntas, sob falha real.</p>
+  </section>
+</main>
+<footer>Bancos, contas e pessoas são fictícios. Formatos de mercado (ISO 20022, RFC 9457, W3C Trace Context) seguem as especificações públicas, em subconjunto.</footer>
+<script type="module">
+  import { lerProgresso, gravarProgresso } from "./assets/pagina.js";
+  const progresso = lerProgresso();
+  const cartoes = [...document.querySelectorAll(".cartao")];
+  function desenhar() {
+    let n = 0;
+    for (const c of cartoes) {
+      const feito = !!progresso[c.dataset.id];
+      c.classList.toggle("feito", feito);
+      c.querySelector("input").checked = feito;
+      if (feito) n++;
+    }
+    document.getElementById("barra").style.width = (100 * n / cartoes.length) + "%";
+    document.getElementById("contagem").textContent = `${n} de ${cartoes.length} estudados`;
+  }
+  for (const c of cartoes) {
+    c.querySelector("input").addEventListener("change", (e) => {
+      progresso[c.dataset.id] = e.target.checked;
+      gravarProgresso(progresso);
+      desenhar();
+    });
+  }
+  desenhar();
+</script>
+</body>
+</html>

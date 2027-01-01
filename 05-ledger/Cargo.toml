@@ -1,0 +1,12 @@
+[package]
+name = "ledger"
+description = "Ledger de dupla entrada com event sourcing"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Nenhuma. Em produção: serde (serialização), sqlx (Postgres), axum (HTTP), proptest (testes de propriedade).

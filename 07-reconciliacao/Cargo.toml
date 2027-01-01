@@ -1,0 +1,12 @@
+[package]
+name = "reconciliacao"
+description = "Reconciliação do extrato ISO 20022 camt.053 com o ledger"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Nenhuma. Em produção: quick-xml (XML em streaming), csv, serde, clap (linha de comando).

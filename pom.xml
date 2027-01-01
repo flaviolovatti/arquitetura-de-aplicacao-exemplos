@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  POM agregador dos exemplos em Java. Cada módulo é independente (nenhum depende de outro);
+  o agregador existe para compilar e testar tudo com um comando só e centralizar versões.
+
+  Perfis:
+    (padrão)      núcleos sem dependência de framework: 02, 03/nucleo, 04/nucleo
+    -Pframeworks  acrescenta 03/app-spring (Spring Boot) e 04/app-temporal (Temporal)
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>exemplos</groupId>
+    <artifactId>arquitetura-de-aplicacao-exemplos</artifactId>
+    <version>1.0-SNAPSHOT</version>
+    <packaging>pom</packaging>
+
+    <properties>
+        <maven.compiler.release>25</maven.compiler.release>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <junit.version>5.13.4</junit.version>
+        <spring-boot.version>4.0.0</spring-boot.version>
+        <spring-modulith.version>2.0.0</spring-modulith.version>
+        <temporal.version>1.30.0</temporal.version>
+    </properties>
+
+    <modules>
+        <module>02-risk-engine</module>
+        <module>03-api-de-pagamentos/nucleo</module>
+        <module>04-saga-de-transferencia/nucleo</module>
+    </modules>
+
+    <profiles>
+        <profile>
+            <id>frameworks</id>
+            <modules>
+                <module>03-api-de-pagamentos/app-spring</module>
+                <module>04-saga-de-transferencia/app-temporal</module>
+            </modules>
+        </profile>
+    </profiles>
+
+    <build>
+        <plugins>
+            <!-- Garante JDK 25+: falha cedo, com mensagem clara, em vez de erro de compilação confuso. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <version>3.5.0</version>
+                <executions>
+                    <execution>
+                        <id>exigir-jdk-25</id>
+                        <goals><goal>enforce</goal></goals>
+                        <configuration>
+                            <rules>
+                                <requireJavaVersion>
+                                    <version>[25,)</version>
+                                    <message>Estes exemplos exigem JDK 25 ou mais recente (veja .sdkmanrc).</message>
+                                </requireJavaVersion>
+                            </rules>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+        <pluginManagement>
+            <plugins>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-compiler-plugin</artifactId>
+                    <version>3.13.0</version>
+                    <configuration>
+                        <compilerArgs><arg>-Xlint:all</arg></compilerArgs>
+                    </configuration>
+                </plugin>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-surefire-plugin</artifactId>
+                    <version>3.5.3</version>
+                </plugin>
+                <plugin>
+                    <groupId>org.codehaus.mojo</groupId>
+                    <artifactId>exec-maven-plugin</artifactId>
+                    <version>3.5.0</version>
+                </plugin>
+            </plugins>
+        </pluginManagement>
+    </build>
+</project>

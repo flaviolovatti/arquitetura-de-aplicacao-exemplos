@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>04 · Saga de transferência</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;600&family=Space+Grotesk:wght@500;600;700&display=swap">
+<link rel="stylesheet" href="assets/estilo.css">
+<script type="module" src="assets/pagina.js"></script>
+</head>
+<body>
+<main>
+  <header class="topo">
+    <nav class="serie" aria-label="Páginas"></nav>
+    <span class="eyebrow">04 · transações distribuídas</span>
+    <h1>Saga de transferência</h1>
+    <p class="lede">Uma transferência entre dois bancos toca quatro sistemas que não compartilham transação: a Risk Engine, o banco de origem, o banco de destino e o ledger. A saga é o jeito de ir até o fim ou desfazer o que foi feito, mesmo se o processo morrer no meio.</p>
+    <div class="selos"><span class="selo java">Java 25</span><span class="selo">núcleo: orquestrador feito à mão</span><span class="selo java">app-temporal: workflow durável</span><span class="selo aviso">app-temporal não compilado no ambiente de geração</span></div>
+  </header>
+
+  <section>
+    <h2>Caso de uso</h2>
+    <div class="historia">
+      <p><strong>A Ana manda R$ 200,00 da conta dela na Aurora para a conta dela no Borealis.</strong> O débito na Aurora dá certo. O crédito no Borealis falha: a conta foi encerrada. Os R$ 200 precisam voltar para a Aurora e a reserva na Risk Engine precisa ser liberada.</p>
+      <p>Pior: às vezes nada falha no banco, quem falha é o próprio serviço, reciclado pelo Kubernetes entre o débito e o crédito. O dinheiro saiu da origem, não chegou ao destino, e o único registro estava numa variável local.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Os passos e a sua natureza</h2>
+    <figure>
+      <pre class="mermaid">
+flowchart LR
+  r["1 reservar<br/>compensável"] --> d["2 debitar origem<br/>compensável"] --> c["3 creditar destino<br/>PIVÔ"] --> l["4 lançar no ledger<br/>repetível"] --> e["5 encerrar reserva<br/>repetível"]
+  d -. falhou depois .-> est["estornar débito"]
+  r -. falhou depois .-> lib["liberar reserva"]
+  est --> lib
+      </pre>
+      <figcaption>Antes do pivô, uma falha definitiva desfaz os passos anteriores, na ordem inversa. Depois do pivô, não há volta: os passos seguintes são repetidos até darem certo.</figcaption>
+    </figure>
+    <div class="grade">
+      <div class="caixa"><h3>Compensável</h3><p>Tem um "desfazer" de negócio: estornar, liberar. Não é um rollback: o débito aconteceu e o extrato vai mostrar débito e estorno.</p></div>
+      <div class="caixa"><h3>Pivô</h3><p>O ponto sem volta. Se der certo, a saga tem que terminar. Escolha como pivô o passo que é mais difícil de desfazer.</p></div>
+      <div class="caixa"><h3>Repetível</h3><p>Não pode falhar de vez por regra de negócio, só por indisponibilidade. É repetido, com backoff, até dar.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Orquestrador feito à mão</h2>
+    <div class="codigo-par">
+      <div class="bloco"><span class="rotulo antes">antes: SagaIngenua.java</span><pre class="codigo" data-regiao="04-saga-de-transferencia/nucleo/src/main/java/exemplos/saga/SagaIngenua.java#ingenua">/**
+ * A versão "antes": chama os passos em sequência e, se der erro, tenta desfazer num catch.
+ * Funciona enquanto o processo não morre. O estado da saga vive só nas variáveis locais;
+ * se o processo cair entre o débito e o crédito (deploy, OOM, máquina reciclada), o dinheiro
+ * saiu da origem, não chegou ao destino, e não sobra nenhum registro para alguém retomar.
+ * Também não há idempotência: repetir a chamada inteira debita de novo.
+ */
+public final class SagaIngenua {
+
+    private final Risco risco;
+    private final Bancos bancos;
+    private final Ledger ledger;
+    public volatile boolean cairDepoisDoDebito;
+
+    public SagaIngenua(Risco risco, Bancos bancos, Ledger ledger) {
+        this.risco = risco;
+        this.bancos = bancos;
+        this.ledger = ledger;
+    }
+
+    public void transferir(Pedido p) {
+        String reserva = risco.reservar(java.util.UUID.randomUUID().toString(), p.bancoOrigem(), p.contaOrigem(), p.centavos());
+        String debito = bancos.debitar(java.util.UUID.randomUUID().toString(), p.bancoOrigem(), p.contaOrigem(), p.centavos());
+        if (cairDepoisDoDebito) throw new Orquestrador.QuedaDoProcesso();
+        try {
+            bancos.creditar(java.util.UUID.randomUUID().toString(), p.bancoDestino(), p.contaDestino(), p.centavos());
+        } catch (RuntimeException e) {
+            bancos.estornar(java.util.UUID.randomUUID().toString(), p.bancoOrigem(), debito);
+            risco.liberar(java.util.UUID.randomUUID().toString(), reserva);
+            throw e;
+        }
+        ledger.lancar(java.util.UUID.randomUUID().toString(), p.contaOrigem(), p.contaDestino(), p.centavos());
+    }
+}</pre></div>
+      <div class="bloco"><span class="rotulo depois">depois: o estado gravado, Transferencia.java</span><pre class="codigo" data-regiao="04-saga-de-transferencia/nucleo/src/main/java/exemplos/saga/Transferencia.java#estado-da-saga">/**
+ * O estado da saga, gravado depois de cada passo. É o que permite retomar depois de uma
+ * queda: quem retoma lê este registro e sabe exatamente o que já foi feito e o que falta
+ * (ou o que falta desfazer). Sem ele, uma queda no meio deixa dinheiro debitado e nunca
+ * creditado, e ninguém sabe.
+ */
+public static final class Estado {
+    public final Pedido pedido;
+    public Status status = Status.EM_ANDAMENTO;
+    public int proximoPasso;               // índice do próximo passo a executar
+    public String idReserva;
+    public String idDebito;
+    public String idCredito;
+    public String motivoDaFalha;
+    public final List&lt;String&gt; historico = new ArrayList&lt;&gt;();
+
+    public Estado(Pedido pedido) {
+        this.pedido = pedido;
+    }
+
+    /** Chave de idempotência de um passo: a mesma em toda repetição daquele passo desta saga. */
+    public String chave(String passo) {
+        return pedido.id() + ":" + passo;
+    }
+
+    public Estado copia() {
+        Estado e = new Estado(pedido);
+        e.status = status;
+        e.proximoPasso = proximoPasso;
+        e.idReserva = idReserva;
+        e.idDebito = idDebito;
+        e.idCredito = idCredito;
+        e.motivoDaFalha = motivoDaFalha;
+        e.historico.addAll(historico);
+        return e;
+    }
+}</pre></div>
+    </div>
+    <div class="codigo-par">
+      <div class="bloco"><span class="rotulo">Orquestrador.java</span><pre class="codigo" data-regiao="04-saga-de-transferencia/nucleo/src/main/java/exemplos/saga/Orquestrador.java#conduzir">private Estado conduzir(Estado e) {
+    while (e.status == Status.EM_ANDAMENTO &amp;&amp; e.proximoPasso &lt; PASSOS.size()) {
+        Passo passo = PASSOS.get(e.proximoPasso);
+        try {
+            executarComRetry(passo, e);
+        } catch (FalhaDefinitiva | FalhaTransitoria falha) {
+            if (passo.natureza() == Natureza.REPETIVEL) {
+                // Depois do pivô não se desfaz nada: fica em andamento para ser retomada.
+                e.historico.add("passo %s ainda falhando (%s); será retomado".formatted(passo.nome(), falha.getMessage()));
+                repositorio.salvar(e);
+                return e;
+            }
+            e.motivoDaFalha = passo.nome() + ": " + falha.getMessage();
+            e.status = Status.COMPENSANDO;
+            e.historico.add("falhou em " + passo.nome() + " -&gt; compensando");
+            repositorio.salvar(e);
+            break;
+        }
+        if (e.proximoPasso == cairDepoisDoPasso) {
+            cairDepoisDoPasso = -1;
+            throw new QuedaDoProcesso(); // o passo aconteceu, mas o estado não foi gravado
+        }
+        e.proximoPasso++;
+        e.historico.add("ok: " + passo.nome());
+        repositorio.salvar(e);                 // grava DEPOIS de cada passo
+    }
+    if (e.status == Status.COMPENSANDO) {
+        compensar(e);
+    } else if (e.proximoPasso == PASSOS.size()) {
+        e.status = Status.CONCLUIDA;
+        repositorio.salvar(e);
+    }
+    return e;
+}</pre></div>
+      <div class="bloco"><span class="rotulo">Orquestrador.java</span><pre class="codigo" data-regiao="04-saga-de-transferencia/nucleo/src/main/java/exemplos/saga/Orquestrador.java#compensar">/**
+ * Desfaz, na ordem inversa, os passos compensáveis que chegaram a ser feitos. Compensações
+ * também podem falhar e também são repetidas; se mesmo assim não derem certo, a saga fica
+ * FALHOU e precisa de gente (é o "dead letter" de uma saga).
+ */
+private void compensar(Estado e) {
+    try {
+        if (e.idDebito != null) {
+            repetirAteDar(() -&gt; bancos.estornar(e.chave("estornar"), e.pedido.bancoOrigem(), e.idDebito));
+            e.historico.add("compensado: estorno do débito " + e.idDebito);
+            e.idDebito = null;
+            repositorio.salvar(e);
+        }
+        if (e.idReserva != null) {
+            repetirAteDar(() -&gt; risco.liberar(e.chave("liberar"), e.idReserva));
+            e.historico.add("compensado: reserva " + e.idReserva + " liberada");
+            e.idReserva = null;
+            repositorio.salvar(e);
+        }
+        e.status = Status.COMPENSADA;
+    } catch (RuntimeException falhaNaCompensacao) {
+        e.status = Status.FALHOU;
+        e.historico.add("COMPENSAÇÃO FALHOU, precisa de intervenção: " + falhaNaCompensacao.getMessage());
+    }
+    repositorio.salvar(e);
+}</pre></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Queda no meio e retomada</h2>
+    <figure>
+      <pre class="mermaid">
+sequenceDiagram
+  participant O as Orquestrador
+  participant Rep as estado da saga
+  participant Au as Aurora
+  participant Bo as Borealis
+  O->>Rep: grava passo 0 (início)
+  O->>Au: reservar (chave trf-001:reservar)
+  O->>Rep: grava passo 1
+  O->>Au: debitar (chave trf-001:debitar)
+  Note over O: o processo morre aqui,<br/>antes de gravar o passo 2
+  Note over O: ... reinicia, lista sagas inacabadas
+  O->>Rep: lê trf-001: próximo passo = debitar
+  O->>Au: debitar (MESMA chave)
+  Au-->>O: já feito: devolve o mesmo id, não debita de novo
+  O->>Bo: creditar
+  O->>Rep: grava CONCLUIDA
+      </pre>
+      <figcaption>Gravar depois de cada passo garante que nenhum passo é esquecido; a chave por passo garante que um passo repetido não tem efeito dobrado. As duas coisas juntas dão "efetivamente uma vez".</figcaption>
+    </figure>
+  </section>
+
+  <section>
+    <h2>Simulador</h2>
+    <div class="sim">
+      <div class="controles">
+        <div><span class="hint">O que dá errado</span><div class="botoes" id="cenarios">
+          <button type="button" data-c="nada" aria-pressed="true">nada</button>
+          <button type="button" data-c="recusa">destino recusa o crédito</button>
+          <button type="button" data-c="queda">processo cai depois do débito</button>
+          <button type="button" data-c="ledger">ledger fora do ar</button>
+        </div></div>
+        <div><span class="hint">Orquestração</span><div class="botoes" id="modos">
+          <button type="button" data-m="ingenua">ingênua</button>
+          <button type="button" data-m="saga" aria-pressed="true">saga com estado</button>
+        </div></div>
+        <button type="button" class="primario" id="sgRodar">executar</button>
+      </div>
+      <div class="placar">
+        <div><b id="sgOri">R$ 1.500</b><span>Aurora (origem)</span></div>
+        <div><b id="sgDes">R$ 500</b><span>Borealis (destino)</span></div>
+        <div><b id="sgTot">R$ 2.000</b><span>total (não pode mudar)</span></div>
+        <div><b id="sgSt">-</b><span>status da saga</span></div>
+      </div>
+      <div class="log" id="sgLog"></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>A mesma saga no Temporal</h2>
+    <p>O Temporal é um motor de execução durável. Você escreve o workflow como um método comum; o servidor grava cada passo num histórico e, se o worker morrer, outro worker reexecuta o método, reaproveitando os resultados já gravados. Some o repositório de sagas, a retomada e o laço de retry: compare o tamanho dos dois.</p>
+    <div class="bloco"><span class="rotulo">app-temporal: TransferenciaWorkflowImpl.java</span><pre class="codigo" data-regiao="04-saga-de-transferencia/app-temporal/src/main/java/exemplos/saga/temporal/TransferenciaWorkflowImpl.java#workflow">/**
+ * A saga de transferência no Temporal. Compare com {@code exemplos.saga.Orquestrador}: a regra
+ * é a mesma, mas sumiram a gravação de estado, a retomada e o laço de retry. O Temporal faz as três.
+ */
+public class TransferenciaWorkflowImpl implements TransferenciaWorkflow {
+
+    /** Passos antes do pivô: algumas tentativas; falha de negócio não é repetida. */
+    private final Atividades antesDoPivo = Workflow.newActivityStub(Atividades.class, ActivityOptions.newBuilder()
+            .setStartToCloseTimeout(Duration.ofSeconds(10))
+            .setRetryOptions(RetryOptions.newBuilder()
+                    .setInitialInterval(Duration.ofMillis(200))
+                    .setBackoffCoefficient(2)
+                    .setMaximumAttempts(4)
+                    .setDoNotRetry(Portas.FalhaDefinitiva.class.getName())
+                    .build())
+            .build());
+
+    /** Passos depois do pivô e compensações: repetem até dar, por até um dia. */
+    private final Atividades paraFrente = Workflow.newActivityStub(Atividades.class, ActivityOptions.newBuilder()
+            .setStartToCloseTimeout(Duration.ofSeconds(10))
+            .setScheduleToCloseTimeout(Duration.ofDays(1))
+            .setRetryOptions(RetryOptions.newBuilder()
+                    .setInitialInterval(Duration.ofSeconds(1))
+                    .setBackoffCoefficient(2)
+                    .setMaximumInterval(Duration.ofMinutes(5))
+                    .build())
+            .build());
+
+    private final List&lt;String&gt; historico = new ArrayList&lt;&gt;();
+
+    @Override
+    public Resultado transferir(Pedido p) {
+        String id = Workflow.getInfo().getWorkflowId();
+        Saga saga = new Saga(new Saga.Options.Builder().setParallelCompensation(false).build());
+        String idReserva;
+        try {
+            idReserva = antesDoPivo.reservar(id + ":reservar", p.bancoOrigem(), p.contaOrigem(), p.centavos());
+            saga.addCompensation(paraFrente::liberar, id + ":liberar", idReserva);
+            historico.add("ok: reservar");
+
+            String idDebito = antesDoPivo.debitar(id + ":debitar", p.bancoOrigem(), p.contaOrigem(), p.centavos());
+            saga.addCompensation(paraFrente::estornar, id + ":estornar", p.bancoOrigem(), idDebito);
+            historico.add("ok: debitar");
+
+            antesDoPivo.creditar(id + ":creditar", p.bancoDestino(), p.contaDestino(), p.centavos()); // pivô
+            historico.add("ok: creditar");
+        } catch (ActivityFailure falha) {
+            historico.add("falhou: " + falha.getCause().getMessage() + " -&gt; compensando");
+            saga.compensate(); // executa as compensações registradas, da última para a primeira
+            historico.add("compensada");
+            return new Resultado("COMPENSADA", falha.getCause().getMessage(), List.copyOf(historico));
+        }
+
+        // Depois do pivô: só para a frente. Se o ledger ficar fora do ar por horas, o workflow
+        // simplesmente espera (sem ocupar thread) e continua quando ele voltar.
+        paraFrente.lancar(id + ":lancar", p.bancoOrigem() + "/" + p.contaOrigem(), p.bancoDestino() + "/" + p.contaDestino(), p.centavos());
+        historico.add("ok: lancar");
+        paraFrente.liberar(id + ":encerrarReserva", idReserva);
+        historico.add("ok: encerrarReserva");
+        return new Resultado("CONCLUIDA", null, List.copyOf(historico));
+    }
+
+    @Override
+    public List&lt;String&gt; historico() {
+        return List.copyOf(historico);
+    }
+}</pre></div>
+    <div class="nota">O código do workflow precisa ser determinístico: nada de <code>Math.random</code>, <code>System.currentTimeMillis</code>, <code>Thread.sleep</code> ou I/O direto. Use <code>Workflow.*</code> e atividades. É a regra que o Temporal cobra em troca da durabilidade.</div>
+    <div class="tabela"><table>
+      <thead><tr><th></th><th>Orquestrador à mão</th><th>Temporal</th><th>Coreografia (eventos)</th></tr></thead>
+      <tbody>
+        <tr><td>Estado</td><td>tabela sua</td><td>histórico no servidor</td><td>espalhado nos serviços</td></tr>
+        <tr><td>Retomada</td><td>você escreve</td><td>automática</td><td>cada serviço reage ao evento</td></tr>
+        <tr><td>Visibilidade</td><td>o que você registrar</td><td>UI com cada passo e tentativa</td><td>difícil: precisa de tracing</td></tr>
+        <tr><td>Custo</td><td>código e testes</td><td>mais um sistema para operar</td><td>acoplamento por eventos</td></tr>
+        <tr><td>Quando</td><td>uma ou duas sagas simples</td><td>muitas sagas, longas, com prazos</td><td>poucos passos, times independentes</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <section>
+    <h2>Saída da demo do núcleo</h2>
+    <pre class="saida" data-saida="04-saga">1. Caminho feliz, com 2 falhas transitórias no crédito
+  resultado: CONCLUIDA
+    - ok: reservar
+    - ok: debitar
+    - ok: creditar
+    - ok: lancar
+    - ok: encerrarReserva
+  saldos: aurora/ana-001 R$ 1.300,00, borealis/ana-101 R$ 700,00; reservas abertas: 0; lançamentos no ledger: 1
+
+2. A conta de destino recusa o crédito (falha definitiva antes do pivô)
+  resultado: COMPENSADA (creditar: conta de destino recusou o crédito: borealis/ana-101)
+    - ok: reservar
+    - ok: debitar
+    - falhou em creditar -&gt; compensando
+    - compensado: estorno do débito deb-1
+    - compensado: reserva rsv-1 liberada
+  saldos: aurora/ana-001 R$ 1.500,00, borealis/ana-101 R$ 500,00; reservas abertas: 0; lançamentos no ledger: 0
+
+3. O processo morre logo depois do débito
+  ingênua: origem R$ 1.300,00, destino R$ 500,00 -&gt; R$ 200,00 sumiram e não há registro para retomar
+  orquestrada, logo após a queda: origem R$ 1.300,00, destino R$ 500,00, saga EM_ANDAMENTO no passo 1
+  ao reiniciar, 1 saga inacabada encontrada; retomando...
+  resultado: CONCLUIDA
+    - ok: reservar
+    - ok: debitar
+    - ok: creditar
+    - ok: lancar
+    - ok: encerrarReserva
+  saldos: aurora/ana-001 R$ 1.300,00, borealis/ana-101 R$ 700,00; reservas abertas: 0; lançamentos no ledger: 1
+  operações nos bancos: 2 (o débito repetido na retomada não debitou de novo: mesma chave)
+
+4. O ledger fica fora do ar depois do crédito (depois do pivô)
+  saga EM_ANDAMENTO, parada no passo 3. Nada é desfeito: o crédito já aconteceu.
+  resultado: CONCLUIDA
+    - ok: reservar
+    - ok: debitar
+    - ok: creditar
+    - passo lancar ainda falhando (ledger fora do ar); será retomado
+    - ok: lancar
+    - ok: encerrarReserva
+  saldos: aurora/ana-001 R$ 1.300,00, borealis/ana-101 R$ 700,00; reservas abertas: 0; lançamentos no ledger: 1</pre>
+  </section>
+
+  <section>
+    <h2>Limites</h2>
+    <ul>
+      <li>Sagas não têm isolamento: entre o débito e o estorno, alguém pode ver o saldo reduzido. É por isso que a reserva na Risk Engine vem antes de tudo.</li>
+      <li>Compensação pode falhar. O estado <code>FALHOU</code> existe para isso e precisa de alerta e de gente.</li>
+      <li>O repositório de sagas do núcleo é em memória. Numa tabela, grave o estado e o efeito do passo com o mesmo cuidado da outbox (exemplo 03).</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Exercícios para evoluir</h2>
+    <div class="exercicio"><span class="nivel">básico</span><p>Adicione um prazo: se a transferência não concluir em 10 minutos, compense (no núcleo, com relógio injetado; no Temporal, com <code>Workflow.newTimer</code> e <code>Async</code>).</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>Implemente a versão coreografada: cada passo publica um evento e o próximo serviço reage. Escreva o mesmo teste de "queda em qualquer passo" e compare.</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>Troque os falsos das atividades por clientes HTTP do conector (01) e da Risk Engine (02) e rode contra o simulador com caos.</p></div>
+    <div class="exercicio"><span class="nivel">avançado</span><p>Versione o workflow: mude a ordem de dois passos com <code>Workflow.getVersion</code> sem quebrar os workflows que já estão em andamento.</p></div>
+  </section>
+
+  <section>
+    <h2>Perguntas de entrevista</h2>
+    <details><summary>Saga ou two-phase commit?</summary><p>2PC precisa que todos os participantes suportem o protocolo e travem recursos até o fim; bancos externos não fazem isso. A saga aceita consistência eventual e troca o rollback por compensações de negócio.</p></details>
+    <details><summary>Como escolher o pivô?</summary><p>É o passo a partir do qual desfazer é mais caro ou impossível. Tudo que pode falhar por regra de negócio deve vir antes dele; depois dele, só passos que falham por indisponibilidade.</p></details>
+    <details><summary>Por que cada passo tem a sua chave de idempotência?</summary><p>Porque, numa retomada, o passo cujo fim não foi gravado vai ser executado de novo. A chave faz o banco devolver o resultado da primeira execução em vez de repetir o efeito.</p></details>
+  </section>
+
+  <section>
+    <h2>Rodando</h2>
+    <pre class="saida">./mvnw -q -pl 04-saga-de-transferencia/nucleo compile exec:java     # demo do orquestrador
+./mvnw -q -pl 04-saga-de-transferencia/nucleo test
+
+# Temporal: testes com servidor em memória (não precisa de Docker)
+./mvnw -Pframeworks -pl 04-saga-de-transferencia/app-temporal -am verify
+# demo contra o servidor do compose (UI em http://localhost:8233)
+docker compose up -d temporal
+./mvnw -q -Pframeworks -pl 04-saga-de-transferencia/app-temporal exec:java</pre>
+  </section>
+</main>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  let cenario = "nada", modo = "saga";
+  const r = (c) => "R$ " + c.toLocaleString("pt-BR");
+  function escolher(grupo, attr, set) {
+    for (const b of document.querySelectorAll(`#${grupo} button`)) b.addEventListener("click", () => {
+      set(b.dataset[attr]);
+      for (const o of document.querySelectorAll(`#${grupo} button`)) o.setAttribute("aria-pressed", String(o === b));
+    });
+  }
+  escolher("cenarios", "c", (v) => (cenario = v));
+  escolher("modos", "m", (v) => (modo = v));
+  $("sgRodar").addEventListener("click", () => {
+    let ori = 1500, des = 500, st = "", l = [];
+    const p = (m) => l.push(m);
+    p("reservar R$ 200 na Risk Engine: ok");
+    ori -= 200; p("debitar R$ 200 da Aurora: ok");
+    if (cenario === "queda") {
+      p("** o processo morre **");
+      if (modo === "ingenua") { st = "perdida"; p("ao reiniciar: nenhum registro desta transferência. R$ 200 sumiram."); }
+      else { p("ao reiniciar: saga trf-001 inacabada, próximo passo = debitar"); p("debitar de novo com a MESMA chave: o banco devolve o débito já feito"); des += 200; p("creditar no Borealis: ok"); p("lançar no ledger: ok"); p("encerrar reserva: ok"); st = "CONCLUIDA"; }
+    } else if (cenario === "recusa") {
+      p("creditar no Borealis: conta encerrada (falha definitiva)");
+      ori += 200; p("compensar: estornar o débito na Aurora"); p("compensar: liberar a reserva"); st = "COMPENSADA";
+    } else {
+      des += 200; p("creditar no Borealis: ok (pivô: daqui não se volta)");
+      if (cenario === "ledger") {
+        if (modo === "ingenua") { p("lançar no ledger: erro. A exceção sobe e o lançamento nunca é feito."); st = "sem ledger"; }
+        else { p("lançar no ledger: fora do ar. A saga fica EM_ANDAMENTO, nada é desfeito"); p("... o ledger volta; a saga é retomada"); p("lançar no ledger: ok"); p("encerrar reserva: ok"); st = "CONCLUIDA"; }
+      } else { p("lançar no ledger: ok"); p("encerrar reserva: ok"); st = "CONCLUIDA"; }
+    }
+    $("sgOri").textContent = r(ori); $("sgDes").textContent = r(des); $("sgTot").textContent = r(ori + des); $("sgSt").textContent = st;
+    $("sgLog").textContent = l.map((x, i) => `${i + 1}. ${x}`).join("\n");
+  });
+})();
+</script>
+</body>
+</html>

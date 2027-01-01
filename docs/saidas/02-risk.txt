@@ -1,0 +1,23 @@
+
+1. Gasto duplo: 50 transações de R$ 80,00 ao mesmo tempo numa conta com R$ 1.000,00
+  ingênuo (check-then-act)     aprovadas: 50  total aprovado: R$ 4.000,00  <- aprovou mais do que a conta tem
+  com reserva atômica          aprovadas: 12  total aprovado: R$ 960,00    ok, 12 x R$ 80 = R$ 960
+
+2. Idempotência: a API de pagamentos repete o mesmo pedido 5 vezes (timeouts)
+  5 pedidos, 1 decisão distinta, 1 reserva criada (sem idempotência seriam 5 tentativas de reservar R$ 60 de R$ 100)
+
+3. Frescor do dado e orçamento de leitura (300 ms)
+  saldo de 10 min, conector responde em 50 ms    -> APROVADA   em  52 ms  SALDO_OK: disponível R$ 450,00, já comprometido R$ 0,00
+  saldo de 10 min, conector lento (800 ms)       -> APROVADA   em 302 ms  SALDO_OK: disponível R$ 500,00, já comprometido R$ 0,00
+  saldo de 40 min, conector lento                -> EM_REVISAO em 301 ms  DADO_VELHO: saldo lido há 40 min (máximo 15 min)
+  sem saldo nenhum, conector lento               -> EM_REVISAO em 301 ms  SEM_DADO: nenhum saldo confiável e a leitura no banco não respondeu a tempo
+
+4. Ingestão fora de ordem: a leitura das 10:00:05 chega antes da das 10:00:03
+  aceitou a leitura atrasada? não. Saldo guardado: R$ 600,00 (o mais recente, não o último a chegar)
+
+5. Modo sombra: a política v2 (limite de R$ 3.000) decide junto com a v1 (R$ 5.000), sem efeito
+  8 decisões, 3 divergências. A v2 teria negado:
+    tx-s3 R$ 3.200,00 (v1: APROVADA)
+    tx-s4 R$ 4.100,00 (v1: APROVADA)
+    tx-s6 R$ 4.800,00 (v1: APROVADA)
+  Com esse relatório, o time de risco decide se a v2 vai para produção sabendo o custo.

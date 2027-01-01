@@ -1,0 +1,10 @@
+data;referencia;descricao;valor_centavos
+2027-01-04;DEP-9;depósito da Ana;150000
+2027-01-04;E2EPG1;pagamento loja do bairro;-12000
+2027-01-04;E2EPG2;pagamento assinatura;-4990
+2027-01-04;E2EPG3;pagamento aluguel;-30000
+2027-01-04;E2EPG4;pagamento farmácia;-2500
+2027-01-04;E2EPG5;pagamento mercado;-8000
+2027-01-04;E2EPG6;pagamento padaria;-1500
+2027-01-04;E2EPG7;pagamento banca;-3500
+2027-01-04;E2EPG8;pagamento feira;-5000

@@ -1,0 +1,42 @@
+# Infraestrutura local para os módulos com framework. As demos dos núcleos NÃO precisam disto.
+#   docker compose up -d            # tudo
+#   docker compose up -d postgres   # só o que precisar
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: exemplos
+      POSTGRES_USER: exemplos
+      POSTGRES_PASSWORD: exemplos
+    ports: ["5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U exemplos"]
+      interval: 5s
+      retries: 10
+
+  # Compatível com a API do Kafka, num binário só e sem ZooKeeper.
+  redpanda:
+    image: redpandadata/redpanda:latest
+    command:
+      - redpanda start --mode dev-container --smp 1
+      - --kafka-addr internal://0.0.0.0:9092,externo://0.0.0.0:19092
+      - --advertise-kafka-addr internal://redpanda:9092,externo://localhost:19092
+    ports: ["19092:19092"]
+
+  redpanda-console:
+    image: redpandadata/console:latest
+    environment:
+      KAFKA_BROKERS: redpanda:9092
+    ports: ["8090:8080"]
+    depends_on: [redpanda]
+
+  # Servidor de desenvolvimento do Temporal, com a interface web em http://localhost:8233
+  temporal:
+    image: temporalio/temporal:latest
+    command: ["server", "start-dev", "--ip", "0.0.0.0"]
+    ports: ["7233:7233", "8233:8233"]
+
+  # Grafana + Prometheus + Loki + Tempo + coletor OpenTelemetry numa imagem (http://localhost:3000)
+  observabilidade:
+    image: grafana/otel-lgtm:latest
+    ports: ["3000:3000", "4317:4317", "4318:4318"]

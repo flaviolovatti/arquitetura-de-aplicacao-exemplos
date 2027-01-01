@@ -1,0 +1,22 @@
+
+1. O app do cliente repete o POST 3 vezes (timeout no 4G)
+  sem idempotência: 3 pagamentos criados (cliente cobrado 3 vezes)
+  com Idempotency-Key: 1 pagamento, respostas iguais: sim (pg-a1ee72a9f4f2d989)
+
+2. A mesma chave reaproveitada com outro valor
+  HTTP 422: chave de idempotência já usada com outro pedido
+
+3. Dez requisições simultâneas com a mesma chave (o usuário clicou várias vezes)
+  respostas por status HTTP: {201=1, 409=9}; pagamentos criados: 1
+  (409 = "ainda em processamento, tente de novo"; as repetições depois do fim recebem o 201 original)
+
+4. O processo cai logo depois de gravar o pagamento
+  escrita dupla: 1 pagamento no banco, 0 evento no broker -> ninguém vai enviar este pagamento
+  outbox: o evento ficou gravado junto com o pagamento; ao reiniciar, o relay publicou 1 evento (PagamentoAprovado)
+
+5. O broker está fora do ar quando o pagamento é criado
+  a API respondeu 201 mesmo com o broker caído; relay: 0 publicado com o broker fora, 1 quando voltou
+
+6. Falha no meio da transação (depois do INSERT, antes do commit)
+  depois da falha: 0 pagamento, 0 evento (rollback desfez o INSERT)
+  o cliente repete com a mesma chave: HTTP 201, 1 pagamento, 1 evento

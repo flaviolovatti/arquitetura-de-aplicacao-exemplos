@@ -1,0 +1,12 @@
+Reconciliação: 7 linhas do extrato x 9 do ledger (0 ms)
+
+  ok exato          -R$ 120,00  banco aur-00102       <-> ledger E2EPG1
+  ok exato           -R$ 49,90  banco aur-00103       <-> ledger E2EPG2
+  ok exato          -R$ 300,00  banco aur-00104       <-> ledger E2EPG3
+  DIVERGÊNCIA          E2EPG4  -R$ 25,50 no banco, -R$ 25,00 no ledger (diferença -R$ 0,50)
+  ok tolerante     R$ 1.500,00  banco aur-00101       <-> ledger DEP-9
+  ok em lote        -R$ 100,00  banco aur-00106       <-> ledger E2EPG6 + E2EPG7 + E2EPG8
+  SÓ NO BANCO       -R$ 12,90  TAR-2027-01-04 "TARIFA DE MANUTENCAO"
+  SÓ NO LEDGER      -R$ 80,00  E2EPG5 "pagamento mercado" (ainda não liquidou?)
+
+5 conciliados, 3 pendências para investigar.

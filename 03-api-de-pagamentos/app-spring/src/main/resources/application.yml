@@ -1,0 +1,52 @@
+# Padrão: H2 em memória, Risk Engine em localhost:8083 e eventos só no log.
+# Com o docker-compose no ar:  ./mvnw -pl 03-api-de-pagamentos/app-spring spring-boot:run -Dspring-boot.run.profiles=postgres,kafka
+server:
+  port: 8084
+
+spring:
+  application:
+    name: api-de-pagamentos
+  datasource:
+    url: jdbc:h2:mem:pagamentos;MODE=PostgreSQL;DB_CLOSE_DELAY=-1
+  sql:
+    init:
+      mode: always
+  threads:
+    virtual:
+      enabled: true   # Tomcat e @Scheduled em virtual threads (Java 21+)
+
+exemplos:
+  risk-engine:
+    url: http://localhost:8083
+    timeout: 500ms
+  outbox:
+    topico: pagamentos.eventos
+    intervalo-ms: 500
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics,prometheus
+
+---
+spring:
+  config:
+    activate:
+      on-profile: postgres
+  datasource:
+    url: jdbc:postgresql://localhost:5432/exemplos
+    username: exemplos
+    password: exemplos
+
+---
+spring:
+  config:
+    activate:
+      on-profile: kafka
+  kafka:
+    bootstrap-servers: localhost:19092
+    producer:
+      acks: all            # só considera publicado quando as réplicas confirmaram
+      properties:
+        enable.idempotence: true

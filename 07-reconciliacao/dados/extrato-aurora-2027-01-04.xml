@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Extrato de exemplo no formato ISO 20022 camt.053 (subconjunto), com divergências de propósito. -->
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.08">
+  <BkToCstmrStmt>
+    <GrpHdr><MsgId>aurora-2027-01-04</MsgId><CreDtTm>2027-01-04T23:59:00Z</CreDtTm></GrpHdr>
+    <Stmt>
+      <Id>aurora-ana-001-2027-01-04</Id>
+      <Acct><Id><Othr><Id>ana-001</Id></Othr></Id></Acct>
+      <Ntry>
+        <NtryRef>aur-00101</NtryRef>
+        <Amt Ccy="BRL">1500.00</Amt>
+        <CdtDbtInd>CRDT</CdtDbtInd>
+        <Sts><Cd>BOOK</Cd></Sts>
+        <BookgDt><Dt>2027-01-03</Dt></BookgDt>
+        <AddtlNtryInf>TED RECEBIDA 0099 ANA</AddtlNtryInf>
+      </Ntry>
+      <Ntry>
+        <NtryRef>aur-00102</NtryRef>
+        <Amt Ccy="BRL">120.00</Amt>
+        <CdtDbtInd>DBIT</CdtDbtInd>
+        <Sts><Cd>BOOK</Cd></Sts>
+        <BookgDt><Dt>2027-01-04</Dt></BookgDt>
+        <NtryDtls><TxDtls><Refs><EndToEndId>E2EPG1</EndToEndId></Refs></TxDtls></NtryDtls>
+        <AddtlNtryInf>PAGAMENTO LOJA DO BAIRRO</AddtlNtryInf>
+      </Ntry>
+      <Ntry>
+        <NtryRef>aur-00103</NtryRef>
+        <Amt Ccy="BRL">49.90</Amt>
+        <CdtDbtInd>DBIT</CdtDbtInd>
+        <Sts><Cd>BOOK</Cd></Sts>
+        <BookgDt><Dt>2027-01-04</Dt></BookgDt>
+        <NtryDtls><TxDtls><Refs><EndToEndId>E2EPG2</EndToEndId></Refs></TxDtls></NtryDtls>
+        <AddtlNtryInf>PAGAMENTO ASSINATURA</AddtlNtryInf>
+      </Ntry>
+      <Ntry>
+        <NtryRef>aur-00104</NtryRef>
+        <Amt Ccy="BRL">300.00</Amt>
+        <CdtDbtInd>DBIT</CdtDbtInd>
+        <Sts><Cd>BOOK</Cd></Sts>
+        <BookgDt><Dt>2027-01-04</Dt></BookgDt>
+        <NtryDtls><TxDtls><Refs><EndToEndId>E2EPG3</EndToEndId></Refs></TxDtls></NtryDtls>
+        <AddtlNtryInf>PAGAMENTO ALUGUEL &amp; CONDOMINIO</AddtlNtryInf>
+      </Ntry>
+      <Ntry>
+        <NtryRef>aur-00105</NtryRef>
+        <Amt Ccy="BRL">25.50</Amt>
+        <CdtDbtInd>DBIT</CdtDbtInd>
+        <Sts><Cd>BOOK</Cd></Sts>
+        <BookgDt><Dt>2027-01-04</Dt></BookgDt>
+        <NtryDtls><TxDtls><Refs><EndToEndId>E2EPG4</EndToEndId></Refs></TxDtls></NtryDtls>
+        <AddtlNtryInf>PAGAMENTO FARMACIA</AddtlNtryInf>
+      </Ntry>
+      <Ntry>
+        <NtryRef>aur-00106</NtryRef>
+        <Amt Ccy="BRL">100.00</Amt>
+        <CdtDbtInd>DBIT</CdtDbtInd>
+        <Sts><Cd>BOOK</Cd></Sts>
+        <BookgDt><Dt>2027-01-04</Dt></BookgDt>
+        <AddtlNtryInf>LOTE PIX 3 PAGAMENTOS</AddtlNtryInf>
+      </Ntry>
+      <Ntry>
+        <NtryRef>TAR-2027-01-04</NtryRef>
+        <Amt Ccy="BRL">12.90</Amt>
+        <CdtDbtInd>DBIT</CdtDbtInd>
+        <Sts><Cd>BOOK</Cd></Sts>
+        <BookgDt><Dt>2027-01-04</Dt></BookgDt>
+        <AddtlNtryInf>TARIFA DE MANUTENCAO</AddtlNtryInf>
+      </Ntry>
+    </Stmt>
+  </BkToCstmrStmt>
+</Document>

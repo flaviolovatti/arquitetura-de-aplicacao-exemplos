@@ -1,0 +1,242 @@
+package adaptadores
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/flaviolovatti/arquitetura-de-aplicacao-exemplos/01-conector-bancario/conector"
+)
+
+// ================================================================ Aurora
+// API moderna: centavos inteiros, códigos HTTP corretos e Idempotency-Key.
+
+type Aurora struct{ base }
+
+func NovoAurora(url string, c *http.Client) *Aurora {
+	return &Aurora{base{nome: "aurora", url: url, cliente: c}}
+}
+
+func (a *Aurora) Nome() string               { return a.nome }
+func (a *Aurora) PagamentoIdempotente() bool { return true }
+
+func (a *Aurora) LerSaldo(ctx context.Context, conta string) (conector.Saldo, error) {
+	var r struct {
+		SaldoCentavos int64     `json:"saldo_centavos"`
+		AtualizadoEm  time.Time `json:"atualizado_em"`
+	}
+	status, cab, err := a.chamar(ctx, http.MethodGet, "/aurora/v1/contas/"+url.PathEscape(conta)+"/saldo", nil, nil, &r)
+	if err != nil {
+		return conector.Saldo{}, err
+	}
+	if status != http.StatusOK {
+		return conector.Saldo{}, a.falhaPorStatus(status, cab, "saldo")
+	}
+	return conector.Saldo{Banco: a.nome, Conta: conta, DisponivelCentavos: r.SaldoCentavos, LidoEm: r.AtualizadoEm}, nil
+}
+
+func (a *Aurora) Pagar(ctx context.Context, p conector.PedidoDePagamento) (conector.Recibo, error) {
+	var r struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+		Erro   string `json:"erro"`
+	}
+	corpo := map[string]any{"conta_origem": p.Conta, "valor_centavos": p.Centavos, "destino": p.Destino, "referencia": p.Referencia}
+	// A referência do pagamento É a chave de idempotência. Assim, qualquer repetição do mesmo
+	// pagamento, venha de onde vier (retry, usuário clicando duas vezes), cai no mesmo registro.
+	cab := map[string]string{"Idempotency-Key": p.Referencia}
+	status, h, err := a.chamar(ctx, http.MethodPost, "/aurora/v1/pagamentos", cab, corpo, &r)
+	if err != nil {
+		return conector.Recibo{}, err
+	}
+	switch status {
+	case http.StatusCreated, http.StatusOK:
+		return conector.Recibo{Banco: a.nome, IDNoBanco: r.ID, Status: r.Status}, nil
+	case http.StatusUnprocessableEntity:
+		return conector.Recibo{}, &conector.Falha{Tipo: conector.Definitiva, Banco: a.nome, Motivo: r.Erro}
+	default:
+		return conector.Recibo{}, a.falhaPorStatus(status, h, r.Erro)
+	}
+}
+
+// ================================================================ Borealis
+// Valores em texto com ponto, dois saldos diferentes e NENHUMA idempotência.
+
+type Borealis struct{ base }
+
+func NovoBorealis(url string, c *http.Client) *Borealis {
+	return &Borealis{base{nome: "borealis", url: url, cliente: c}}
+}
+
+func (b *Borealis) Nome() string               { return b.nome }
+func (b *Borealis) PagamentoIdempotente() bool { return false }
+
+func (b *Borealis) LerSaldo(ctx context.Context, conta string) (conector.Saldo, error) {
+	var r struct {
+		Balances []struct {
+			Type   string `json:"type"`
+			Amount string `json:"amount"`
+		} `json:"balances"`
+		AsOf time.Time `json:"asOf"`
+	}
+	status, cab, err := b.chamar(ctx, http.MethodGet, "/borealis/api/accounts/"+url.PathEscape(conta)+"/balances", nil, nil, &r)
+	if err != nil {
+		return conector.Saldo{}, err
+	}
+	if status != http.StatusOK {
+		return conector.Saldo{}, b.falhaPorStatus(status, cab, "balances")
+	}
+	// Procura o saldo "available". Usar o primeiro da lista (que é o "booked") é o tipo de
+	// bug que passa em todos os testes com dados bonitos e aparece em produção.
+	for _, bal := range r.Balances {
+		if bal.Type == "available" {
+			c, err := centavos(bal.Amount, '.')
+			if err != nil {
+				return conector.Saldo{}, &conector.Falha{Tipo: conector.Definitiva, Banco: b.nome, Motivo: "valor ilegível", Causa: err}
+			}
+			return conector.Saldo{Banco: b.nome, Conta: conta, DisponivelCentavos: c, LidoEm: r.AsOf}, nil
+		}
+	}
+	return conector.Saldo{}, &conector.Falha{Tipo: conector.Definitiva, Banco: b.nome, Motivo: "resposta sem saldo disponível"}
+}
+
+func (b *Borealis) Pagar(ctx context.Context, p conector.PedidoDePagamento) (conector.Recibo, error) {
+	var r struct {
+		PaymentID string `json:"paymentId"`
+		State     string `json:"state"`
+	}
+	corpo := map[string]string{"debtorAccount": p.Conta, "amount": texto(p.Centavos, "."), "creditor": p.Destino, "endToEndId": p.Referencia}
+	status, cab, err := b.chamar(ctx, http.MethodPost, "/borealis/api/payments", nil, corpo, &r)
+	if err != nil {
+		return conector.Recibo{}, err
+	}
+	if status != http.StatusAccepted {
+		return conector.Recibo{}, b.falhaPorStatus(status, cab, "payment")
+	}
+	// 202 quer dizer "recebi", não "paguei". O resultado final chega por webhook.
+	return conector.Recibo{Banco: b.nome, IDNoBanco: r.PaymentID, Status: "RECEBIDO"}, nil
+}
+
+// ConsultarPagamento procura um pagamento pela referência. É a única forma de resolver um
+// timeout num banco sem idempotência: perguntar antes de repetir.
+func (b *Borealis) ConsultarPagamento(ctx context.Context, referencia string) (conector.Recibo, bool, error) {
+	var r []struct {
+		PaymentID string `json:"paymentId"`
+		State     string `json:"state"`
+	}
+	status, cab, err := b.chamar(ctx, http.MethodGet, "/borealis/api/payments?endToEndId="+url.QueryEscape(referencia), nil, nil, &r)
+	if err != nil {
+		return conector.Recibo{}, false, err
+	}
+	if status != http.StatusOK {
+		return conector.Recibo{}, false, b.falhaPorStatus(status, cab, "consulta")
+	}
+	if len(r) == 0 {
+		return conector.Recibo{}, false, nil
+	}
+	return conector.Recibo{Banco: b.nome, IDNoBanco: r[0].PaymentID, Status: r[0].State}, true, nil
+}
+
+// ================================================================ Cerrado
+// Legado: HTTP 200 para tudo, erro num código do corpo, vírgula decimal e deduplicação por NSU.
+
+type Cerrado struct{ base }
+
+func NovoCerrado(url string, c *http.Client) *Cerrado {
+	return &Cerrado{base{nome: "cerrado", url: url, cliente: c}}
+}
+
+func (c *Cerrado) Nome() string { return c.nome }
+
+// PagamentoIdempotente é verdadeiro porque o Cerrado deduplica pelo NSU, e nós mandamos a
+// referência como NSU. A idempotência não é do banco nem nossa: é do contrato entre os dois.
+func (c *Cerrado) PagamentoIdempotente() bool { return true }
+
+type respostaCerrado struct {
+	Codigo    string `json:"codigo"`
+	Mensagem  string `json:"mensagem"`
+	Saldo     string `json:"saldo"`
+	Protocolo string `json:"protocolo"`
+}
+
+// <regiao cerrado-codigos>
+
+// falhaCerrado traduz a tabela de códigos do banco legado. O HTTP 200 não quer dizer nada
+// aqui: quem decide se deu certo é o campo "codigo".
+func (c *Cerrado) falhaCerrado(r respostaCerrado) error {
+	switch r.Codigo {
+	case "00", "94": // 94 = NSU duplicado: o pagamento já existe, portanto para nós é sucesso
+		return nil
+	case "97": // excesso de requisições: o equivalente legado do HTTP 429
+		return &conector.Falha{Tipo: conector.Transitoria, Banco: c.nome, Motivo: r.Mensagem, RetryAfter: time.Second}
+	case "99": // sistema indisponível
+		return &conector.Falha{Tipo: conector.Transitoria, Banco: c.nome, Motivo: r.Mensagem}
+	default: // 51 saldo insuficiente/conta inexistente, 30 formato inválido...
+		return &conector.Falha{Tipo: conector.Definitiva, Banco: c.nome, Motivo: fmt.Sprintf("código %s: %s", r.Codigo, r.Mensagem)}
+	}
+}
+
+// </regiao cerrado-codigos>
+
+func (c *Cerrado) LerSaldo(ctx context.Context, conta string) (conector.Saldo, error) {
+	var r respostaCerrado
+	status, cab, err := c.chamar(ctx, http.MethodGet, "/cerrado/saldo?conta="+url.QueryEscape(conta), nil, nil, &r)
+	if err != nil {
+		return conector.Saldo{}, err
+	}
+	if status != http.StatusOK {
+		return conector.Saldo{}, c.falhaPorStatus(status, cab, "saldo")
+	}
+	if err := c.falhaCerrado(r); err != nil {
+		return conector.Saldo{}, err
+	}
+	v, err := centavos(r.Saldo, ',')
+	if err != nil {
+		return conector.Saldo{}, &conector.Falha{Tipo: conector.Definitiva, Banco: c.nome, Motivo: "saldo ilegível", Causa: err}
+	}
+	// O Cerrado não diz quando o saldo foi apurado; usamos a hora da leitura.
+	return conector.Saldo{Banco: c.nome, Conta: conta, DisponivelCentavos: v, LidoEm: time.Now().UTC()}, nil
+}
+
+func (c *Cerrado) Pagar(ctx context.Context, p conector.PedidoDePagamento) (conector.Recibo, error) {
+	var r respostaCerrado
+	corpo := map[string]string{"conta": p.Conta, "valor": texto(p.Centavos, ","), "favorecido": p.Destino, "nsu": p.Referencia}
+	status, cab, err := c.chamar(ctx, http.MethodPost, "/cerrado/transferencia", nil, corpo, &r)
+	if err != nil {
+		return conector.Recibo{}, err
+	}
+	if status != http.StatusOK {
+		return conector.Recibo{}, c.falhaPorStatus(status, cab, "transferencia")
+	}
+	if err := c.falhaCerrado(r); err != nil {
+		return conector.Recibo{}, err
+	}
+	return conector.Recibo{Banco: c.nome, IDNoBanco: r.Protocolo, Status: "RECEBIDO"}, nil
+}
+
+// ================================================================ dinheiro em texto
+
+func centavos(s string, sep byte) (int64, error) {
+	inteiro, frac, _ := strings.Cut(strings.TrimSpace(s), string(sep))
+	if len(frac) > 2 {
+		return 0, fmt.Errorf("mais de duas casas: %q", s)
+	}
+	frac = (frac + "00")[:2]
+	i, err := strconv.ParseInt(inteiro, 10, 64)
+	if err != nil {
+		return 0, err
+	}
+	f, _ := strconv.ParseInt(frac, 10, 64)
+	if i < 0 || strings.HasPrefix(inteiro, "-") {
+		return i*100 - f, nil
+	}
+	return i*100 + f, nil
+}
+
+func texto(c int64, sep string) string {
+	return fmt.Sprintf("%d%s%02d", c/100, sep, c%100)
+}

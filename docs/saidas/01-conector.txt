@@ -1,0 +1,43 @@
+
+A. Aurora trava 5% das requisições
+Sem timeout, quem chama fica preso até desistir (prazo de 2 s).
+  degrau                       ok   falhas  desconhecido  duplicados  req. ao banco       p99
+  1 ingênuo                   191        9             0           0            200    2.001s
+                         principais motivos: timeout (9)
+  2 timeout+retry             200        0             0           0            209     394ms
+  3 +critério+disjuntor       200        0             0           0            209     427ms
+  4 +limitador                200        0             0           0            209     430ms
+
+B. Borealis executa o pagamento e perde a resposta (15%)
+O Borealis não tem idempotência: repetir um POST sem resposta paga duas vezes.
+  degrau                       ok   falhas  desconhecido  duplicados  req. ao banco       p99
+  1 ingênuo                    79        3            18           0            100    3.002s
+                         principais motivos: banco indisponível (3)
+  2 timeout+retry             100        0             0          26            131    1.279s
+  3 +critério+disjuntor        99        0             1           0            130    1.701s
+  4 +limitador                100        0             0           0            131    1.556s
+
+C. Cerrado fora do ar (100% de erro)
+Retry sem disjuntor multiplica o tráfego justamente no banco que está caído.
+  degrau                       ok   falhas  desconhecido  duplicados  req. ao banco       p99
+  1 ingênuo                     0      300             0           0            300      22ms
+                         principais motivos: banco indisponível (300)
+  2 timeout+retry               0      300             0           0           1200     213ms
+                         principais motivos: banco indisponível (300)
+  3 +critério+disjuntor         0      300             0           0             20     108ms
+                         principais motivos: circuito aberto (300)
+  4 +limitador                  0      300             0           0             20     100ms
+                         principais motivos: circuito aberto (300)
+
+D. Rajada de 40 leituras no Cerrado, que aceita 10 por segundo
+Esperar a vez do nosso lado custa menos do que tomar recusas e retries.
+  degrau                       ok   falhas  desconhecido  duplicados  req. ao banco       p99
+  1 ingênuo                    10       30             0           0             40      22ms
+                         principais motivos: limite do banco (30)
+  2 timeout+retry              11       29             0           0            129     155ms
+                         principais motivos: limite do banco (29)
+  3 +critério+disjuntor        10       30             0           0             40    1.003s
+                         principais motivos: circuito aberto (30)
+  4 +limitador                 40        0             0           0             41     3.12s
+
+Leitura: 'desconhecido' = pagamento que pode ou não ter acontecido; 'duplicados' = pagamentos repetidos no banco.

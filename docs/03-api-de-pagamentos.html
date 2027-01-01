@@ -1,0 +1,476 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>03 · API de pagamentos</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;600&family=Space+Grotesk:wght@500;600;700&display=swap">
+<link rel="stylesheet" href="assets/estilo.css">
+<script type="module" src="assets/pagina.js"></script>
+</head>
+<body>
+<main>
+  <header class="topo">
+    <nav class="serie" aria-label="Páginas"></nav>
+    <span class="eyebrow">03 · entrada de pagamentos</span>
+    <h1>API de pagamentos</h1>
+    <p class="lede">A porta de entrada: recebe o pedido do app, consulta a Risk Engine, grava o pagamento e avisa o resto da plataforma. Duas técnicas carregam o exemplo: a chave de idempotência, para o cliente poder repetir sem medo, e a transactional outbox, para o pagamento e o aviso nascerem juntos.</p>
+    <div class="selos"><span class="selo java">Java 25</span><span class="selo">núcleo sem framework</span><span class="selo java">app-spring: Spring Boot 4 · JdbcClient · Kafka · Modulith</span><span class="selo aviso">app-spring não compilado no ambiente de geração</span></div>
+  </header>
+
+  <section>
+    <h2>Caso de uso</h2>
+    <div class="historia">
+      <p><strong>A Ana toca em "pagar" no metrô.</strong> O app manda o POST, o 4G cai, o app não recebe resposta e tenta de novo, duas vezes. Sem idempotência, são três pagamentos. Com ela, o segundo e o terceiro recebem a mesma resposta do primeiro.</p>
+      <p>Do lado do servidor, o pagamento foi gravado e o processo reiniciou num deploy antes de publicar o evento no Kafka. Sem outbox, o pagamento existe e ninguém vai enviá-lo ao banco. Com outbox, o evento foi gravado na mesma transação e sai assim que o processo volta.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Onde fica</h2>
+    <figure>
+      <pre class="mermaid">
+flowchart LR
+  app(["app"]) -->|POST + Idempotency-Key| ctrl
+  subgraph api["API de pagamentos"]
+    ctrl["controller<br/>Problem Details"] --> uc["CriarPagamento<br/>núcleo, sem Spring"]
+    uc --> idem[("chave_idempotencia")]
+    uc --> pg[("pagamento")]
+    uc --> ob[("outbox")]
+    relay["RelayDoOutbox<br/>@Scheduled"] --> ob
+  end
+  uc -->|antes da transação| risk["02 Risk Engine"]
+  relay -->|pelo menos uma vez| kafka[("Redpanda")]
+  kafka --> saga["04 Saga"]
+      </pre>
+      <figcaption>As três tabelas ficam no mesmo banco de dados, e é isso que permite gravar as três numa transação só.</figcaption>
+    </figure>
+  </section>
+
+  <section>
+    <h2>Idempotência: os quatro destinos de uma chave</h2>
+    <figure>
+      <pre class="mermaid">
+stateDiagram-v2
+  [*] --> EmAndamento: INSERT ganha a chave (PK)
+  EmAndamento --> Concluida: transação do pagamento commitou (resposta guardada junto)
+  EmAndamento --> [*]: falhou antes de ter efeito (chave liberada)
+  EmAndamento --> EmAndamento: outro pedido com a mesma chave recebe 409
+  EmAndamento --> Abandonada: passou o prazo sem concluir (o processo morreu)
+  Abandonada --> EmAndamento: próximo pedido assume a chave
+  Concluida --> Concluida: repetição recebe a resposta guardada
+      </pre>
+      <figcaption>O hash do pedido vai junto da chave. A mesma chave com outro corpo é 422: é erro do cliente, não repetição.</figcaption>
+    </figure>
+    <div class="bloco"><span class="rotulo">aplicacao/Portas.java</span><pre class="codigo" data-regiao="03-api-de-pagamentos/nucleo/src/main/java/exemplos/pagamentos/aplicacao/Portas.java#porta-idempotencia">/**
+ * Guarda as chaves de idempotência. O ciclo de uma chave:
+ * &lt;pre&gt;  (não existe) ──iniciar──▶ EM_ANDAMENTO ──concluir──▶ CONCLUIDA(resposta)&lt;/pre&gt;
+ * O hash do pedido é guardado junto: a mesma chave com outro corpo é erro do cliente, não
+ * repetição. Sem isso, um cliente que reaproveite chaves por engano recebe a resposta de
+ * outro pagamento achando que é a do seu.
+ */
+public interface ArmazemDeIdempotencia {
+    sealed interface Situacao {
+        record Nova() implements Situacao {}
+        record EmAndamento() implements Situacao {}
+        record Concluida(Resposta resposta) implements Situacao {}
+        record CorpoDiferente() implements Situacao {}
+    }
+
+    /** Tenta registrar a chave como em andamento. Tem que ser atômico (INSERT com chave única). */
+    Situacao iniciar(String chave, String hashDoPedido);
+
+    void concluir(String chave, Resposta resposta);
+
+    /** Desfaz o "em andamento" quando a operação falhou antes de ter efeito, para permitir nova tentativa. */
+    void liberar(String chave);
+}</pre></div>
+  </section>
+
+  <section>
+    <h2>O caso de uso inteiro</h2>
+    <div class="codigo-par">
+      <div class="bloco"><span class="rotulo antes">antes: CriarPagamentoIngenuo.java</span><pre class="codigo" data-regiao="03-api-de-pagamentos/nucleo/src/main/java/exemplos/pagamentos/aplicacao/CriarPagamentoIngenuo.java#ingenuo">/**
+ * A versão "antes", com os dois defeitos mais comuns em APIs de pagamento:
+ * &lt;ol&gt;
+ *   &lt;li&gt;sem idempotência: cada repetição do cliente (timeout, clique duplo, retry do app) cria
+ *       outro pagamento;&lt;/li&gt;
+ *   &lt;li&gt;escrita dupla (dual write): grava no banco e depois publica no broker, como duas
+ *       operações independentes. Se o processo cair entre as duas, o pagamento existe e
+ *       ninguém fica sabendo: a saga não envia, o ledger não lança.&lt;/li&gt;
+ * &lt;/ol&gt;
+ */
+public final class CriarPagamentoIngenuo {
+
+    private final RepositorioDePagamentos repositorio;
+    private final Publicador publicador;
+    private final Clock relogio;
+    /** Para a demo: simula o processo morrendo entre o INSERT e o publish. */
+    public volatile boolean cairDepoisDeGravar;
+
+    public CriarPagamentoIngenuo(RepositorioDePagamentos repositorio, Publicador publicador, Clock relogio) {
+        this.repositorio = repositorio;
+        this.publicador = publicador;
+        this.relogio = relogio;
+    }
+
+    public Resposta executar(PedidoDePagamento pedido) {
+        String id = "pg-" + UUID.randomUUID().toString().substring(0, 8);
+        var p = new Pagamento(id, pedido.banco(), pedido.conta(), pedido.valorCentavos(), pedido.destino(), "E2E" + id, relogio.instant());
+        p.aprovar(null);
+        repositorio.inserir(p);                                  // 1. grava (commit)
+        if (cairDepoisDeGravar) throw new IllegalStateException("processo caiu");
+        publicador.publicar(new Evento("PagamentoAprovado:" + id, "PagamentoAprovado", id, Map.of(), relogio.instant())); // 2. publica
+        return new Resposta(201, id, p.status().name(), null);
+    }
+}</pre></div>
+      <div class="bloco"><span class="rotulo depois">depois: CriarPagamento.java</span><pre class="codigo" data-regiao="03-api-de-pagamentos/nucleo/src/main/java/exemplos/pagamentos/aplicacao/CriarPagamento.java#criar-pagamento">public Resposta executar(String chaveDeIdempotencia, PedidoDePagamento pedido) {
+    if (chaveDeIdempotencia == null || chaveDeIdempotencia.isBlank()) {
+        return new Resposta(400, null, null, "cabeçalho Idempotency-Key é obrigatório");
+    }
+    switch (idempotencia.iniciar(chaveDeIdempotencia, hash(pedido))) {
+        case Situacao.Concluida c -&gt; { return c.resposta(); }          // repetição: mesma resposta
+        case Situacao.EmAndamento e -&gt; { return new Resposta(409, null, null, "pedido com esta chave ainda em processamento"); }
+        case Situacao.CorpoDiferente d -&gt; { return new Resposta(422, null, null, "chave de idempotência já usada com outro pedido"); }
+        case Situacao.Nova n -&gt; { }
+    }
+    try {
+        // O id é derivado da chave: se esta execução morrer no meio e o cliente repetir,
+        // a nova execução pede à Risk Engine a decisão da MESMA transação, e a Risk Engine
+        // (que também é idempotente) devolve a mesma reserva em vez de criar outra.
+        String id = "pg-" + hash(chaveDeIdempotencia).substring(0, 16);
+        DecisaoDeRisco decisao = risco.decidir(id, pedido.banco(), pedido.conta(), pedido.valorCentavos(), pedido.destino());
+
+        return transacao.executar(() -&gt; {
+            var p = new Pagamento(id, pedido.banco(), pedido.conta(), pedido.valorCentavos(), pedido.destino(),
+                    "E2E" + id.substring(3).toUpperCase(), relogio.instant());
+            String tipoDeEvento = switch (decisao) {
+                case DecisaoDeRisco.Aprovada a -&gt; { p.aprovar(a.idReserva()); yield "PagamentoAprovado"; }
+                case DecisaoDeRisco.Negada n -&gt; { p.negar(n.motivo()); yield "PagamentoNegado"; }
+                case DecisaoDeRisco.EmRevisao r -&gt; { p.mandarParaRevisao(r.motivo()); yield "PagamentoEmRevisao"; }
+            };
+            repositorio.inserir(p);
+            outbox.guardar(evento(tipoDeEvento, p));          // mesma transação do INSERT
+            var resposta = new Resposta(201, p.id(), p.status().name(), p.motivo());
+            idempotencia.concluir(chaveDeIdempotencia, resposta); // também na mesma transação
+            return resposta;
+        });
+    } catch (RuntimeException e) {
+        idempotencia.liberar(chaveDeIdempotencia); // nada foi gravado: o cliente pode tentar de novo
+        throw e;
+    }
+}</pre></div>
+    </div>
+    <figure>
+      <pre class="mermaid">
+sequenceDiagram
+  participant App
+  participant API as CriarPagamento
+  participant Idem as chave_idempotencia
+  participant Risk as Risk Engine
+  participant DB as pagamento + outbox
+  participant Relay
+  participant K as Kafka
+  App->>API: POST (chave K1)
+  API->>Idem: INSERT K1 (em andamento)
+  API->>Risk: decidir(pg-hash(K1))
+  Risk-->>API: APROVADA
+  API->>DB: BEGIN, INSERT pagamento, INSERT outbox, UPDATE K1 concluída, COMMIT
+  API-->>App: 201
+  App->>API: POST (chave K1) de novo
+  API->>Idem: K1 já concluída
+  API-->>App: 201 (a resposta guardada)
+  loop a cada 500 ms
+    Relay->>DB: SELECT pendentes ORDER BY posicao
+    Relay->>K: send(chave = id do pagamento).get()
+    Relay->>DB: UPDATE publicado_em
+  end
+      </pre>
+      <figcaption>Nenhuma chamada remota dentro da transação: a Risk Engine é consultada antes, e é idempotente pelo id da transação, que aqui é derivado da chave.</figcaption>
+    </figure>
+    <div class="bloco"><span class="rotulo">aplicacao/RelayDoOutbox.java</span><pre class="codigo" data-regiao="03-api-de-pagamentos/nucleo/src/main/java/exemplos/pagamentos/aplicacao/RelayDoOutbox.java#relay">/**
+ * Lê a outbox e publica no broker. Roda em laço (no Spring, um {@code @Scheduled}).
+ *
+ * &lt;p&gt;A garantia é "pelo menos uma vez": se o processo cair depois de publicar e antes de
+ * marcar como publicado, o evento sai de novo no próximo ciclo. Por isso todo consumidor
+ * precisa descartar duplicatas pelo id do evento (o exemplo 06 faz isso com uma inbox).
+ * "Exatamente uma vez" ponta a ponta não existe de graça: o que existe é pelo menos uma vez
+ * mais consumidor idempotente.
+ *
+ * &lt;p&gt;Se a publicação falhar, o relay para no evento que falhou e tenta de novo no próximo
+ * ciclo, para não publicar o evento seguinte antes dele (a ordem por pagamento importa).
+ *
+ * &lt;p&gt;Alternativa de mercado: em vez de um relay que consulta a tabela, usar CDC (Debezium)
+ * lendo o log de transações do Postgres. Menos carga no banco, mais uma peça para operar.
+ */
+public final class RelayDoOutbox {
+
+    private final Outbox outbox;
+    private final Publicador publicador;
+
+    public RelayDoOutbox(Outbox outbox, Publicador publicador) {
+        this.outbox = outbox;
+        this.publicador = publicador;
+    }
+
+    /** Publica o que estiver pendente. Devolve quantos eventos saíram. */
+    public int executarUmaVez() {
+        int publicados = 0;
+        for (Evento e : outbox.pendentes(100)) {
+            try {
+                publicador.publicar(e);
+            } catch (RuntimeException falha) {
+                break; // tenta de novo no próximo ciclo, a partir deste evento
+            }
+            outbox.marcarPublicado(e.id());
+            publicados++;
+        }
+        return publicados;
+    }
+}</pre></div>
+  </section>
+
+  <section>
+    <h2>Simulador</h2>
+    <div class="sim">
+      <div class="controles">
+        <div><span class="hint">Técnicas</span><div class="botoes">
+          <button type="button" id="sIdem" aria-pressed="false">idempotência</button>
+          <button type="button" id="sOutbox" aria-pressed="false">outbox</button>
+        </div></div>
+        <div><span class="hint">Ações</span><div class="botoes">
+          <button type="button" class="primario" id="sPost">app manda o POST</button>
+          <button type="button" id="sRetry">app repete (timeout)</button>
+          <button type="button" id="sCair">processo cai depois do INSERT</button>
+          <button type="button" id="sVolta">processo volta</button>
+          <button type="button" id="sZerar">zerar</button>
+        </div></div>
+      </div>
+      <div class="placar">
+        <div><b id="sPg">0</b><span>pagamentos na tabela</span></div>
+        <div><b id="sOb">0</b><span>eventos na outbox</span></div>
+        <div><b id="sK">0</b><span>eventos no Kafka</span></div>
+        <div id="sDifC"><b id="sDif">0</b><span>pagamentos sem aviso</span></div>
+      </div>
+      <div class="log" id="sLog"></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>O app-spring: só adaptadores</h2>
+    <p>O núcleo não importa nada do Spring. O módulo <code>app-spring</code> implementa as portas com <code>JdbcClient</code>, <code>TransactionTemplate</code>, <code>RestClient</code> e <code>KafkaTemplate</code>, expõe o controller e agenda o relay. O teste do Spring Modulith confere que os pacotes <code>api</code>, <code>persistencia</code>, <code>integracao</code> e <code>configuracao</code> não têm ciclos.</p>
+    <div class="nota">Este módulo foi escrito num ambiente sem acesso ao Maven Central e não foi compilado antes da entrega. O CI compila com <code>./mvnw -Pframeworks verify</code>; se algo da API do Spring Boot 4 tiver mudado, é lá que aparece.</div>
+    <div class="codigo-par">
+      <div class="bloco"><span class="rotulo">app-spring: Jdbc.java</span><pre class="codigo" data-regiao="03-api-de-pagamentos/app-spring/src/main/java/exemplos/pagamentos/spring/persistencia/Jdbc.java#idempotencia-jdbc">public record Idempotencia(JdbcClient jdbc, Clock relogio, Duration prazoDeAndamento) implements ArmazemDeIdempotencia {
+    @Override
+    public Situacao iniciar(String chave, String hash) {
+        try {
+            // A chave primária faz o trabalho pesado: de N inserts simultâneos, um ganha.
+            jdbc.sql("INSERT INTO chave_idempotencia (chave, hash_pedido, iniciada_em) VALUES (:c, :h, :t)")
+                    .param("c", chave).param("h", hash).param("t", ts(relogio.instant())).update();
+            return new Situacao.Nova();
+        } catch (DuplicateKeyException jaExiste) {
+            return jdbc.sql("SELECT * FROM chave_idempotencia WHERE chave = :c").param("c", chave)
+                    .query((rs, i) -&gt; situacao(rs, chave, hash)).single();
+        }
+    }
+
+    private Situacao situacao(ResultSet rs, String chave, String hash) throws SQLException {
+        if (!rs.getString("hash_pedido").equals(hash)) return new Situacao.CorpoDiferente();
+        if (rs.getObject("status_http") != null) {
+            return new Situacao.Concluida(new Resposta(rs.getInt("status_http"), rs.getString("pagamento_id"),
+                    rs.getString("estado"), rs.getString("detalhe")));
+        }
+        Instant iniciada = rs.getObject("iniciada_em", OffsetDateTime.class).toInstant();
+        if (Duration.between(iniciada, relogio.instant()).compareTo(prazoDeAndamento) &gt; 0) {
+            // Abandonada (o processo que a pegou morreu): assume, se ninguém assumiu antes.
+            int assumiu = jdbc.sql("UPDATE chave_idempotencia SET iniciada_em = :agora WHERE chave = :c AND iniciada_em = :antes AND status_http IS NULL")
+                    .param("agora", ts(relogio.instant())).param("c", chave).param("antes", ts(iniciada)).update();
+            if (assumiu == 1) return new Situacao.Nova();
+        }
+        return new Situacao.EmAndamento();
+    }</pre></div>
+      <div class="bloco"><span class="rotulo">app-spring: Jdbc.java</span><pre class="codigo" data-regiao="03-api-de-pagamentos/app-spring/src/main/java/exemplos/pagamentos/spring/persistencia/Jdbc.java#update-otimista">@Override
+public void atualizar(Pagamento p) {
+    // O WHERE com a versão lida é o controle otimista: se outra operação gravou antes,
+    // nenhuma linha é afetada e a operação perde, em vez de sobrescrever em silêncio.
+    int linhas = jdbc.sql("""
+            UPDATE pagamento SET status = :status, id_reserva = :reserva, motivo = :motivo, versao = versao + 1
+            WHERE id = :id AND versao = :versao""")
+            .param("status", p.status().name()).param("reserva", p.idReservaNoRisco()).param("motivo", p.motivo())
+            .param("id", p.id()).param("versao", p.versao())
+            .update();
+    if (linhas == 0) throw new Portas.ConflitoDeVersao(p.id());
+    p.versaoGravada(p.versao() + 1);
+}</pre></div>
+    </div>
+    <div class="codigo-par">
+      <div class="bloco"><span class="rotulo">app-spring: Integracoes.java</span><pre class="codigo" data-regiao="03-api-de-pagamentos/app-spring/src/main/java/exemplos/pagamentos/spring/integracao/Integracoes.java#cliente-risco">/**
+ * Cliente da Risk Engine (exemplo 02) com {@link RestClient}, o cliente HTTP síncrono do
+ * Spring 6.1+. Síncrono de propósito: com virtual threads, bloquear esperando a resposta
+ * não custa uma thread de plataforma, e o código fica linear.
+ *
+ * &lt;p&gt;Se a Risk Engine não responder, a exceção sobe, o caso de uso libera a chave de
+ * idempotência e o cliente recebe 500 e pode repetir. Não aprovamos "por via das dúvidas":
+ * a decisão de falhar aberto ou fechado é da Risk Engine, não de quem a chama.
+ */
+public record ClienteDeRiscoHttp(RestClient http) implements ClienteDeRisco {
+    record Motivo(String codigo, String descricao) {}
+    record RespostaRisco(String id_transacao, String decisao, String id_reserva, List&lt;Motivo&gt; motivos) {}
+
+    @Override
+    public DecisaoDeRisco decidir(String idTransacao, String banco, String conta, long valor, String destino) {
+        RespostaRisco r = http.post().uri("/v1/decisoes").contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("id_transacao", idTransacao, "banco", banco, "conta", conta, "valor_centavos", valor, "destino", destino))
+                .retrieve().body(RespostaRisco.class);
+        if (r == null) throw new IllegalStateException("Risk Engine respondeu sem corpo");
+        String motivo = r.motivos() == null || r.motivos().isEmpty() ? "" : r.motivos().getFirst().codigo();
+        return switch (r.decisao()) {
+            case "APROVADA" -&gt; new DecisaoDeRisco.Aprovada(r.id_reserva());
+            case "NEGADA" -&gt; new DecisaoDeRisco.Negada(motivo);
+            default -&gt; new DecisaoDeRisco.EmRevisao(motivo);
+        };
+    }
+}</pre></div>
+      <div class="bloco"><span class="rotulo">app-spring: Integracoes.java</span><pre class="codigo" data-regiao="03-api-de-pagamentos/app-spring/src/main/java/exemplos/pagamentos/spring/integracao/Integracoes.java#publicador-kafka">/**
+ * Publicador Kafka/Redpanda. A chave da mensagem é o id do pagamento: o Kafka garante ordem
+ * dentro de uma partição, e a mesma chave sempre cai na mesma partição, então os eventos de
+ * um pagamento chegam em ordem. O envio espera a confirmação do broker ({@code get}) para o
+ * relay só marcar como publicado o que o broker de fato guardou.
+ */
+public record PublicadorKafka(KafkaTemplate&lt;String, String&gt; kafka, String topico) implements Publicador {
+    @Override
+    public void publicar(Evento e) {
+        try {
+            kafka.send(topico, e.pagamentoId(), envelope(e)).get(5, TimeUnit.SECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(ie);
+        } catch (ExecutionException | TimeoutException falha) {
+            throw new IllegalStateException("falha ao publicar " + e.id(), falha);
+        }
+    }
+}</pre></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Saída da demo do núcleo</h2>
+    <pre class="saida" data-saida="03-pagamentos">1. O app do cliente repete o POST 3 vezes (timeout no 4G)
+  sem idempotência: 3 pagamentos criados (cliente cobrado 3 vezes)
+  com Idempotency-Key: 1 pagamento, respostas iguais: sim (pg-a1ee72a9f4f2d989)
+
+2. A mesma chave reaproveitada com outro valor
+  HTTP 422: chave de idempotência já usada com outro pedido
+
+3. Dez requisições simultâneas com a mesma chave (o usuário clicou várias vezes)
+  respostas por status HTTP: {201=1, 409=9}; pagamentos criados: 1
+  (409 = "ainda em processamento, tente de novo"; as repetições depois do fim recebem o 201 original)
+
+4. O processo cai logo depois de gravar o pagamento
+  escrita dupla: 1 pagamento no banco, 0 evento no broker -&gt; ninguém vai enviar este pagamento
+  outbox: o evento ficou gravado junto com o pagamento; ao reiniciar, o relay publicou 1 evento (PagamentoAprovado)
+
+5. O broker está fora do ar quando o pagamento é criado
+  a API respondeu 201 mesmo com o broker caído; relay: 0 publicado com o broker fora, 1 quando voltou
+
+6. Falha no meio da transação (depois do INSERT, antes do commit)
+  depois da falha: 0 pagamento, 0 evento (rollback desfez o INSERT)
+  o cliente repete com a mesma chave: HTTP 201, 1 pagamento, 1 evento</pre>
+  </section>
+
+  <section>
+    <h2>Quando não usar</h2>
+    <ul>
+      <li><strong>Outbox sem broker.</strong> Se ninguém consome eventos, a outbox é só uma tabela a mais. Comece quando houver um consumidor de verdade.</li>
+      <li><strong>Chave de idempotência gerada no servidor.</strong> Não protege nada: a repetição do cliente gera outra. A chave tem que nascer no cliente, antes do primeiro envio.</li>
+      <li><strong>Guardar a chave para sempre.</strong> Defina uma retenção (24 h a 7 dias é comum) e documente; depois disso, a mesma chave cria um pagamento novo.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Na vida real</h2>
+    <div class="grade">
+      <div class="caixa"><h3>CDC em vez de relay</h3><p>Debezium lê o log de transações do Postgres e publica a outbox sem consultas periódicas. Menos carga e menor latência; mais uma peça para operar.</p></div>
+      <div class="caixa"><h3>Spring Modulith</h3><p>Além de verificar fronteiras, ele tem um "event publication registry" que é uma outbox pronta para eventos entre módulos.</p></div>
+      <div class="caixa"><h3>Padrões de mercado</h3><p>O cabeçalho <code>Idempotency-Key</code> tem rascunho de padrão no IETF e é usado por Stripe, Adyen e várias APIs de Open Finance.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Exercícios para evoluir</h2>
+    <div class="exercicio"><span class="nivel">básico</span><p>Escreva o caso de uso <code>RegistrarResultadoDoBanco</code>: recebe LIQUIDADO ou REJEITADO (vindo do receptor de webhooks, exemplo 06), move o pagamento com controle otimista, grava o evento na outbox e pede à Risk Engine para encerrar a reserva.</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>Faça dois relays rodarem juntos sem publicar o mesmo evento duas vezes, com <code>SELECT ... FOR UPDATE SKIP LOCKED</code> no Postgres.</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>Troque o <code>schema.sql</code> por migrações Flyway e adicione um teste com Testcontainers (Postgres e Redpanda).</p></div>
+    <div class="exercicio"><span class="nivel">avançado</span><p>Publique o contrato com OpenAPI (springdoc) e gere um teste de contrato consumidor com Pact para a saga.</p></div>
+  </section>
+
+  <section>
+    <h2>Perguntas de entrevista</h2>
+    <details><summary>Por que não publicar no Kafka dentro da transação do banco?</summary><p>Porque são dois sistemas sem transação em comum. Se o commit do banco falhar depois do envio, há um evento de um pagamento que não existe; se o envio falhar depois do commit, há um pagamento sem evento. A outbox troca duas escritas em sistemas diferentes por duas escritas no mesmo banco, numa transação só.</p></details>
+    <details><summary>A outbox garante "exatamente uma vez"?</summary><p>Não: garante "pelo menos uma vez". Se o relay cair depois de publicar e antes de marcar, publica de novo. O efeito de "uma vez" vem do consumidor idempotente (inbox, chave natural).</p></details>
+    <details><summary>Dois pedidos simultâneos com a mesma chave: o que acontece?</summary><p>Um ganha o INSERT da chave (chave primária) e processa; o outro recebe 409 e tenta de novo depois, quando recebe a resposta guardada. A atomicidade vem do banco, não de um <code>if</code> no código.</p></details>
+  </section>
+
+  <section>
+    <h2>Rodando</h2>
+    <pre class="saida">./mvnw -q -pl 03-api-de-pagamentos/nucleo compile exec:java        # demo do núcleo
+./mvnw -q -pl 03-api-de-pagamentos/nucleo test
+
+# Spring Boot (H2 em memória, Risk Engine em :8083, eventos no log)
+./mvnw -q -Pframeworks -pl 03-api-de-pagamentos/app-spring -am install -DskipTests
+./mvnw -Pframeworks -pl 03-api-de-pagamentos/app-spring spring-boot:run
+curl -i -X POST localhost:8084/v1/pagamentos -H 'Idempotency-Key: 5f3e' -H 'Content-Type: application/json' \
+     -d '{"banco":"aurora","conta":"ana-001","valor_centavos":12000,"destino":"loja"}'
+
+# com Postgres e Redpanda do compose
+docker compose up -d postgres redpanda
+./mvnw -Pframeworks -pl 03-api-de-pagamentos/app-spring spring-boot:run -Dspring-boot.run.profiles=postgres,kafka</pre>
+  </section>
+</main>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  let idem = false, outbox = false, st;
+  const log = (m) => { st.log.push(m); $("sLog").textContent = st.log.slice(-12).join("\n"); };
+  function zerar() { st = { pagamentos: [], outbox: [], kafka: [], chaves: new Map(), caido: false, seq: 0, log: [] }; $("sLog").textContent = ""; desenhar(); }
+  function desenhar() {
+    $("sPg").textContent = st.pagamentos.length;
+    $("sOb").textContent = st.outbox.filter((e) => !e.publicado).length;
+    $("sK").textContent = st.kafka.length;
+    const avisados = new Set(st.kafka.map((e) => e.pg));
+    const sem = st.pagamentos.filter((p) => !avisados.has(p) && !st.outbox.some((e) => e.pg === p && !e.publicado)).length;
+    $("sDif").textContent = sem;
+    $("sDifC").className = sem ? "ruim" : "bom";
+  }
+  function relay() {
+    if (st.caido) return;
+    for (const e of st.outbox) if (!e.publicado) { st.kafka.push({ pg: e.pg }); e.publicado = true; log(`relay publicou o evento de ${e.pg}`); }
+  }
+  function post(cair) {
+    if (st.caido) { log("o processo está fora do ar: o app recebe erro de conexão"); return; }
+    const chave = "K1";
+    if (idem && st.chaves.has(chave)) { log(`chave ${chave} já concluída: 201 com a resposta guardada (${st.chaves.get(chave)})`); return; }
+    const pg = idem ? "pg-K1" : `pg-${++st.seq}`;
+    st.pagamentos.push(pg);
+    if (outbox) { st.outbox.push({ pg, publicado: false }); log(`transação: INSERT ${pg} + INSERT outbox${idem ? " + chave concluída" : ""}`); }
+    else log(`INSERT ${pg} (commit)`);
+    if (idem) st.chaves.set(chave, pg);
+    if (cair) { st.caido = true; log("o processo caiu antes de publicar"); desenhar(); return; }
+    if (outbox) relay();
+    else { st.kafka.push({ pg }); log(`publicou no Kafka direto (escrita dupla)`); }
+    desenhar();
+  }
+  $("sPost").addEventListener("click", () => post(false));
+  $("sRetry").addEventListener("click", () => { log("app repete o mesmo pedido"); post(false); });
+  $("sCair").addEventListener("click", () => post(true));
+  $("sVolta").addEventListener("click", () => { if (!st.caido) return; st.caido = false; log("processo voltou"); relay(); desenhar(); });
+  $("sZerar").addEventListener("click", zerar);
+  for (const [id, set] of [["sIdem", (v) => (idem = v)], ["sOutbox", (v) => (outbox = v)]]) {
+    $(id).addEventListener("click", () => { const v = $(id).getAttribute("aria-pressed") !== "true"; $(id).setAttribute("aria-pressed", String(v)); set(v); zerar(); });
+  }
+  zerar();
+})();
+</script>
+</body>
+</html>

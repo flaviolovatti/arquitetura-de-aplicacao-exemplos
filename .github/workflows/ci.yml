@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - run: go vet ./...
+      - run: go test -race ./...
+      - run: go run ./01-conector-bancario/cmd/demo && go run ./06-receptor-de-webhooks/cmd/demo
+
+  java-nucleos:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '25', cache: maven }
+      - run: ./mvnw -B verify
+      - run: ./mvnw -q -B -pl 02-risk-engine compile exec:java && ./mvnw -q -B -pl 03-api-de-pagamentos/nucleo compile exec:java && ./mvnw -q -B -pl 04-saga-de-transferencia/nucleo compile exec:java
+
+  java-frameworks:
+    # Spring Boot e Temporal. Job separado: se uma versão mudar de API, os núcleos continuam verdes.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '25', cache: maven }
+      - run: ./mvnw -B -Pframeworks verify
+
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: clippy }
+      - run: cargo test
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo run -q -p ledger && cargo run -q -p reconciliacao
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/docs.py

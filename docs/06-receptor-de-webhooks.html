@@ -1,0 +1,426 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>06 · Receptor de webhooks</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;600&family=Space+Grotesk:wght@500;600;700&display=swap">
+<link rel="stylesheet" href="assets/estilo.css">
+<script type="module" src="assets/pagina.js"></script>
+</head>
+<body>
+<main>
+  <header class="topo">
+    <nav class="serie" aria-label="Páginas"></nav>
+    <span class="eyebrow">06 · eventos que chegam de fora</span>
+    <h1>Receptor de webhooks</h1>
+    <p class="lede">Os bancos avisam as mudanças de status por webhook. Os avisos chegam duplicados, fora de ordem, em rajadas e, às vezes, de quem não é o banco. O receptor transforma isso num estado confiável.</p>
+    <div class="selos"><span class="selo go">Go · só biblioteca padrão</span><span class="selo">06-receptor-de-webhooks/</span></div>
+  </header>
+
+  <section>
+    <h2>Caso de uso</h2>
+    <div class="historia">
+      <p><strong>O Borealis manda três avisos sobre o pagamento da Ana:</strong> EM_PROCESSAMENTO, LIQUIDADO e de novo LIQUIDADO (ele não recebeu o nosso 200 a tempo e reenviou). O primeiro ficou preso num retry do lado deles e chega por último. Enquanto isso, alguém descobre a URL do webhook e manda um LIQUIDADO para um pagamento que o banco rejeitou.</p>
+      <p>O receptor ingênuo termina com o pagamento em EM_PROCESSAMENTO, aciona a API de pagamentos três vezes e aceita o aviso falso. O robusto termina em LIQUIDADO, aciona uma vez e recusa o falso com 401.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>O caminho de um aviso</h2>
+    <figure>
+      <pre class="mermaid">
+flowchart LR
+  b[("banco")] -->|POST /webhooks| ass{"assinatura HMAC<br/>e janela de 5 min"}
+  ass -- inválida --> r401["401: não insista"]
+  ass -- ok --> inbox{"id do evento<br/>já visto?"}
+  inbox -- sim --> r200["200: já temos"]
+  inbox -- não --> fila{"fila limitada<br/>tem vaga?"}
+  fila -- não --> r503["503 + Retry-After<br/>o banco reenvia depois"]
+  fila -- sim --> r202["202 aceito"]
+  r202 -.-> w["trabalhadores"]
+  w --> ver{"versão maior<br/>que a atual?"}
+  ver -- não --> obs["ignora: obsoleto"]
+  ver -- sim --> efeito["efeito: avisar a API de pagamentos<br/>com retry"]
+  efeito -- esgotou --> dlq[("fila de mensagens mortas")]
+  efeito -- ok --> est[("estado do pagamento")]
+      </pre>
+      <figcaption>Tudo antes do 202 é rápido (o banco tem timeout curto). O trabalho lento acontece depois, fora da requisição.</figcaption>
+    </figure>
+  </section>
+
+  <section>
+    <h2>Antes e depois</h2>
+    <div class="codigo-par">
+      <div class="bloco"><span class="rotulo antes">antes: receptor/http.go</span><pre class="codigo" data-regiao="06-receptor-de-webhooks/receptor/http.go#ingenuo">// ReceptorIngenuo é o webhook como muita gente escreve na primeira vez: confia no corpo,
+// processa tudo na hora e grava o último status que chegou.
+type ReceptorIngenuo struct {
+	Status      map[string]string
+	Processados int
+	Destino     Destino
+	mu          chan struct{}
+}
+
+func NovoReceptorIngenuo(destino Destino) *ReceptorIngenuo {
+	return &amp;ReceptorIngenuo{Status: map[string]string{}, Destino: destino, mu: make(chan struct{}, 1)}
+}
+
+func (ri *ReceptorIngenuo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	var ev Evento
+	if err := json.NewDecoder(r.Body).Decode(&amp;ev); err != nil { // sem assinatura: qualquer um pode mandar
+		http.Error(w, "inválido", http.StatusBadRequest)
+		return
+	}
+	if err := ri.Destino(r.Context(), ev); err != nil { // processa dentro da requisição
+		http.Error(w, "falhou", http.StatusInternalServerError) // o banco vai reenviar... e processar de novo
+		return
+	}
+	ri.mu &lt;- struct{}{}
+	ri.Status[ev.PagamentoID] = ev.Status // o último que chegou vence, mesmo sendo mais velho
+	ri.Processados++                      // duplicatas processadas de novo
+	&lt;-ri.mu
+	w.WriteHeader(http.StatusOK)
+}</pre></div>
+      <div class="bloco"><span class="rotulo depois">depois: receptor/http.go</span><pre class="codigo" data-regiao="06-receptor-de-webhooks/receptor/http.go#receber">// receber faz o mínimo possível antes de responder: autentica, deduplica e enfileira. O banco
+// tem timeout curto para webhooks (muitos usam 5 a 10 s); processar tudo aqui dentro faria o
+// banco desistir, reenviar, e gerar ainda mais duplicatas.
+func (rc *Receptor) receber(w http.ResponseWriter, r *http.Request) {
+	corpo, err := io.ReadAll(io.LimitReader(r.Body, 64&lt;&lt;10)) // limite de tamanho: ninguém manda 1 GB para cá
+	if err != nil {
+		http.Error(w, "corpo ilegível", http.StatusBadRequest)
+		return
+	}
+	if err := VerificarAssinatura(r.Header.Get("X-Assinatura"), corpo, rc.Segredos, rc.Agora(), rc.Janela); err != nil {
+		rc.Processador.Contadores.Invalidos.Add(1)
+		// 401 é resposta definitiva: o banco não deve insistir com a mesma assinatura.
+		http.Error(w, err.Error(), http.StatusUnauthorized)
+		return
+	}
+	var ev Evento
+	if err := json.Unmarshal(corpo, &amp;ev); err != nil || ev.IDEvento == "" {
+		http.Error(w, "evento inválido", http.StatusBadRequest)
+		return
+	}
+	if !rc.Inbox.Registrar(ev.IDEvento) {
+		// Duplicata: responde SUCESSO. Responder erro faria o banco reenviar para sempre.
+		rc.Processador.Contadores.Duplicados.Add(1)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if !rc.Processador.Enfileirar(ev) {
+		rc.Inbox.Esquecer(ev.IDEvento) // não foi aceito: quando o banco reenviar, tem que entrar
+		rc.Processador.Contadores.Recusados503.Add(1)
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, ErrFilaCheia.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	rc.Processador.Contadores.Aceitos.Add(1)
+	w.WriteHeader(http.StatusAccepted)
+}</pre></div>
+    </div>
+    <div class="bloco"><span class="rotulo">receptor/assinatura.go</span><pre class="codigo" data-regiao="06-receptor-de-webhooks/receptor/assinatura.go#verificar-assinatura">// VerificarAssinatura confere o cabeçalho "t=&lt;unix&gt;,v1=&lt;hex&gt;" contra o corpo recebido.
+//
+// Três detalhes que costumam ficar de fora:
+//   - o HMAC é calculado sobre o corpo CRU, byte a byte. Decodificar o JSON e serializar de
+//     novo muda espaços e ordem de campos, e a assinatura deixa de bater;
+//   - a comparação usa hmac.Equal (tempo constante). Um "==" comum responde mais rápido
+//     quando o primeiro byte já difere, e isso vaza informação para quem tenta adivinhar;
+//   - aceita mais de um segredo, para a rotação: durante a troca, o banco pode assinar com o
+//     novo e você ainda precisa aceitar o antigo por algumas horas.
+func VerificarAssinatura(cabecalho string, corpo []byte, segredos []string, agora time.Time, janela time.Duration) error {
+	var ts, v1 string
+	for _, parte := range strings.Split(cabecalho, ",") {
+		chave, valor, _ := strings.Cut(strings.TrimSpace(parte), "=")
+		switch chave {
+		case "t":
+			ts = valor
+		case "v1":
+			v1 = valor
+		}
+	}
+	segundos, err := strconv.ParseInt(ts, 10, 64)
+	if err != nil || v1 == "" {
+		return ErrAssinaturaAusente
+	}
+	recebida, err := hex.DecodeString(v1)
+	if err != nil {
+		return ErrAssinaturaAusente
+	}
+	// Confere a assinatura antes da janela: um timestamp só é confiável depois de autenticado.
+	valida := false
+	for _, s := range segredos {
+		mac := hmac.New(sha256.New, []byte(s))
+		mac.Write([]byte(ts))
+		mac.Write([]byte("."))
+		mac.Write(corpo)
+		if hmac.Equal(mac.Sum(nil), recebida) {
+			valida = true
+			break
+		}
+	}
+	if !valida {
+		return ErrAssinaturaInvalida
+	}
+	if d := agora.Sub(time.Unix(segundos, 0)); d &gt; janela || d &lt; -janela {
+		return ErrForaDaJanela
+	}
+	return nil
+}</pre></div>
+  </section>
+
+  <section>
+    <h2>Ordem: a versão decide, não a chegada</h2>
+    <figure>
+      <pre class="mermaid">
+sequenceDiagram
+  participant B as Banco
+  participant R as Receptor
+  participant E as Estado
+  B->>R: LIQUIDADO (versão 3)
+  R->>E: 3 maior que 0: aplica
+  B->>R: EM_PROCESSAMENTO (versão 2), atrasado
+  R->>E: 2 não é maior que 3: obsoleto, ignora
+  B->>R: LIQUIDADO (versão 3), reenvio
+  R-->>B: 200 (inbox: já visto)
+  Note over E: estado final: LIQUIDADO, um efeito só
+      </pre>
+    </figure>
+    <div class="codigo-par">
+      <div class="bloco"><span class="rotulo">receptor/estado.go</span><pre class="codigo" data-regiao="06-receptor-de-webhooks/receptor/estado.go#estados">// Estados guarda o status atual de cada pagamento e aplica eventos respeitando a versão.
+// "O último que chegou" não é "o mais recente": se o LIQUIDADO (v3) chega antes do
+// EM_PROCESSAMENTO (v2), aplicar na ordem de chegada faria o pagamento "voltar" para
+// em processamento, e quem consulta acharia que ele ainda não liquidou.
+type Estados struct {
+	mu    sync.Mutex
+	porID map[string]situacao
+}
+
+func NovosEstados() *Estados { return &amp;Estados{porID: map[string]situacao{}} }
+
+func (e *Estados) Aplicar(ev Evento) (Resultado, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	r, err := e.avaliar(ev)
+	if r == Aplicado {
+		e.porID[ev.PagamentoID] = situacao{status: ev.Status, versao: ev.Versao}
+	}
+	return r, err
+}
+
+// Avaliar diz o que Aplicar faria, sem mudar nada. O processador usa para não disparar
+// efeitos (avisar a API de pagamentos) por causa de um evento velho.
+func (e *Estados) Avaliar(ev Evento) (Resultado, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.avaliar(ev)
+}
+
+func (e *Estados) avaliar(ev Evento) (Resultado, error) {
+	atual := e.porID[ev.PagamentoID]
+	if ev.Versao &lt;= atual.versao {
+		return Obsoleto, nil
+	}
+	permitido := false
+	for _, s := range transicoesPermitidas[atual.status] {
+		if s == ev.Status {
+			permitido = true
+		}
+	}
+	if !permitido {
+		return Invalido, fmt.Errorf("pagamento %s: transição %q -&gt; %q não existe", ev.PagamentoID, atual.status, ev.Status)
+	}
+	return Aplicado, nil
+}</pre></div>
+      <div class="bloco"><span class="rotulo">receptor/processador.go</span><pre class="codigo" data-regiao="06-receptor-de-webhooks/receptor/processador.go#inbox">// Inbox registra os ids de evento já aceitos. É o par da outbox (exemplo 03): a outbox garante
+// que o evento sai pelo menos uma vez; a inbox garante que ele é processado no máximo uma vez.
+// Juntas dão o efeito de "exatamente uma vez" que nenhuma das duas dá sozinha.
+//
+// Em produção é uma tabela com chave primária no id do evento, gravada na MESMA transação do
+// efeito (atualizar o pagamento). Aqui é um mapa em memória.
+type Inbox interface {
+	// Registrar devolve false se o id já foi visto.
+	Registrar(idEvento string) bool
+	// Esquecer remove o id (usado quando o evento vai para reprocessamento).
+	Esquecer(idEvento string)
+}</pre></div>
+    </div>
+    <div class="sim">
+      <h3>Simulador: embaralhe os avisos</h3>
+      <div class="botoes"><button type="button" class="primario" id="whEmb">embaralhar e entregar</button></div>
+      <div class="placar">
+        <div id="whIngC"><b id="whIng">-</b><span>ingênuo: estado final</span></div>
+        <div id="whRobC"><b id="whRob">-</b><span>robusto: estado final</span></div>
+        <div><b id="whEf">-</b><span>efeitos (ingênuo / robusto)</span></div>
+      </div>
+      <div class="log" id="whLog"></div>
+      <p class="hint">Cinco entregas: v2, v3, v3 repetido, v2 repetido e um v3 forjado com REJEITADO (assinatura errada). A verdade é LIQUIDADO.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Backpressure e fila de mensagens mortas</h2>
+    <div class="bloco"><span class="rotulo">receptor/processador.go</span><pre class="codigo" data-regiao="06-receptor-de-webhooks/receptor/processador.go#processador">// Processador consome a fila interna com um número fixo de trabalhadores.
+//
+// A fila tem capacidade limitada de propósito. Quando enche, o HTTP responde 503 e o banco
+// tenta de novo mais tarde (todo banco faz retry de webhook). Isso é backpressure: o sistema
+// avisa que está cheio em vez de aceitar tudo e cair sem memória, ou de responder 200 para um
+// evento que nunca vai processar.
+type Processador struct {
+	fila        chan Evento
+	estados     *Estados
+	destino     Destino
+	tentativas  int
+	mu          sync.Mutex
+	mortas      []MensagemMorta
+	Contadores  Contadores
+	log         *slog.Logger
+	trabalhando sync.WaitGroup
+}
+
+func NovoProcessador(capacidade, trabalhadores, tentativas int, estados *Estados, destino Destino, log *slog.Logger) *Processador {
+	p := &amp;Processador{fila: make(chan Evento, capacidade), estados: estados, destino: destino, tentativas: tentativas, log: log}
+	for range trabalhadores {
+		go p.trabalhar()
+	}
+	return p
+}
+
+// Enfileirar tenta colocar o evento na fila sem bloquear.
+func (p *Processador) Enfileirar(ev Evento) bool {
+	p.trabalhando.Add(1)
+	select {
+	case p.fila &lt;- ev:
+		return true
+	default:
+		p.trabalhando.Done()
+		return false
+	}
+}
+
+func (p *Processador) trabalhar() {
+	for ev := range p.fila {
+		p.processar(ev)
+		p.trabalhando.Done()
+	}
+}
+
+func (p *Processador) processar(ev Evento) {
+	// Evento velho ou impossível: registra e para aqui, sem disparar efeito nenhum.
+	if r, err := p.estados.Avaliar(ev); r != Aplicado {
+		p.contar(r, err)
+		return
+	}
+	var ultimoErro error
+	for tentativa := 1; tentativa &lt;= p.tentativas; tentativa++ {
+		ctx, cancelar := context.WithTimeout(context.Background(), 2*time.Second)
+		ultimoErro = p.destino(ctx, ev)
+		cancelar()
+		if ultimoErro == nil {
+			break
+		}
+		time.Sleep(time.Duration(tentativa*tentativa) * 10 * time.Millisecond)
+	}
+	if ultimoErro != nil {
+		// Esgotou: vai para a fila de mensagens mortas, com o erro, para alguém olhar.
+		// O estado NÃO é aplicado, porque o efeito não aconteceu.
+		p.Contadores.Falhas.Add(1)
+		p.mu.Lock()
+		p.mortas = append(p.mortas, MensagemMorta{Evento: ev, Erro: ultimoErro.Error(), Tentativas: p.tentativas, Em: time.Now()})
+		p.mu.Unlock()
+		return
+	}
+	p.contar(p.estados.Aplicar(ev))
+}
+
+func (p *Processador) contar(r Resultado, err error) {
+	switch r {
+	case Aplicado:
+		p.Contadores.Aplicados.Add(1)
+	case Obsoleto:
+		p.Contadores.Obsoletos.Add(1)
+	case Invalido:
+		p.Contadores.Invalidos.Add(1)
+		p.log.Warn("evento com transição inválida", "erro", err)
+	}
+}</pre></div>
+  </section>
+
+  <section>
+    <h2>Saída da demo</h2>
+    <pre class="saida" data-saida="06-webhooks">1. Tempestade: 200 pagamentos, 30% de duplicatas, 40% fora de ordem, 10 eventos forjados e 5 replays
+   553 requisições HTTP no total
+   ingênuo: 551 eventos processados (551 efeitos disparados), 96 pagamentos com status final errado, 5 alterados por forjados/replays
+   robusto: 400 aceitos, 123 duplicatas descartadas, 88 obsoletos ignorados, 30 recusados por assinatura/replay
+            310 efeitos disparados, 1 pagamentos com status errado, 2 na DLQ: "API de pagamentos: pagamento travado por lock antigo"
+   depois da correção, reprocessando a DLQ: 2 reenfileirado(s) -&gt; 0 pagamentos com status errado
+
+2. Backpressure: 300 eventos de uma vez, fila de 50, 8 trabalhadores e efeito lento (10 ms)
+   rodada 1: 300 enviados, 234 recusados com 503 (o banco reenvia depois)
+   rodada 2: 234 enviados, 166 recusados com 503 (o banco reenvia depois)
+   rodada 3: 166 enviados, 105 recusados com 503 (o banco reenvia depois)
+   rodada 4: 105 enviados, 46 recusados com 503 (o banco reenvia depois)
+   rodada 5: 46 enviados, 0 recusados com 503 (o banco reenvia depois)
+   no fim: 150 de 150 pagamentos liquidados, nenhum evento perdido, memória limitada à fila</pre>
+  </section>
+
+  <section>
+    <h2>Limites</h2>
+    <ul>
+      <li>Inbox e estados em memória: ao reiniciar, as duplicatas voltam a passar. Em produção, a inbox é uma tabela gravada na mesma transação do efeito.</li>
+      <li>A fila interna também é memória: um evento aceito (202) e não processado se perde numa queda. Troque por um tópico (Redpanda) se isso for inaceitável, e responda 202 só depois de publicar.</li>
+      <li>A DLQ precisa de alguém olhando: alerta quando cresce, e uma ferramenta para inspecionar e reprocessar.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Exercícios para evoluir</h2>
+    <div class="exercicio"><span class="nivel">básico</span><p>Adicione métrica de "idade do evento ao ser aplicado" (agora menos <code>ocorrido_em</code>) e exponha em <code>/metrics</code>.</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>Ligue o <code>destino</code> de verdade: chame a API de pagamentos (exemplo 03) para mover o pagamento e encerrar a reserva na Risk Engine. É o elo que falta no diagrama <a href="ponta-a-ponta.html">ponta a ponta</a>.</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>Inbox em Postgres: <code>INSERT ... ON CONFLICT DO NOTHING</code> no id do evento, na mesma transação da mudança de estado.</p></div>
+    <div class="exercicio"><span class="nivel">avançado</span><p>Garanta ordem por pagamento no processamento: roteie cada evento para um trabalhador fixo por <code>hash(pagamento_id) % N</code> e remova a necessidade de checar versão. Discuta o que se ganha e o que se perde.</p></div>
+  </section>
+
+  <section>
+    <h2>Perguntas de entrevista</h2>
+    <details><summary>Por que responder 200 para uma duplicata?</summary><p>Porque o banco só para de reenviar quando recebe sucesso. Um 409 ou 400 parece "tente de novo" para muitos emissores, e a duplicata vira um laço infinito.</p></details>
+    <details><summary>Por que conferir a assinatura antes da janela de tempo?</summary><p>Porque o timestamp só é confiável depois de autenticado. Conferir a janela primeiro daria a quem forja uma resposta diferente para timestamps velhos e novos, informação de graça.</p></details>
+    <details><summary>Como trocar o segredo do webhook sem perder eventos?</summary><p>Aceite dois segredos durante a troca: o receptor passa a aceitar o novo e o antigo, o banco passa a assinar com o novo, e só depois o antigo sai da lista.</p></details>
+  </section>
+
+  <section>
+    <h2>Rodando</h2>
+    <pre class="saida">go run ./06-receptor-de-webhooks/cmd/demo
+go test ./06-receptor-de-webhooks/...
+go run ./06-receptor-de-webhooks/cmd/receptor -porta 8086 &amp;
+go run ./00-bancos-simulados/cmd/bancos -webhook http://localhost:8086/webhooks &amp;
+curl -X POST localhost:8081/aurora/v1/pagamentos -H 'Idempotency-Key: k1' -d '{"conta_origem":"ana-001","valor_centavos":1000,"destino":"loja","referencia":"E2E1"}'
+sleep 2; curl localhost:8086/admin/estados; curl localhost:8086/metrics</pre>
+  </section>
+</main>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  $("whEmb").addEventListener("click", () => {
+    const ev = [
+      { id: "v2", st: "EM_PROCESSAMENTO", v: 2, ok: true }, { id: "v3", st: "LIQUIDADO", v: 3, ok: true },
+      { id: "v3", st: "LIQUIDADO", v: 3, ok: true }, { id: "v2", st: "EM_PROCESSAMENTO", v: 2, ok: true },
+      { id: "falso", st: "REJEITADO", v: 3, ok: false },
+    ].sort(() => Math.random() - 0.5);
+    let ing = "", rob = "", ver = 0, efI = 0, efR = 0;
+    const vistos = new Set(), l = [];
+    for (const e of ev) {
+      ing = e.st; efI++;
+      let r;
+      if (!e.ok) r = "401 assinatura";
+      else if (vistos.has(e.id)) r = "200 duplicata";
+      else { vistos.add(e.id); if (e.v > ver) { ver = e.v; rob = e.st; efR++; r = "aplicado"; } else r = "obsoleto"; }
+      l.push(`${e.st.padEnd(17)} v${e.v}${e.ok ? "" : " (forjado)"}  -> ingênuo grava; robusto: ${r}`);
+    }
+    $("whIng").textContent = ing; $("whRob").textContent = rob; $("whEf").textContent = `${efI} / ${efR}`;
+    $("whIngC").className = ing === "LIQUIDADO" ? "bom" : "ruim"; $("whRobC").className = rob === "LIQUIDADO" ? "bom" : "ruim";
+    $("whLog").textContent = l.join("\n");
+  });
+})();
+</script>
+</body>
+</html>

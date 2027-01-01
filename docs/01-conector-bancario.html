@@ -1,0 +1,684 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>01 · Conector bancário resiliente</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;600&family=Space+Grotesk:wght@500;600;700&display=swap">
+<link rel="stylesheet" href="assets/estilo.css">
+<script type="module" src="assets/pagina.js"></script>
+</head>
+<body>
+<main>
+  <header class="topo">
+    <nav class="serie" aria-label="Páginas"></nav>
+    <span class="eyebrow">01 · integração</span>
+    <h1>Conector bancário resiliente</h1>
+    <p class="lede">O serviço que conversa com os bancos. Traduz três APIs diferentes para uma linguagem só e protege o resto da plataforma (e os próprios bancos) quando eles ficam lentos, caem ou respondem pela metade.</p>
+    <div class="selos"><span class="selo go">Go · só biblioteca padrão</span><span class="selo">01-conector-bancario/</span></div>
+  </header>
+
+  <section>
+    <h2>Caso de uso</h2>
+    <div class="historia">
+      <p><strong>Sexta, 18h, pico de pagamentos.</strong> O Cerrado começa a responder em 8 segundos. Sem proteção, cada requisição ao Cerrado prende uma goroutine e uma conexão; em minutos o conector inteiro para, inclusive para Aurora e Borealis, que estavam ótimos. Ao mesmo tempo, o Borealis executa um pagamento e a resposta se perde: o retry automático paga a conta da Ana duas vezes.</p>
+      <p>O conector deste exemplo trata os dois casos. O Cerrado lento fica confinado (anteparo) e, se piorar, isolado (disjuntor). O pagamento sem resposta no Borealis é classificado como <em>ambíguo</em> e, antes de qualquer repetição, o conector pergunta ao banco se ele existe.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Onde fica</h2>
+    <figure>
+      <pre class="mermaid">
+flowchart LR
+  saga["04 Saga"] -->|pagar| con
+  risk["02 Risk Engine"] -.->|leitura fresca| con
+  subgraph con["Conector bancário"]
+    api["API HTTP<br/>traceparent · Problem Details"] --> port{{"porta Banco"}}
+    port --> res["decoradores de resiliência"]
+    res --> aur["adaptador Aurora"]
+    res --> bor["adaptador Borealis"]
+    res --> cer["adaptador Cerrado"]
+    api --> pub["publicador de saldos<br/>fila limitada"]
+  end
+  aur --> A[("Aurora")]
+  bor --> B[("Borealis")]
+  cer --> C[("Cerrado")]
+  pub -->|SaldoLido| risk
+      </pre>
+      <figcaption>Ports &amp; Adapters: a API e os decoradores só conhecem a porta <code>Banco</code>. Os adaptadores são camadas anticorrupção: nada do formato de um banco vaza para fora do seu arquivo.</figcaption>
+    </figure>
+  </section>
+
+  <section>
+    <h2>As camadas, de fora para dentro</h2>
+    <figure>
+      <pre class="mermaid">
+flowchart TB
+  m["Métricas e logs<br/>conta o resultado final"] --> r["Retry<br/>backoff exponencial + full jitter<br/>só repete o que é seguro"]
+  r --> amb["Resolver ambiguidade<br/>POST sem resposta: consulta antes de repetir"]
+  amb --> d["Disjuntor<br/>5 falhas seguidas abre por 2 s"]
+  d --> l["Limitador<br/>token bucket do nosso lado"]
+  l --> a["Anteparo<br/>máximo de chamadas simultâneas"]
+  a --> t["Timeout por tentativa"]
+  t --> ad["Adaptador do banco<br/>traduz e classifica a falha"]
+      </pre>
+      <figcaption>A ordem importa. O retry fica por fora do disjuntor para que cada tentativa conte como uma chamada; o timeout fica por dentro de tudo para valer por tentativa, e o prazo total vem do chamador no <code>context</code>.</figcaption>
+    </figure>
+    <div class="bloco"><span class="rotulo">a montagem por degraus: resiliencia/montagem.go</span><pre class="codigo" data-regiao="01-conector-bancario/resiliencia/montagem.go#degraus">// Degrau escolhe quanta resiliência aplicar. A demo roda o mesmo cenário em cada degrau para
+// mostrar o que cada camada resolve e o que ela ainda deixa passar.
+//
+//	1 ingênuo: chamada direta. Um banco que trava prende o chamador até ele desistir.
+//	2 timeout + retry para tudo: resolve o travamento, mas repete POST ambíguo (paga duas vezes)
+//	  e multiplica o tráfego justamente no banco que está mal.
+//	3 retry com critério + resolução de ambiguidade + disjuntor + anteparo.
+//	4 degrau 3 + limitador do lado do cliente (respeita o limite do banco antes de tomar 429).
+type Degrau int
+
+// Limites descreve os números de cada banco (num sistema real, viriam de configuração).
+type Limites struct {
+	TimeoutPorTentativa time.Duration
+	ChamadasSimultaneas int
+	RequisicoesPorSeg   int
+}
+
+// Montar embrulha um adaptador com as camadas do degrau escolhido.
+func Montar(b conector.Banco, d Degrau, lim Limites, m *Metricas, log *slog.Logger) conector.Banco {
+	switch d {
+	case 1:
+		return Decorar(b, m)
+	case 2:
+		return Decorar(b, Pilha{m, &amp;Retry{Tentativas: 4, Base: 50 * time.Millisecond, Teto: 50 * time.Millisecond, Ingenuo: true},
+			Timeout{lim.TimeoutPorTentativa}})
+	}
+	disjuntor := &amp;Disjuntor{LimiarDeFalhas: 5, Pausa: 2 * time.Second, AoMudar: func(banco string, de, para EstadoDoDisjuntor) {
+		if log != nil {
+			log.Warn("disjuntor mudou de estado", "banco", banco, "de", de.String(), "para", para.String())
+		}
+	}}
+	internas := Pilha{disjuntor}
+	if d &gt;= 4 &amp;&amp; lim.RequisicoesPorSeg &gt; 0 {
+		internas = append(internas, NovoLimitador(lim.RequisicoesPorSeg))
+	}
+	internas = append(internas, NovoAnteparo(lim.ChamadasSimultaneas), Timeout{lim.TimeoutPorTentativa})
+
+	protegido := Decorar(b, internas)
+	resolvido := &amp;ResolverAmbiguidade{Banco: protegido, EsperaConsulta: 100 * time.Millisecond}
+	return Decorar(resolvido, Pilha{m, &amp;Retry{Tentativas: 3, Base: 100 * time.Millisecond, Teto: time.Second}})
+}</pre></div>
+  </section>
+
+  <section>
+    <h2>A decisão mais importante: classificar a falha</h2>
+    <p>Retry, disjuntor e a resposta HTTP do conector dependem de uma única pergunta: <strong>o banco executou ou não?</strong> Um 503 diz que não. Um saldo insuficiente diz que não, e nem adianta tentar de novo. Um timeout depois de enviar um POST não diz nada.</p>
+    <div class="codigo-par">
+      <div class="bloco"><span class="rotulo">conector/conector.go</span><pre class="codigo" data-regiao="01-conector-bancario/conector/conector.go#tipos-de-falha">// TipoDeFalha classifica um erro pelo que o chamador pode fazer com ele. Esta classificação
+// é a decisão mais importante de um cliente resiliente: o retry, o circuit breaker e a API
+// HTTP do conector decidem tudo a partir dela.
+type TipoDeFalha int
+
+const (
+	// Transitoria: o banco não fez nada e pode dar certo se tentar de novo (503, 429, conexão recusada).
+	Transitoria TipoDeFalha = iota + 1
+	// Definitiva: tentar de novo dá o mesmo resultado (saldo insuficiente, conta inexistente, 400).
+	Definitiva
+	// Ambigua: não se sabe se o banco executou (timeout depois de enviar um POST).
+	// Repetir pode pagar duas vezes; desistir pode deixar um pagamento feito sem registro.
+	Ambigua
+)
+
+func (t TipoDeFalha) String() string {
+	switch t {
+	case Transitoria:
+		return "transitória"
+	case Definitiva:
+		return "definitiva"
+	case Ambigua:
+		return "ambígua"
+	}
+	return "desconhecida"
+}
+
+// Falha é o erro que sai dos adaptadores. RetryAfter vem do banco (cabeçalho Retry-After)
+// e, quando existe, manda mais que o backoff calculado.
+type Falha struct {
+	Tipo       TipoDeFalha
+	Banco      string
+	Motivo     string
+	RetryAfter time.Duration
+	Causa      error
+}
+
+func (f *Falha) Error() string {
+	if f.Causa != nil {
+		return fmt.Sprintf("%s: falha %s: %s: %v", f.Banco, f.Tipo, f.Motivo, f.Causa)
+	}
+	return fmt.Sprintf("%s: falha %s: %s", f.Banco, f.Tipo, f.Motivo)
+}
+
+func (f *Falha) Unwrap() error { return f.Causa }</pre></div>
+      <div class="bloco"><span class="rotulo">adaptadores/comum.go</span><pre class="codigo" data-regiao="01-conector-bancario/adaptadores/comum.go#falha-de-rede">// falhaDeRede classifica um erro de transporte. A pergunta que importa é: a requisição
+// chegou a sair? Se a conexão nem abriu (dial), o banco não viu nada e repetir é seguro.
+// Se saiu e não voltou resposta, num GET tanto faz, mas num POST o resultado é ambíguo.
+func (b base) falhaDeRede(metodo string, err error) error {
+	var opErr *net.OpError
+	if errors.As(err, &amp;opErr) &amp;&amp; opErr.Op == "dial" {
+		return &amp;conector.Falha{Tipo: conector.Transitoria, Banco: b.nome, Motivo: "conexão recusada", Causa: err}
+	}
+	if metodo == http.MethodGet {
+		return &amp;conector.Falha{Tipo: conector.Transitoria, Banco: b.nome, Motivo: "sem resposta", Causa: err}
+	}
+	return &amp;conector.Falha{Tipo: conector.Ambigua, Banco: b.nome, Motivo: "pedido enviado e sem resposta", Causa: err}
+}</pre></div>
+    </div>
+    <div class="bloco"><span class="rotulo">o Cerrado responde 200 para tudo: adaptadores/bancos.go</span><pre class="codigo" data-regiao="01-conector-bancario/adaptadores/bancos.go#cerrado-codigos">// falhaCerrado traduz a tabela de códigos do banco legado. O HTTP 200 não quer dizer nada
+// aqui: quem decide se deu certo é o campo "codigo".
+func (c *Cerrado) falhaCerrado(r respostaCerrado) error {
+	switch r.Codigo {
+	case "00", "94": // 94 = NSU duplicado: o pagamento já existe, portanto para nós é sucesso
+		return nil
+	case "97": // excesso de requisições: o equivalente legado do HTTP 429
+		return &amp;conector.Falha{Tipo: conector.Transitoria, Banco: c.nome, Motivo: r.Mensagem, RetryAfter: time.Second}
+	case "99": // sistema indisponível
+		return &amp;conector.Falha{Tipo: conector.Transitoria, Banco: c.nome, Motivo: r.Mensagem}
+	default: // 51 saldo insuficiente/conta inexistente, 30 formato inválido...
+		return &amp;conector.Falha{Tipo: conector.Definitiva, Banco: c.nome, Motivo: fmt.Sprintf("código %s: %s", r.Codigo, r.Mensagem)}
+	}
+}</pre></div>
+  </section>
+
+  <section>
+    <h2>O caso ambíguo, passo a passo</h2>
+    <figure>
+      <pre class="mermaid">
+sequenceDiagram
+  participant S as Saga
+  participant R as Retry
+  participant X as Resolver ambiguidade
+  participant B as Borealis
+  S->>R: Pagar(E2E-42)
+  R->>X: tentativa 1
+  X->>B: POST /payments
+  Note over B: executa e debita...<br/>a resposta se perde
+  X-->>X: timeout: falha AMBÍGUA
+  X->>B: GET /payments?endToEndId=E2E-42
+  alt o pagamento existe
+    B-->>X: [paymentId bor-00017]
+    X-->>R: recibo (sucesso)
+  else não existe
+    B-->>X: []
+    X-->>R: falha TRANSITÓRIA (agora é seguro repetir)
+    R->>X: tentativa 2
+  end
+  R-->>S: recibo
+      </pre>
+      <figcaption>Na Aurora e no Cerrado o resolver não entra: a idempotência do banco (Idempotency-Key, NSU) já torna a repetição segura.</figcaption>
+    </figure>
+    <div class="codigo-par">
+      <div class="bloco"><span class="rotulo">resiliencia/politicas.go</span><pre class="codigo" data-regiao="01-conector-bancario/resiliencia/politicas.go#retry">// Retry repete chamadas que falharam de forma transitória, com backoff exponencial e
+// "full jitter": a espera da tentativa n é um valor aleatório entre 0 e min(Teto, Base·2ⁿ).
+// O jitter importa tanto quanto o backoff: sem ele, mil clientes que falharam juntos
+// tentam de novo juntos, no mesmo milissegundo, e derrubam o banco outra vez.
+type Retry struct {
+	Tentativas int
+	Base, Teto time.Duration
+	// Ingenuo liga o comportamento errado, para a demo: repete qualquer erro, inclusive
+	// os ambíguos e os definitivos. É o que produz pagamentos duplicados.
+	Ingenuo bool
+	sorteio *rand.Rand
+	mu      sync.Mutex
+}
+
+func (r *Retry) Executar(ctx context.Context, op Operacao, f func(context.Context) error) error {
+	var err error
+	for tentativa := 0; tentativa &lt; r.Tentativas; tentativa++ {
+		if err = f(ctx); err == nil || !r.deveRepetir(op, err) {
+			return err
+		}
+		if tentativa == r.Tentativas-1 {
+			break
+		}
+		espera := r.espera(tentativa, err)
+		// Não adianta esperar além do prazo do chamador: desiste já, com o último erro.
+		if prazo, ok := ctx.Deadline(); ok &amp;&amp; time.Until(prazo) &lt; espera {
+			return err
+		}
+		select {
+		case &lt;-ctx.Done():
+			return err
+		case &lt;-time.After(espera):
+		}
+	}
+	return err
+}
+
+func (r *Retry) deveRepetir(op Operacao, err error) bool {
+	if r.Ingenuo {
+		return true
+	}
+	// Proteções não são repetidas: o circuito aberto e o anteparo cheio existem para aliviar
+	// o banco, e um retry imediato anularia o efeito.
+	if errors.Is(err, conector.ErrCircuitoAberto) || errors.Is(err, conector.ErrAnteparoCheio) {
+		return false
+	}
+	switch conector.Tipo(err) {
+	case conector.Transitoria:
+		// Transitória quer dizer "o banco não executou". Isso vale mesmo para pagamento em
+		// banco sem idempotência: um 503 ou uma conexão recusada não pagou nada.
+		return true
+	case conector.Ambigua:
+		// Ambígua só se repete quando o banco garante idempotência. Nos outros casos, quem
+		// resolve é o decorador ResolverAmbiguidade, consultando antes.
+		return op.Idempotente
+	default:
+		return false
+	}
+}
+
+func (r *Retry) espera(tentativa int, err error) time.Duration {
+	var falha *conector.Falha
+	if errors.As(err, &amp;falha) &amp;&amp; falha.RetryAfter &gt; 0 {
+		return min(falha.RetryAfter, r.Teto) // o banco disse quanto esperar: obedeça
+	}
+	teto := min(r.Teto, r.Base&lt;&lt;tentativa)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.sorteio == nil {
+		r.sorteio = rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 1))
+	}
+	return time.Duration(r.sorteio.Int64N(int64(teto) + 1))
+}</pre></div>
+      <div class="bloco"><span class="rotulo">resiliencia/disjuntor.go</span><pre class="codigo" data-regiao="01-conector-bancario/resiliencia/disjuntor.go#resolver-ambiguidade">// ResolverAmbiguidade trata o pior caso de integração: o POST saiu, a resposta não voltou.
+// Num banco sem idempotência, repetir pode pagar duas vezes. Então, antes de qualquer
+// repetição, perguntamos ao banco se o pagamento existe:
+//   - existe: devolvemos o recibo, e o pagamento está feito;
+//   - não existe: convertemos a falha em transitória, e o Retry pode repetir com segurança.
+//
+// Limite conhecido: o banco pode ainda estar processando e o pagamento aparecer um instante
+// depois da consulta. Por isso a consulta espera um pouco antes, e a reconciliação de fim de
+// dia (exemplo 07) continua sendo a rede de segurança final.
+type ResolverAmbiguidade struct {
+	Banco          *Decorado
+	EsperaConsulta time.Duration
+}
+
+func (r *ResolverAmbiguidade) Nome() string               { return r.Banco.Nome() }
+func (r *ResolverAmbiguidade) PagamentoIdempotente() bool { return r.Banco.PagamentoIdempotente() }
+func (r *ResolverAmbiguidade) LerSaldo(ctx context.Context, conta string) (conector.Saldo, error) {
+	return r.Banco.LerSaldo(ctx, conta)
+}
+
+func (r *ResolverAmbiguidade) Pagar(ctx context.Context, p conector.PedidoDePagamento) (conector.Recibo, error) {
+	recibo, err := r.Banco.Pagar(ctx, p)
+	if err == nil || conector.Tipo(err) != conector.Ambigua || r.Banco.PagamentoIdempotente() {
+		return recibo, err
+	}
+	time.Sleep(r.EsperaConsulta)
+	// A consulta usa um contexto próprio e curto: o contexto original pode já ter expirado,
+	// e é justamente agora que precisamos da resposta.
+	ctxConsulta, cancelar := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancelar()
+	// A consulta é um GET, portanto idempotente: pode (e deve) ser repetida se falhar.
+	var (
+		existente   conector.Recibo
+		achou       bool
+		errConsulta error
+	)
+	for tentativa := 0; tentativa &lt; 3; tentativa++ {
+		existente, achou, errConsulta = r.Banco.ConsultarPagamento(ctxConsulta, p.Referencia)
+		if errConsulta == nil || ctxConsulta.Err() != nil {
+			break
+		}
+		time.Sleep(r.EsperaConsulta)
+	}
+	switch {
+	case errConsulta != nil:
+		return conector.Recibo{}, err // continua ambíguo: quem chamou precisa saber
+	case achou:
+		return existente, nil
+	default:
+		return conector.Recibo{}, &amp;conector.Falha{Tipo: conector.Transitoria, Banco: p.Banco,
+			Motivo: "confirmado que o banco não recebeu o pagamento", Causa: err}
+	}
+}</pre></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>O disjuntor</h2>
+    <figure>
+      <pre class="mermaid">
+stateDiagram-v2
+  [*] --> Fechado
+  Fechado --> Fechado: sucesso (zera as falhas)
+  Fechado --> Aberto: 5 falhas transitórias seguidas
+  Aberto --> Aberto: chamada recusada na hora (ErrCircuitoAberto)
+  Aberto --> MeioAberto: pausa de 2 s acabou
+  MeioAberto --> Fechado: a chamada de teste deu certo
+  MeioAberto --> Aberto: a chamada de teste falhou
+      </pre>
+      <figcaption>Falhas definitivas (saldo insuficiente, conta inexistente) não contam: são respostas corretas de um banco saudável.</figcaption>
+    </figure>
+    <div class="bloco"><span class="rotulo">resiliencia/disjuntor.go</span><pre class="codigo" data-regiao="01-conector-bancario/resiliencia/disjuntor.go#disjuntor">// EstadoDoDisjuntor segue a máquina clássica do circuit breaker.
+type EstadoDoDisjuntor int
+
+const (
+	Fechado    EstadoDoDisjuntor = iota // tudo passa; contamos falhas seguidas
+	Aberto                              // nada passa; falha rápido até a pausa acabar
+	MeioAberto                          // passa UMA chamada de teste; ela decide o próximo estado
+)
+
+func (e EstadoDoDisjuntor) String() string {
+	return [...]string{"fechado", "aberto", "meio-aberto"}[e]
+}
+
+// Disjuntor para de chamar um banco que está falhando. Dois ganhos: o usuário recebe a
+// recusa em microssegundos em vez de esperar um timeout, e o banco ganha fôlego para
+// se recuperar em vez de receber ainda mais tráfego justamente quando está mal.
+type Disjuntor struct {
+	LimiarDeFalhas int           // falhas transitórias seguidas que abrem o circuito
+	Pausa          time.Duration // quanto tempo fica aberto antes de testar de novo
+	Agora          func() time.Time
+	AoMudar        func(banco string, de, para EstadoDoDisjuntor) // para logs e métricas
+
+	mu       sync.Mutex
+	estado   EstadoDoDisjuntor
+	falhas   int
+	abertoEm time.Time
+	testando bool
+}
+
+func (d *Disjuntor) Executar(ctx context.Context, op Operacao, f func(context.Context) error) error {
+	if !d.permitir(op.Banco) {
+		return conector.ErrCircuitoAberto
+	}
+	err := f(ctx)
+	d.registrar(op.Banco, err)
+	return err
+}
+
+func (d *Disjuntor) permitir(banco string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	switch d.estado {
+	case Aberto:
+		if d.agora().Sub(d.abertoEm) &lt; d.Pausa {
+			return false
+		}
+		d.mudar(banco, MeioAberto)
+		d.testando = true
+		return true
+	case MeioAberto:
+		// Enquanto a chamada de teste não volta, as outras são recusadas.
+		if d.testando {
+			return false
+		}
+		d.testando = true
+		return true
+	default:
+		return true
+	}
+}
+
+func (d *Disjuntor) registrar(banco string, err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	// Só falhas do banco contam. Um "saldo insuficiente" é uma resposta correta de um banco
+	// saudável; contá-lo abriria o circuito por culpa do cliente.
+	falhaDoBanco := err != nil &amp;&amp; conector.Tipo(err) != conector.Definitiva &amp;&amp; !errors.Is(err, conector.ErrAnteparoCheio)
+	switch d.estado {
+	case MeioAberto:
+		d.testando = false
+		if falhaDoBanco {
+			d.abertoEm = d.agora()
+			d.mudar(banco, Aberto)
+		} else {
+			d.falhas = 0
+			d.mudar(banco, Fechado)
+		}
+	case Fechado:
+		if !falhaDoBanco {
+			d.falhas = 0
+			return
+		}
+		d.falhas++
+		if d.falhas &gt;= d.LimiarDeFalhas {
+			d.abertoEm = d.agora()
+			d.mudar(banco, Aberto)
+		}
+	}
+}</pre></div>
+  </section>
+
+  <section>
+    <h2>Simulador</h2>
+    <div class="sim" id="sim">
+      <div class="controles">
+        <div class="controle"><label for="taxa">Taxa de erro do banco <output id="taxaV">30%</output></label><input id="taxa" type="range" min="0" max="100" value="30"></div>
+        <div><span class="hint">Degrau</span><div class="botoes" id="degraus">
+          <button type="button" data-d="1">1 ingênuo</button><button type="button" data-d="2">2 retry cego</button><button type="button" data-d="3" aria-pressed="true">3 + disjuntor</button>
+        </div></div>
+        <div class="botoes"><button type="button" class="primario" id="rodar">pausar</button><button type="button" id="zerar">zerar</button></div>
+      </div>
+      <div class="placar">
+        <div><b id="pedidos">0</b><span>pedidos dos clientes</span></div>
+        <div><b id="chamadas">0</b><span>chamadas ao banco</span></div>
+        <div class="bom"><b id="oks">0</b><span>sucessos</span></div>
+        <div class="ruim"><b id="falhas">0</b><span>falhas para o cliente</span></div>
+        <div><b id="estado">fechado</b><span>disjuntor</span></div>
+      </div>
+      <div><span class="hint">Cada quadrado é um pedido: verde deu certo, vermelho falhou, amarelo recusado pelo disjuntor sem chamar o banco.</span><div class="trilha" id="trilha"></div></div>
+      <p class="hint">Experimente 100% de erro: no degrau 2 cada pedido vira 4 chamadas ao banco que já está caído; no degrau 3 o disjuntor corta o tráfego e só deixa passar uma chamada de teste a cada 2 s. Depois baixe a taxa para 0 e veja o circuito fechar sozinho.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Saída da demo</h2>
+    <p class="hint">Quatro cenários, cada um nos quatro degraus, contra o simulador no mesmo processo. Os números variam um pouco entre execuções.</p>
+    <pre class="saida" data-saida="01-conector">A. Aurora trava 5% das requisições
+Sem timeout, quem chama fica preso até desistir (prazo de 2 s).
+  degrau                       ok   falhas  desconhecido  duplicados  req. ao banco       p99
+  1 ingênuo                   191        9             0           0            200    2.001s
+                         principais motivos: timeout (9)
+  2 timeout+retry             200        0             0           0            209     394ms
+  3 +critério+disjuntor       200        0             0           0            209     427ms
+  4 +limitador                200        0             0           0            209     430ms
+
+B. Borealis executa o pagamento e perde a resposta (15%)
+O Borealis não tem idempotência: repetir um POST sem resposta paga duas vezes.
+  degrau                       ok   falhas  desconhecido  duplicados  req. ao banco       p99
+  1 ingênuo                    79        3            18           0            100    3.002s
+                         principais motivos: banco indisponível (3)
+  2 timeout+retry             100        0             0          26            131    1.279s
+  3 +critério+disjuntor        99        0             1           0            130    1.701s
+  4 +limitador                100        0             0           0            131    1.556s
+
+C. Cerrado fora do ar (100% de erro)
+Retry sem disjuntor multiplica o tráfego justamente no banco que está caído.
+  degrau                       ok   falhas  desconhecido  duplicados  req. ao banco       p99
+  1 ingênuo                     0      300             0           0            300      22ms
+                         principais motivos: banco indisponível (300)
+  2 timeout+retry               0      300             0           0           1200     213ms
+                         principais motivos: banco indisponível (300)
+  3 +critério+disjuntor         0      300             0           0             20     108ms
+                         principais motivos: circuito aberto (300)
+  4 +limitador                  0      300             0           0             20     100ms
+                         principais motivos: circuito aberto (300)
+
+D. Rajada de 40 leituras no Cerrado, que aceita 10 por segundo
+Esperar a vez do nosso lado custa menos do que tomar recusas e retries.
+  degrau                       ok   falhas  desconhecido  duplicados  req. ao banco       p99
+  1 ingênuo                    10       30             0           0             40      22ms
+                         principais motivos: limite do banco (30)
+  2 timeout+retry              11       29             0           0            129     155ms
+                         principais motivos: limite do banco (29)
+  3 +critério+disjuntor        10       30             0           0             40    1.003s
+                         principais motivos: circuito aberto (30)
+  4 +limitador                 40        0             0           0             41     3.12s
+
+Leitura: 'desconhecido' = pagamento que pode ou não ter acontecido; 'duplicados' = pagamentos repetidos no banco.</pre>
+    <p>Repare no cenário D: no degrau 3 o disjuntor abre por causa dos 429, com o banco perfeitamente saudável. O problema não era o banco, era a nossa pressa, e quem resolve é o limitador do degrau 4.</p>
+  </section>
+
+  <section>
+    <h2>Publicando o saldo para a Risk Engine</h2>
+    <p>Toda leitura de saldo vira um evento <code>SaldoLido</code> para a Risk Engine (exemplo 02). A publicação não pode deixar a leitura mais lenta nem mais frágil, então usa uma fila em memória com capacidade fixa: cheia, descarta e conta.</p>
+    <div class="bloco"><span class="rotulo">api/api.go</span><pre class="codigo" data-regiao="01-conector-bancario/api/api.go#publicador">// PublicadorHTTP manda os saldos para a Risk Engine em segundo plano, por uma fila em memória
+// com capacidade fixa. Quando a fila enche, descarta e conta (Descartados), em vez de bloquear
+// quem leu o saldo. É uma escolha consciente: um saldo perdido só deixa a Risk Engine com um
+// dado mais velho, e ela sabe lidar com isso pedindo uma leitura nova.
+//
+// Em produção este papel costuma ser de um tópico Kafka/Redpanda (o docker-compose tem um).
+// A fila em memória perde dados se o processo cair; o tópico não.
+type PublicadorHTTP struct {
+	URL         string
+	fila        chan SaldoLido
+	cliente     *http.Client
+	Descartados atomic.Int64
+	Entregues   atomic.Int64
+	log         *slog.Logger
+}
+
+func NovoPublicadorHTTP(url string, capacidade int, log *slog.Logger) *PublicadorHTTP {
+	p := &amp;PublicadorHTTP{URL: url, fila: make(chan SaldoLido, capacidade), cliente: &amp;http.Client{Timeout: 2 * time.Second}, log: log}
+	go p.trabalhar()
+	return p
+}
+
+func (p *PublicadorHTTP) Publicar(s conector.Saldo) {
+	ev := SaldoLido{IDEvento: fmt.Sprintf("%s:%s:%d", s.Banco, s.Conta, s.LidoEm.UnixNano()),
+		Banco: s.Banco, Conta: s.Conta, DisponivelCentavos: s.DisponivelCentavos, LidoEm: s.LidoEm}
+	select {
+	case p.fila &lt;- ev:
+	default:
+		p.Descartados.Add(1)
+	}
+}</pre></div>
+    <div class="bloco"><span class="rotulo">a falha vira HTTP do jeito que o chamador precisa: api/api.go</span><pre class="codigo" data-regiao="01-conector-bancario/api/api.go#responder-falha">// responderFalha traduz a classificação interna para HTTP. Quem chama o conector (a API de
+// pagamentos) precisa saber a diferença entre "não deu, tente depois" (503), "não vai dar" (422)
+// e "não sei o que aconteceu" (504 com tipo resultado-desconhecido), porque cada um pede uma
+// ação diferente do lado de lá.
+func (s *Servidor) responderFalha(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, conector.ErrCircuitoAberto), errors.Is(err, conector.ErrAnteparoCheio):
+		w.Header().Set("Retry-After", "2")
+		problema(w, http.StatusServiceUnavailable, "banco-protegido", "Banco temporariamente protegido", err.Error())
+	case conector.Tipo(err) == conector.Transitoria:
+		w.Header().Set("Retry-After", "1")
+		problema(w, http.StatusServiceUnavailable, "banco-indisponivel", "Banco indisponível", err.Error())
+	case conector.Tipo(err) == conector.Ambigua:
+		problema(w, http.StatusGatewayTimeout, "resultado-desconhecido",
+			"Não foi possível confirmar se o banco executou o pagamento",
+			"Não repita com outra referência. Consulte o status ou aguarde o webhook/reconciliação. "+err.Error())
+	default:
+		problema(w, http.StatusUnprocessableEntity, "recusado-pelo-banco", "Recusado pelo banco", err.Error())
+	}
+}</pre></div>
+  </section>
+
+  <section>
+    <h2>Quando não usar (ou usar menos)</h2>
+    <ul>
+      <li><strong>Retry dentro de retry.</strong> Se a saga já repete, e o conector repete, e o cliente HTTP repete, 3 × 3 × 3 = 27 chamadas por pedido. Escolha uma camada para repetir e deixe as outras falharem rápido.</li>
+      <li><strong>Disjuntor com pouco tráfego.</strong> Com uma chamada por minuto, "5 falhas seguidas" leva 5 minutos. Use janela por taxa e tempo, ou não use.</li>
+      <li><strong>Timeout igual para tudo.</strong> Consulta de saldo e envio de pagamento têm orçamentos diferentes; o p99 de cada banco também.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Na vida real</h2>
+    <div class="grade">
+      <div class="caixa"><h3>Bibliotecas</h3><p><code>failsafe-go</code> ou <code>sony/gobreaker</code> em Go; <code>resilience4j</code> em Java. Mesmas ideias, com janelas deslizantes e métricas prontas.</p></div>
+      <div class="caixa"><h3>Na malha de serviços</h3><p>Envoy/Istio fazem retry, timeout e outlier detection fora do código. Bom para o genérico; a classificação "ambígua" continua sendo do seu código.</p></div>
+      <div class="caixa"><h3>Observabilidade</h3><p>Troque o <code>traceparent</code> escrito à mão e as métricas em texto pelo SDK do OpenTelemetry, exportando para o Grafana do <code>docker-compose.yml</code>.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Exercícios para evoluir</h2>
+    <div class="exercicio"><span class="nivel">básico</span><p>Troque o disjuntor de "N falhas seguidas" por "taxa de falha acima de 50% nas últimas 20 chamadas" e compare no cenário C.</p></div>
+    <div class="exercicio"><span class="nivel">básico</span><p>Adicione um <em>orçamento de retry</em>: no máximo 10% das chamadas de cada banco podem ser repetições. Meça o tráfego no cenário C, degrau 2.</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>Implemente <em>hedged requests</em> para leitura de saldo: se a primeira chamada não respondeu no p95, dispare uma segunda e use a que voltar primeiro. Compare o p99 do cenário A.</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>Instrumente com OpenTelemetry (<code>go.opentelemetry.io/otel</code>) e veja no Grafana o trace de um pagamento com retry.</p></div>
+    <div class="exercicio"><span class="nivel">avançado</span><p>Troque o <code>PublicadorHTTP</code> por um produtor Kafka (franz-go) no Redpanda do compose, e faça a Risk Engine consumir o tópico.</p></div>
+  </section>
+
+  <section>
+    <h2>Perguntas de entrevista</h2>
+    <details><summary>Por que jitter, se o backoff exponencial já espaça as tentativas?</summary><p>Porque clientes que falharam juntos também repetem juntos. Sem aleatoriedade, as tentativas chegam em ondas sincronizadas que derrubam o serviço outra vez (o "thundering herd"). O full jitter sorteia a espera entre zero e o teto, espalhando as ondas.</p></details>
+    <details><summary>Um POST deu timeout. Você repete?</summary><p>Depende de o destino ser idempotente. Se for (Idempotency-Key, chave natural), repete com a mesma chave. Se não for, o resultado é ambíguo: consulte o estado pela referência antes de repetir, ou devolva "resultado desconhecido" para quem chamou e deixe a reconciliação fechar a conta.</p></details>
+    <details><summary>Qual a diferença entre bulkhead e rate limiter?</summary><p>O bulkhead limita a concorrência (quantas chamadas ao mesmo tempo), protegendo os seus recursos de um destino lento. O rate limiter limita a vazão (quantas por segundo), respeitando a capacidade do destino. Um banco lento com poucas chamadas estoura o bulkhead; um banco rápido com muitas estoura o limite.</p></details>
+    <details><summary>Por que o disjuntor não conta "saldo insuficiente" como falha?</summary><p>Porque é uma resposta correta de um banco saudável. Contá-la abriria o circuito por um comportamento do cliente e negaria serviço a todos os outros.</p></details>
+  </section>
+
+  <section>
+    <h2>Rodando</h2>
+    <pre class="saida">go run ./01-conector-bancario/cmd/demo           # os quatro cenários, sem rede
+go test ./01-conector-bancario/...
+go run ./00-bancos-simulados/cmd/bancos &amp;
+go run ./01-conector-bancario/cmd/conector -degrau 4
+curl localhost:8082/v1/contas/borealis/ana-101/saldo
+curl localhost:8082/metrics</pre>
+  </section>
+</main>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  let degrau = 3, rodando = true, st;
+  function zerar() {
+    st = { pedidos: 0, chamadas: 0, oks: 0, falhas: 0, estado: "fechado", seguidas: 0, abertoEm: 0, t: 0 };
+    $("trilha").innerHTML = "";
+    desenhar();
+  }
+  function chamarBanco() {
+    st.chamadas++;
+    return Math.random() * 100 >= Number($("taxa").value);
+  }
+  function pedido() {
+    st.pedidos++;
+    let cor;
+    if (degrau >= 3 && st.estado === "aberto") {
+      if (st.t - st.abertoEm >= 20) st.estado = "meio-aberto";
+      else { cor = "aberto"; st.falhas++; }
+    }
+    if (!cor) {
+      const tentativas = degrau === 1 ? 1 : degrau === 2 ? 4 : (st.estado === "meio-aberto" ? 1 : 3);
+      let ok = false;
+      for (let i = 0; i < tentativas && !ok; i++) {
+        ok = chamarBanco();
+        if (degrau >= 3) {
+          if (ok) { st.seguidas = 0; st.estado = "fechado"; }
+          else {
+            st.seguidas++;
+            if (st.estado === "meio-aberto" || st.seguidas >= 5) { st.estado = "aberto"; st.abertoEm = st.t; break; }
+          }
+        }
+      }
+      cor = ok ? "ok" : "erro";
+      ok ? st.oks++ : st.falhas++;
+    }
+    const i = document.createElement("i");
+    i.className = cor;
+    const trilha = $("trilha");
+    trilha.append(i);
+    while (trilha.children.length > 120) trilha.firstChild.remove();
+  }
+  function desenhar() {
+    for (const k of ["pedidos", "chamadas", "oks", "falhas", "estado"]) $(k).textContent = st[k];
+  }
+  setInterval(() => { if (!rodando) return; st.t++; pedido(); desenhar(); }, 100);
+  $("taxa").addEventListener("input", () => ($("taxaV").textContent = $("taxa").value + "%"));
+  $("rodar").addEventListener("click", () => { rodando = !rodando; $("rodar").textContent = rodando ? "pausar" : "continuar"; });
+  $("zerar").addEventListener("click", zerar);
+  for (const b of document.querySelectorAll("#degraus button")) {
+    b.addEventListener("click", () => {
+      degrau = Number(b.dataset.d);
+      for (const o of document.querySelectorAll("#degraus button")) o.setAttribute("aria-pressed", String(o === b));
+      zerar();
+    });
+  }
+  zerar();
+})();
+</script>
+</body>
+</html>

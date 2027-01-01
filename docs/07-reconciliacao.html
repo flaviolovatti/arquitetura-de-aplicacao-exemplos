@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>07 · Reconciliação</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;600&family=Space+Grotesk:wght@500;600;700&display=swap">
+<link rel="stylesheet" href="assets/estilo.css">
+<script type="module" src="assets/pagina.js"></script>
+</head>
+<body>
+<main>
+  <header class="topo">
+    <nav class="serie" aria-label="Páginas"></nav>
+    <span class="eyebrow">07 · fechamento do dia</span>
+    <h1>Reconciliação</h1>
+    <p class="lede">A rede de segurança de tudo o que veio antes. No fim do dia, o banco manda o extrato no padrão ISO 20022 (camt.053); a reconciliação cruza cada linha com o ledger e devolve uma lista de trabalho: o que bate, o que bate com ressalva e o que alguém precisa investigar.</p>
+    <div class="selos"><span class="selo rust">Rust 2024 · só a biblioteca padrão</span><span class="selo">07-reconciliacao/</span></div>
+  </header>
+
+  <section>
+    <h2>Caso de uso</h2>
+    <div class="historia">
+      <p><strong>O extrato da Aurora do dia 4 tem 7 linhas; o ledger, 9 lançamentos.</strong> Três pagamentos batem pela referência. Um bate pela referência, mas o banco debitou R$ 25,50 e nós registramos R$ 25,00. Um depósito aparece no banco com data do dia 3 e sem a nossa referência. Três pagamentos pequenos saíram do banco numa linha só, "LOTE PIX". O banco cobrou uma tarifa que ninguém lançou. E um pagamento nosso ainda não aparece no banco.</p>
+      <p>É um dia normal. Cada um desses casos é um tipo de pendência que a reconciliação tem que saber reconhecer.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Conciliação em etapas</h2>
+    <figure>
+      <pre class="mermaid">
+flowchart TB
+  ext[("extrato camt.053<br/>lido em streaming")] --> e1
+  led[("exportação do ledger")] --> e1
+  e1{"1 exata:<br/>mesmo EndToEndId"} -- e mesmo valor --> ok1["conciliado exato"]
+  e1 -- valor diferente --> div["DIVERGÊNCIA DE VALOR"]
+  e1 -- sem par --> e2{"2 tolerante:<br/>mesmo valor, data ±1 dia"}
+  e2 -- achou --> ok2["conciliado tolerante"]
+  e2 -- sem par --> e3{"3 em lote:<br/>soma de 2 a 4 lançamentos do mesmo dia"}
+  e3 -- achou --> ok3["conciliado em lote"]
+  e3 -- sem par --> sb["SÓ NO BANCO"]
+  led -. o que sobrou .-> sl["SÓ NO LEDGER"]
+      </pre>
+      <figcaption>Da etapa mais confiável para a menos confiável, e cada etapa só olha o que as anteriores deixaram sem par. O relatório registra a etapa, porque um par tolerante merece menos confiança que um exato.</figcaption>
+    </figure>
+    <div class="bloco"><span class="rotulo">src/conciliar.rs</span><pre class="codigo" data-regiao="07-reconciliacao/src/conciliar.rs#conciliar">pub fn conciliar(banco: Vec&lt;LinhaDoExtrato&gt;, ledger: Vec&lt;LinhaDoLedger&gt;) -&gt; Vec&lt;Resultado&gt; {
+    let mut resultados = Vec::new();
+    let mut livres_ledger: Vec&lt;Option&lt;LinhaDoLedger&gt;&gt; = ledger.into_iter().map(Some).collect();
+    let mut livres_banco: Vec&lt;LinhaDoExtrato&gt; = Vec::new();
+
+    // Etapa 1: exata, pela referência ponta a ponta. Um índice por referência evita comparar
+    // cada linha do banco com todas as do ledger (O(n·m) vira O(n+m)): com 500 mil linhas de
+    // cada lado, é a diferença entre segundos e horas.
+    let mut por_referencia: HashMap&lt;String, Vec&lt;usize&gt;&gt; = HashMap::new();
+    for (i, l) in livres_ledger.iter().enumerate() {
+        if let Some(l) = l {
+            por_referencia.entry(l.referencia.clone()).or_default().push(i);
+        }
+    }
+    for b in banco {
+        let achou = b.end_to_end_id.as_ref().and_then(|e2e| {
+            por_referencia.get_mut(e2e).and_then(|fila| if fila.is_empty() { None } else { Some(fila.remove(0)) })
+        });
+        match achou {
+            Some(i) =&gt; {
+                let l = livres_ledger[i].take().expect("posição livre");
+                if l.valor_centavos == b.valor_centavos {
+                    resultados.push(Resultado::Conciliado { etapa: Etapa::Exata, banco: b, ledger: vec![l] });
+                } else {
+                    resultados.push(Resultado::DivergenciaDeValor { banco: b, ledger: l });
+                }
+            }
+            None =&gt; livres_banco.push(b),
+        }
+    }
+
+    // Etapa 2: tolerante, mesmo valor e data próxima.
+    let mut sobra_banco = Vec::new();
+    for b in livres_banco {
+        let achou = livres_ledger.iter().position(|l| {
+            l.as_ref().is_some_and(|l| l.valor_centavos == b.valor_centavos &amp;&amp; distancia_em_dias(&amp;l.data, &amp;b.data) &lt;= 1)
+        });
+        match achou {
+            Some(i) =&gt; {
+                let l = livres_ledger[i].take().expect("posição livre");
+                resultados.push(Resultado::Conciliado { etapa: Etapa::Tolerante, banco: b, ledger: vec![l] });
+            }
+            None =&gt; sobra_banco.push(b),
+        }
+    }
+
+    // Etapa 3: muitos para um. O banco liquidou vários pagamentos numa linha só.
+    let mut sem_par = Vec::new();
+    for b in sobra_banco {
+        let candidatos: Vec&lt;usize&gt; = (0..livres_ledger.len())
+            .filter(|&amp;i| {
+                livres_ledger[i].as_ref().is_some_and(|l| {
+                    l.data == b.data &amp;&amp; l.valor_centavos.signum() == b.valor_centavos.signum() &amp;&amp; l.valor_centavos.abs() &lt; b.valor_centavos.abs()
+                })
+            })
+            .collect();
+        let valores: Vec&lt;i64&gt; = candidatos.iter().map(|&amp;i| livres_ledger[i].as_ref().map_or(0, |l| l.valor_centavos)).collect();
+        match soma_exata(&amp;valores, b.valor_centavos, 4) {
+            Some(indices) =&gt; {
+                let grupo = indices.iter().filter_map(|&amp;k| livres_ledger[candidatos[k]].take()).collect();
+                resultados.push(Resultado::Conciliado { etapa: Etapa::MuitosParaUm, banco: b, ledger: grupo });
+            }
+            None =&gt; sem_par.push(b),
+        }
+    }
+
+    resultados.extend(sem_par.into_iter().map(Resultado::SoNoBanco));
+    resultados.extend(livres_ledger.into_iter().flatten().map(Resultado::SoNoLedger));
+    resultados
+}</pre></div>
+  </section>
+
+  <section>
+    <h2>Lendo o camt.053 em streaming</h2>
+    <p>Um extrato de um dia movimentado passa de 100 MB. O leitor percorre o XML uma vez, mantém só a pilha de elementos abertos e monta cada <code>&lt;Ntry&gt;</code> quando ele fecha. Num teste aqui, um extrato sintético de 108 MB e 500 mil linhas foi lido em cerca de 1,5 s.</p>
+    <figure>
+      <pre class="mermaid">
+flowchart LR
+  xml["bytes do arquivo"] --> tok["tokenizador<br/>abre, texto, fecha"] --> pilha["pilha de elementos<br/>Document, Stmt, Ntry, Amt"]
+  pilha -->|fechou Ntry| linha["LinhaDoExtrato<br/>valor com sinal, data, EndToEndId"]
+  linha --> cb["callback ao_ler"]
+      </pre>
+    </figure>
+    <div class="bloco"><span class="rotulo">src/camt053.rs</span><pre class="codigo" data-regiao="07-reconciliacao/src/camt053.rs#streaming">/// Lê todas as linhas do extrato chamando `ao_ler` para cada uma, sem guardar o documento.
+pub fn ler&lt;R: BufRead&gt;(entrada: R, mut ao_ler: impl FnMut(LinhaDoExtrato)) -&gt; io::Result&lt;usize&gt; {
+    let mut pilha: Vec&lt;String&gt; = Vec::new();
+    let mut atual: Option&lt;EmMontagem&gt; = None;
+    let mut texto = String::new();
+    let mut lidas = 0;
+
+    for token in Tokens::new(entrada) {
+        match token? {
+            Token::Abre { nome, atributos } =&gt; {
+                if nome == "Ntry" {
+                    atual = Some(EmMontagem::default());
+                }
+                if nome == "Amt" {
+                    if let Some(m) = atual.as_mut() {
+                        m.moeda = atributos.into_iter().find(|(k, _)| k == "Ccy").map(|(_, v)| v).unwrap_or_default();
+                    }
+                }
+                pilha.push(nome);
+                texto.clear();
+            }
+            Token::Texto(t) =&gt; texto.push_str(&amp;t),
+            Token::Fecha(nome) =&gt; {
+                let pai = pilha.iter().rev().nth(1).map(String::as_str);
+                if let Some(m) = atual.as_mut() {
+                    let t = texto.trim().to_string();
+                    match (nome.as_str(), pai) {
+                        ("NtryRef", Some("Ntry")) =&gt; m.ntry_ref = t,
+                        ("Amt", Some("Ntry")) =&gt; m.valor = t,
+                        ("CdtDbtInd", Some("Ntry")) =&gt; m.sinal = t,
+                        ("Dt", Some("BookgDt")) =&gt; m.data = t,
+                        ("EndToEndId", _) =&gt; m.e2e = Some(t).filter(|s| !s.is_empty()),
+                        ("AddtlNtryInf", _) =&gt; m.info = t,
+                        _ =&gt; {}
+                    }
+                }
+                if nome == "Ntry" {
+                    if let Some(m) = atual.take() {
+                        ao_ler(fechar(m)?);
+                        lidas += 1;
+                    }
+                }
+                pilha.pop();
+                texto.clear();
+            }
+        }
+    }
+    Ok(lidas)
+}</pre></div>
+    <div class="tabela"><table>
+      <thead><tr><th>Elemento camt.053</th><th>O que é</th><th>Vira</th></tr></thead>
+      <tbody>
+        <tr><td><code>Ntry/NtryRef</code></td><td>referência do lançamento no banco</td><td><code>ntry_ref</code></td></tr>
+        <tr><td><code>Ntry/Amt @Ccy</code></td><td>valor, sempre positivo, e moeda</td><td><code>valor_centavos</code> (sem float)</td></tr>
+        <tr><td><code>Ntry/CdtDbtInd</code></td><td><code>CRDT</code> entrou, <code>DBIT</code> saiu</td><td>o sinal do valor</td></tr>
+        <tr><td><code>BookgDt/Dt</code></td><td>data contábil no banco</td><td><code>data</code></td></tr>
+        <tr><td><code>TxDtls/Refs/EndToEndId</code></td><td>a referência que nós mandamos no pagamento</td><td><code>end_to_end_id</code> (pode faltar)</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <section>
+    <h2>Saída com os arquivos de exemplo</h2>
+    <pre class="saida" data-saida="07-reconciliacao">Reconciliação: 7 linhas do extrato x 9 do ledger (0 ms)
+
+  ok exato          -R$ 120,00  banco aur-00102       &lt;-&gt; ledger E2EPG1
+  ok exato           -R$ 49,90  banco aur-00103       &lt;-&gt; ledger E2EPG2
+  ok exato          -R$ 300,00  banco aur-00104       &lt;-&gt; ledger E2EPG3
+  DIVERGÊNCIA          E2EPG4  -R$ 25,50 no banco, -R$ 25,00 no ledger (diferença -R$ 0,50)
+  ok tolerante     R$ 1.500,00  banco aur-00101       &lt;-&gt; ledger DEP-9
+  ok em lote        -R$ 100,00  banco aur-00106       &lt;-&gt; ledger E2EPG6 + E2EPG7 + E2EPG8
+  SÓ NO BANCO       -R$ 12,90  TAR-2027-01-04 "TARIFA DE MANUTENCAO"
+  SÓ NO LEDGER      -R$ 80,00  E2EPG5 "pagamento mercado" (ainda não liquidou?)
+
+5 conciliados, 3 pendências para investigar.</pre>
+    <div class="grade">
+      <div class="caixa"><h3>Divergência de valor</h3><p>A mais grave: alguém errou o valor, nós ou o banco. Vira chamado para operações no mesmo dia.</p></div>
+      <div class="caixa"><h3>Só no banco</h3><p>Tarifa, estorno, crédito inesperado. Vira um lançamento de ajuste no ledger, com a referência do banco.</p></div>
+      <div class="caixa"><h3>Só no ledger</h3><p>Ainda não liquidou, ou falhou sem aviso. Se persistir no dia seguinte, consulte o pagamento no banco (exemplo 01).</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Limites</h2>
+    <ul>
+      <li>O tokenizador cobre o formato dos exemplos. XML real tem CDATA, prefixos de namespace e codificações; use <code>quick-xml</code>.</li>
+      <li>A etapa em lote é a soma de subconjuntos, exponencial no pior caso: por isso o limite de 4 itens e o filtro por data e sinal. Quando o banco informa o lote (<code>NtryDtls/Btch</code>), use a informação em vez de adivinhar.</li>
+      <li>O leitor é streaming, mas a conciliação guarda as linhas lidas em memória. Para dezenas de milhões de linhas, ordene os dois lados por referência e faça um merge, ou leve para SQL.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Exercícios para evoluir</h2>
+    <div class="exercicio"><span class="nivel">básico</span><p>Gere o relatório também em CSV, com uma coluna de "ação sugerida" por tipo de pendência.</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>Leia o extrato direto do simulador (<code>GET /aurora/extratos/2027-01-04?conta=ana-001</code>) e a exportação do ledger gerada pela demo do exemplo 05, e reconcilie os dois de verdade.</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>Troque o tokenizador por <code>quick-xml</code> e compare tempo e memória com o extrato de 500 mil linhas (<code>--gerar 500000</code>).</p></div>
+    <div class="exercicio"><span class="nivel">avançado</span><p>Reconciliação contínua: em vez de um job no fim do dia, consuma as linhas do extrato intradiário (camt.052) e os eventos do ledger como streams, e emita pendências em minutos.</p></div>
+  </section>
+
+  <section>
+    <h2>Perguntas de entrevista</h2>
+    <details><summary>Se todos os serviços são idempotentes e usam outbox, por que reconciliar?</summary><p>Porque as garantias cobrem as falhas previstas. A reconciliação compara com uma fonte independente (o banco) e pega as imprevistas: bugs, tarifas, operações manuais, integrações que falharam em silêncio.</p></details>
+    <details><summary>Por que a etapa exata vem antes da tolerante?</summary><p>Porque a tolerante pode casar o par errado (dois pagamentos de mesmo valor no mesmo dia). Tirando antes os pares com referência, sobra menos ambiguidade para a etapa fraca.</p></details>
+    <details><summary>Como processar um arquivo de 10 GB com memória constante?</summary><p>Lendo em streaming (nunca carregando o documento inteiro) e não acumulando o que já foi lido: escrevendo cada resultado assim que ele fica pronto, ou ordenando os dois lados e fazendo merge.</p></details>
+  </section>
+
+  <section>
+    <h2>Rodando</h2>
+    <pre class="saida">cargo run -p reconciliacao                                    # arquivos de dados/
+cargo run -p reconciliacao -- extrato.xml ledger.csv --falhar-se-divergir   # código 2 se houver pendência
+cargo run -p reconciliacao --release -- --gerar 500000 > /tmp/grande.xml
+cargo test -p reconciliacao</pre>
+  </section>
+</main>
+</body>
+</html>

@@ -1,0 +1,40 @@
+
+1. Abrindo contas e registrando o depósito inicial da Ana
+  bancos:aurora      R$ 1.500,00
+  clientes:ana       R$ 1.500,00
+  receitas:tarifas   R$ 0,00
+
+2. Três pagamentos, um deles com tarifa de R$ 1,50
+  bancos:aurora      R$ 1.030,10
+  clientes:ana       R$ 1.028,60
+  receitas:tarifas   R$ 1,50
+
+3. Um lançamento desbalanceado
+  Some("desbalanceado: débitos R$ 100,00, créditos R$ 10,00")
+  (e não há como passá-lo ao ledger: registrar() só aceita LancamentoBalanceado, que só nasce validado)
+
+4. O mesmo pagamento registrado de novo (mesma chave, por exemplo um evento duplicado)
+  JaRegistrado; saldo da Ana continua R$ 1.028,60
+
+5. Pagamento maior que o saldo
+  clientes:ana ficaria negativa (saldo R$ 1.028,60, movimento -R$ 5.000,00)
+
+6. Dois processos leem a mesma versão e tentam gastar R$ 900,00 cada (saldo da Ana: R$ 1.018,60)
+  as duas checagens de saldo passaram, cada processo olhando a sua cópia do estado
+  A grava: Ok("ok, versão 4")
+  B grava: Err(ConflitoDeVersao { esperada: 3, atual: 4 })
+  B relê e decide de novo: clientes:ana ficaria negativa (saldo R$ 118,60, movimento -R$ 900,00)
+
+7. Reconstruindo tudo a partir do arquivo de eventos (replay)
+  7 eventos em <pasta temporária>/ledger-demo.eventos
+  bancos:aurora      R$ 1.030,10
+  clientes:ana       R$ 1.028,60
+  receitas:tarifas   R$ 1,50
+  soma de controle (débitos − créditos de todas as contas): R$ 0,00
+
+8. Exportação para a reconciliação (exemplo 07)
+data;referencia;descricao;valor_centavos
+2027-01-04;DEP-1;depósito;150000
+2027-01-04;E2EPG1;pagamento;-12000
+2027-01-04;E2EPG2;pagamento;-4990
+2027-01-04;E2EPG3;pagamento;-30000

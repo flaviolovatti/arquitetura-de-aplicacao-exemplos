@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>00 · Bancos simulados</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;600&family=Space+Grotesk:wght@500;600;700&display=swap">
+<link rel="stylesheet" href="assets/estilo.css">
+<script type="module" src="assets/pagina.js"></script>
+</head>
+<body>
+<main>
+  <header class="topo">
+    <nav class="serie" aria-label="Páginas"></nav>
+    <span class="eyebrow">00 · infraestrutura de teste</span>
+    <h1>Bancos simulados</h1>
+    <p class="lede">Um processo Go que finge ser três bancos com APIs diferentes, e que falha do jeito que bancos falham. Sem ele, todo retry, timeout e circuit breaker dos outros exemplos seria decoração: código de resiliência só se aprende contra algo que quebra.</p>
+    <div class="selos"><span class="selo go">Go · só biblioteca padrão</span><span class="selo">00-bancos-simulados/</span></div>
+  </header>
+
+  <section>
+    <h2>Caso de uso</h2>
+    <div class="historia">
+      <p><strong>Você precisa testar o conector contra o Cerrado, mas o sandbox do Cerrado vive fora do ar</strong>, não simula o caso "executei e a resposta se perdeu" e não deixa mudar a latência. O simulador resolve: sobe em um segundo, tem as mesmas manias de cada banco e deixa você ligar o caos no meio de uma demo com um <code>curl</code>.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Três bancos, três famílias de API</h2>
+    <div class="tabela"><table>
+      <thead><tr><th></th><th>Aurora</th><th>Borealis</th><th>Cerrado</th></tr></thead>
+      <tbody>
+        <tr><td>Estilo</td><td>REST moderno</td><td>Open Banking internacional</td><td>legado</td></tr>
+        <tr><td>Dinheiro</td><td><code>12345</code> (centavos)</td><td><code>"123.45"</code> (texto, ponto)</td><td><code>"123,45"</code> (texto, vírgula)</td></tr>
+        <tr><td>Saldo</td><td>um valor</td><td>dois: <code>booked</code> e <code>available</code></td><td>um valor, sem data</td></tr>
+        <tr><td>Erros</td><td>HTTP correto (4xx, 5xx, 429)</td><td>HTTP correto</td><td><strong>HTTP 200 sempre</strong>, erro no campo <code>codigo</code></td></tr>
+        <tr><td>Pagamento</td><td>síncrono, 201</td><td>assíncrono, 202, resultado só por webhook</td><td>síncrono, protocolo</td></tr>
+        <tr><td>Repetir um POST</td><td>seguro: <code>Idempotency-Key</code></td><td><strong>duplica</strong>: não há idempotência</td><td>seguro: deduplica pelo NSU</td></tr>
+        <tr><td>Descobrir se pagou</td><td>repetir o POST</td><td><code>GET /payments?endToEndId=</code></td><td>repetir com o mesmo NSU</td></tr>
+      </tbody>
+    </table></div>
+    <p class="hint">Cada uma destas diferenças existe no mercado. O adaptador de cada banco, no exemplo 01, é uma camada anticorrupção que traduz tudo isto para uma linguagem só.</p>
+  </section>
+
+  <section>
+    <h2>Como o caos é aplicado</h2>
+    <figure>
+      <pre class="mermaid">
+flowchart LR
+  req(["requisição"]) --> cont["conta requisições<br/>por banco"]
+  cont --> balde{"balde de fichas<br/>tem ficha?"}
+  balde -- não --> l429["429 + Retry-After<br/>ou código 97 no Cerrado"]
+  balde -- sim --> sorteio{"sorteio"}
+  sorteio -- travamento --> trava["segura a conexão<br/>até o cliente desistir"]
+  sorteio -- erro --> e503["503<br/>ou código 99 no Cerrado"]
+  sorteio -- resposta perdida --> perdida["EXECUTA o handler<br/>e descarta a resposta"]
+  sorteio -- normal --> espera["espera latência + jitter"] --> h["handler do banco"]
+      </pre>
+      <figcaption>A "resposta perdida" é o caso mais importante: o pagamento acontece, mas o cliente vê um timeout. É o que obriga o conector a distinguir falha transitória de falha ambígua.</figcaption>
+    </figure>
+    <div class="bloco"><span class="rotulo">00-bancos-simulados/simulador/servidor.go</span><pre class="codigo" data-regiao="00-bancos-simulados/simulador/servidor.go#caos-middleware">// comCaos é um middleware: antes do handler de verdade, sorteia o que o caos faz com esta
+// requisição. O Cerrado, por ser legado, devolve erro como HTTP 200 + código no corpo.
+func (s *Servidor) comCaos(banco string, h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		s.contagem[banco]++
+		s.mu.Unlock()
+
+		efeito, espera := s.controles[banco].sortear()
+		if efeito == LimiteExcedido {
+			if banco == Cerrado {
+				escreverJSON(w, http.StatusOK, map[string]string{"codigo": "97", "mensagem": "EXCESSO DE REQUISICOES"})
+				return
+			}
+			escreverLimite(w)
+			return
+		}
+		if !aplicar(r.Context(), efeito, espera) {
+			return // travou ou o cliente desistiu: ninguém vai ler a resposta
+		}
+		if efeito == ErroServidor {
+			if banco == Cerrado {
+				escreverJSON(w, http.StatusOK, map[string]string{"codigo": "99", "mensagem": "SISTEMA INDISPONIVEL"})
+				return
+			}
+			http.Error(w, `{"erro":"instabilidade temporária"}`, http.StatusServiceUnavailable)
+			return
+		}
+		if efeito == RespostaPerdida {
+			// Executa o handler de verdade (o pagamento acontece), mas joga a resposta fora
+			// e segura a conexão até o cliente desistir.
+			h(httptest.NewRecorder(), r)
+			&lt;-r.Context().Done()
+			return
+		}
+		h(w, r)
+	}
+}</pre></div>
+  </section>
+
+  <section>
+    <h2>Ciclo de um pagamento dentro do banco</h2>
+    <figure>
+      <pre class="mermaid">
+stateDiagram-v2
+  [*] --> RECEBIDO: POST aceito (saldo debitado se houver)
+  RECEBIDO --> EM_PROCESSAMENTO: webhook versão 2
+  EM_PROCESSAMENTO --> LIQUIDADO: webhook versão 3
+  EM_PROCESSAMENTO --> REJEITADO: webhook versão 3 (saldo insuficiente)
+  LIQUIDADO --> [*]
+  REJEITADO --> [*]
+      </pre>
+      <figcaption>Os webhooks saem com caos próprio: duplicados, fora de ordem e, às vezes, com assinatura inválida. O receptor do exemplo 06 é testado exatamente contra isso.</figcaption>
+    </figure>
+    <div class="bloco"><span class="rotulo">assinatura dos webhooks: 00-bancos-simulados/simulador/webhooks.go</span><pre class="codigo" data-regiao="00-bancos-simulados/simulador/webhooks.go#assinar">// Assinar calcula a assinatura no formato "t=&lt;unix&gt;,v1=&lt;hex&gt;", o mesmo esquema que vários
+// provedores de pagamento usam. O timestamp entra na conta para impedir replay: um atacante
+// que capture um webhook não consegue reenviá-lo uma hora depois, porque o receptor recusa
+// timestamps antigos, e não consegue trocar o timestamp sem invalidar a assinatura.
+func Assinar(segredo string, t time.Time, corpo []byte) string {
+	ts := strconv.FormatInt(t.Unix(), 10)
+	mac := hmac.New(sha256.New, []byte(segredo))
+	mac.Write([]byte(ts))
+	mac.Write([]byte("."))
+	mac.Write(corpo)
+	return fmt.Sprintf("t=%s,v1=%s", ts, hex.EncodeToString(mac.Sum(nil)))
+}</pre></div>
+  </section>
+
+  <section>
+    <h2>Dados de partida</h2>
+    <div class="tabela"><table>
+      <thead><tr><th>Banco</th><th>Conta</th><th>Saldo inicial</th></tr></thead>
+      <tbody>
+        <tr><td>Aurora</td><td><code>ana-001</code> · <code>bruno-002</code> · <code>carla-003</code></td><td>R$ 1.500 · R$ 80 · R$ 12.000</td></tr>
+        <tr><td>Borealis</td><td><code>ana-101</code> · <code>diego-102</code></td><td>R$ 500 · R$ 3.000</td></tr>
+        <tr><td>Cerrado</td><td><code>ana-201</code> · <code>eva-202</code></td><td>R$ 200 · R$ 750</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <section>
+    <h2>Limites</h2>
+    <ul>
+      <li>Tudo em memória: reiniciar o processo volta às contas iniciais. Para os exemplos, é uma vantagem.</li>
+      <li>Um subconjunto de cada "família" de API. Autenticação (OAuth2, mTLS) fica de fora; está nos exercícios.</li>
+      <li>O caos é aleatório com semente, então as demos são reproduzíveis, mas não modela padrões reais como degradação gradual ou janelas de manutenção.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Exercícios para evoluir</h2>
+    <div class="exercicio"><span class="nivel">básico</span><p>Adicione ao <code>Caos</code> uma "janela de manutenção": das 2h às 2h15 (relógio injetado), todas as requisições recebem 503 com <code>Retry-After: 900</code>.</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>Crie um quarto banco, "Pampa", que exige OAuth2 client credentials: um <code>POST /token</code> que expira em 60 s. O adaptador do exemplo 01 precisa renovar o token sem tomar 401 em rajada.</p></div>
+    <div class="exercicio"><span class="nivel">avançado</span><p>Troque o sorteio independente por uma cadeia de Markov (saudável → degradado → fora do ar), para que as falhas venham em ondas, como na vida real. Veja como o disjuntor do exemplo 01 se comporta.</p></div>
+  </section>
+
+  <section>
+    <h2>Rodando</h2>
+    <pre class="saida">go run ./00-bancos-simulados/cmd/bancos -porta 8081
+curl localhost:8081/aurora/v1/contas/ana-001/saldo
+curl "localhost:8081/cerrado/saldo?conta=nao-existe"        # HTTP 200 com erro no corpo
+curl -X PUT localhost:8081/admin/caos/borealis -d '{"taxa_resposta_perdida":0.3}'
+curl localhost:8081/aurora/extratos/2027-01-04?conta=ana-001  # camt.053
+go test ./00-bancos-simulados/...</pre>
+  </section>
+</main>
+</body>
+</html>

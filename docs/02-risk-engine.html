@@ -1,0 +1,638 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>02 · Risk Engine</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;600&family=Space+Grotesk:wght@500;600;700&display=swap">
+<link rel="stylesheet" href="assets/estilo.css">
+<script type="module" src="assets/pagina.js"></script>
+</head>
+<body>
+<main>
+  <header class="topo">
+    <nav class="serie" aria-label="Páginas"></nav>
+    <span class="eyebrow">02 · decisão</span>
+    <h1>Risk Engine</h1>
+    <p class="lede">Depois que o conector lê a conta do usuário no banco, o saldo é ingerido pela Risk Engine. Quando chega um pagamento, é ela que responde: esta conta pode gastar este valor agora? A pergunta parece um <code>if (saldo &gt;= valor)</code>. Não é.</p>
+    <div class="selos"><span class="selo java">Java 25 · só o JDK</span><span class="selo">records · sealed · pattern matching · virtual threads</span><span class="selo">02-risk-engine/</span></div>
+  </header>
+
+  <section>
+    <h2>Caso de uso</h2>
+    <div class="historia">
+      <p><strong>A Ana tem R$ 1.000,00 na Aurora.</strong> Às 14:02:11 o conector leu esse saldo e publicou para a Risk Engine. Às 14:05 ela abre o app da loja e o app do mercado ao mesmo tempo e dispara dois pagamentos de R$ 800,00. Às 14:20 chega um terceiro pedido, e o último saldo que a Risk Engine tem é de 18 minutos atrás.</p>
+      <p>Quatro perguntas escondidas no <code>if</code>: <em>quanto</em> do saldo já está prometido a transações aprovadas que o banco ainda não debitou? Duas decisões simultâneas podem olhar o mesmo saldo? Um saldo de 18 minutos serve? E se o banco não responder a tempo para uma leitura nova, aprova, nega ou manda para análise?</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Onde fica</h2>
+    <figure>
+      <pre class="mermaid">
+flowchart LR
+  con["01 Conector"] -->|POST /v1/ingestao/saldos<br/>SaldoLido| ing
+  pag["03 API de pagamentos"] -->|POST /v1/decisoes| dec
+  subgraph re["Risk Engine"]
+    ing["ingestão"] --> arm[("armazém de saldos<br/>só aceita o mais novo")]
+    dec["MotorDeRisco"] --> arm
+    dec --> regras["regras versionadas<br/>limite · velocidade · frescor"]
+    dec --> res[("reservas<br/>atômicas por conta")]
+    dec --> aud[("auditoria<br/>append-only")]
+    dec -. modo sombra .-> des["política desafiante"]
+  end
+  dec -.->|saldo velho: leitura com orçamento| con
+  saga["04 Saga / webhooks"] -->|POST /v1/reservas/id/encerrar| res
+      </pre>
+    </figure>
+  </section>
+
+  <section>
+    <h2>Como uma decisão é tomada</h2>
+    <figure>
+      <pre class="mermaid">
+flowchart TB
+  p(["pedido: id_transacao, conta, valor"]) --> idem{"esta transação<br/>já foi decidida?"}
+  idem -- sim --> mesma["devolve a MESMA decisão"]
+  idem -- não --> snap{"saldo guardado<br/>tem menos de 2 min?"}
+  snap -- sim --> regras
+  snap -- não --> ler["pede leitura ao conector<br/>espera no máximo 300 ms"]
+  ler -- respondeu --> regras
+  ler -- não respondeu e há saldo velho --> regras
+  ler -- não respondeu e não há saldo --> modo{"modo de falha<br/>da política"}
+  modo --> fech["FECHADA: nega"]
+  modo --> abert["ABERTA: aprova"]
+  modo --> rev["REVISÃO: análise"]
+  regras["regras: limite, velocidade, frescor"] -- alguma reprovou --> neg["NEGADA + motivos"]
+  regras -- alguma em dúvida --> emrev["EM_REVISAO + motivos"]
+  regras -- todas passaram --> reserva{"reserva atômica:<br/>saldo − reservado ≥ valor?"}
+  reserva -- sim --> apr["APROVADA + id da reserva"]
+  reserva -- não --> insuf["NEGADA: SALDO_INSUFICIENTE"]
+      </pre>
+      <figcaption>Tudo o que entrou na decisão (saldo usado, idade, versão da política, resultado da desafiante, tempo gasto) vai para a auditoria.</figcaption>
+    </figure>
+  </section>
+
+  <section>
+    <h2>O gasto duplo, e por que um ConcurrentHashMap não resolve</h2>
+    <div class="codigo-par">
+      <div class="bloco"><span class="rotulo antes">antes: aplicacao/MotorIngenuo.java</span><pre class="codigo" data-regiao="02-risk-engine/src/main/java/exemplos/risco/aplicacao/MotorIngenuo.java#ingenuo">/**
+ * A versão "antes". Até desconta o que já aprovou, e usa um ConcurrentHashMap, então parece
+ * segura. Não é: checar e gravar são dois passos separados ("check-then-act"). Duas transações
+ * simultâneas leem o mesmo valor comprometido, as duas passam na checagem e as duas gravam.
+ * Uma coleção thread-safe protege cada operação isolada, não a sequência delas.
+ *
+ * &lt;p&gt;Os outros defeitos: não olha a idade do saldo (aprova com base no saldo de ontem), não
+ * é idempotente (a mesma transação pedida duas vezes reserva duas vezes) e não explica nada.
+ */
+public final class MotorIngenuo implements AvaliadorDeRisco {
+
+    private final ArmazemDeSaldos armazem;
+    private final Map&lt;String, Long&gt; comprometido = new ConcurrentHashMap&lt;&gt;();
+
+    public MotorIngenuo(ArmazemDeSaldos armazem) {
+        this.armazem = armazem;
+    }
+
+    @Override
+    public Decisao decidir(PedidoDeDecisao p) {
+        var saldo = armazem.ultimo(p.banco(), p.conta());
+        if (saldo.isEmpty()) {
+            return new Decisao.Negada(p.idTransacao(), List.of(new Motivo("NEGADO", "")));
+        }
+        long jaComprometido = comprometido.getOrDefault(p.chaveDaConta(), 0L);          // 1. lê
+        if (saldo.get().disponivelCentavos() - jaComprometido &lt; p.valorCentavos()) {     // 2. checa
+            return new Decisao.Negada(p.idTransacao(), List.of(new Motivo("NEGADO", "")));
+        }
+        gravarNoBanco();                                                                  // (um I/O qualquer)
+        comprometido.put(p.chaveDaConta(), jaComprometido + p.valorCentavos());          // 3. grava
+        return new Decisao.Aprovada(p.idTransacao(), null, List.of());
+    }
+
+    /** Simula a escrita num banco de dados: é no intervalo entre ler e gravar que a corrida acontece. */
+    private static void gravarNoBanco() {
+        try {
+            Thread.sleep(2);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+}</pre></div>
+      <div class="bloco"><span class="rotulo depois">depois: aplicacao/Reservas.java</span><pre class="codigo" data-regiao="02-risk-engine/src/main/java/exemplos/risco/aplicacao/Reservas.java#reservas">/**
+ * Reservas de saldo (holds). O saldo que o banco informou não é o saldo que se pode gastar:
+ * dele é preciso tirar o que já foi aprovado e ainda não foi debitado no banco.
+ *
+ * &lt;p&gt;O problema que esta classe resolve é o gasto duplo: a conta tem R$ 100, chegam duas
+ * transações de R$ 80 ao mesmo tempo, as duas leem "R$ 100" e as duas são aprovadas. A
+ * solução é fazer a checagem e a reserva numa única operação atômica por conta.
+ *
+ * &lt;p&gt;Aqui, a atomicidade vem do {@link ConcurrentHashMap#compute}: o Java garante que a
+ * função roda com exclusividade para aquela chave, sem travar as outras contas. Com vários
+ * processos da Risk Engine, o mesmo papel seria de um {@code UPDATE ... WHERE disponivel &gt;= ?}
+ * no Postgres ou de um script atômico no Redis: a ideia é a mesma, muda onde mora a trava.
+ */
+public final class Reservas {
+
+    private final Map&lt;String, List&lt;Reserva&gt;&gt; porConta = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, Reserva&gt; porId = new ConcurrentHashMap&lt;&gt;();
+    private final Clock relogio;
+
+    public Reservas(Clock relogio) {
+        this.relogio = relogio;
+    }
+
+    /**
+     * Reserva {@code centavos} se o saldo do banco menos as reservas abertas comportar.
+     * Checagem e reserva acontecem juntas, dentro do {@code compute}.
+     */
+    public Optional&lt;Reserva&gt; reservarSeCouber(String chaveDaConta, String idTransacao, long centavos, long saldoDoBanco) {
+        Reserva[] criada = new Reserva[1];
+        porConta.compute(chaveDaConta, (chave, abertas) -&gt; {
+            List&lt;Reserva&gt; lista = abertas == null ? new ArrayList&lt;&gt;() : abertas;
+            long comprometido = lista.stream().mapToLong(Reserva::centavos).sum();
+            if (saldoDoBanco - comprometido &gt;= centavos) {
+                Reserva r = new Reserva(UUID.randomUUID().toString(), chave, idTransacao, centavos, relogio.instant());
+                lista.add(r);
+                criada[0] = r;
+            }
+            return lista;
+        });
+        if (criada[0] != null) {
+            porId.put(criada[0].id(), criada[0]);
+        }
+        return Optional.ofNullable(criada[0]);
+    }
+
+    /**
+     * Encerra a reserva. Chamado quando o pagamento liquidou (o débito já aparece no banco)
+     * ou quando falhou (o dinheiro volta a ficar disponível). Nos dois casos a reserva sai.
+     */
+    public boolean encerrar(String idReserva) {
+        Reserva r = porId.remove(idReserva);
+        if (r == null) {
+            return false;
+        }
+        porConta.computeIfPresent(r.chaveDaConta(), (chave, lista) -&gt; {
+            lista.removeIf(x -&gt; x.id().equals(idReserva));
+            return lista;
+        });
+        return true;
+    }
+
+    public long comprometido(String chaveDaConta) {
+        // Lê por dentro do computeIfPresent para não ver a lista no meio de uma alteração.
+        long[] total = new long[1];
+        porConta.computeIfPresent(chaveDaConta, (chave, lista) -&gt; {
+            total[0] = lista.stream().mapToLong(Reserva::centavos).sum();
+            return lista;
+        });
+        return total[0];
+    }
+}</pre></div>
+    </div>
+    <figure>
+      <pre class="mermaid">
+sequenceDiagram
+  participant T1 as Transação 1 (R$ 800)
+  participant T2 as Transação 2 (R$ 800)
+  participant M as Motor ingênuo
+  T1->>M: lê comprometido = 0
+  T2->>M: lê comprometido = 0
+  T1->>M: 1.000 − 0 ≥ 800: aprova
+  T2->>M: 1.000 − 0 ≥ 800: aprova
+  T1->>M: grava comprometido = 800
+  T2->>M: grava comprometido = 800
+  Note over T1,M: R$ 1.600 aprovados numa conta de R$ 1.000
+      </pre>
+      <figcaption>Com a reserva atômica, ler, checar e gravar acontecem dentro do mesmo <code>compute</code>: a transação 2 só lê depois que a 1 gravou.</figcaption>
+    </figure>
+    <div class="sim">
+      <h3>Simulador: transações simultâneas</h3>
+      <div class="controles">
+        <div class="controle"><label for="gdSaldo">Saldo da conta <output id="gdSaldoV">R$ 1.000</output></label><input id="gdSaldo" type="range" min="100" max="3000" step="100" value="1000"></div>
+        <div class="controle"><label for="gdValor">Valor de cada transação <output id="gdValorV">R$ 80</output></label><input id="gdValor" type="range" min="10" max="900" step="10" value="80"></div>
+        <div class="controle"><label for="gdN">Transações ao mesmo tempo <output id="gdNV">50</output></label><input id="gdN" type="range" min="2" max="100" value="50"></div>
+        <div class="botoes"><button type="button" class="primario" id="gdRodar">disparar</button></div>
+      </div>
+      <div class="placar">
+        <div class="ruim"><b id="gdIng">-</b><span>aprovado pelo ingênuo</span></div>
+        <div class="bom"><b id="gdAto">-</b><span>aprovado com reserva atômica</span></div>
+        <div><b id="gdExc">-</b><span>acima do saldo (ingênuo)</span></div>
+      </div>
+      <p class="hint">O simulador intercala as leituras e gravações ao acaso, como o escalonador de threads faz. Quanto maior a janela entre ler e gravar (um I/O no meio), mais transações passam juntas pela checagem.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Frescor do dado: o saldo é um fato do passado</h2>
+    <p>Um snapshot de saldo diz "às 14:02:11 havia R$ 1.000". A Risk Engine nunca trata isso como "o saldo": se estiver velho, tenta uma leitura nova, mas só espera o que o orçamento de latência permite. Passou disso, decide com o que tem e diz no motivo que o dado era velho.</p>
+    <div class="bloco"><span class="rotulo">aplicacao/MotorDeRisco.java</span><pre class="codigo" data-regiao="02-risk-engine/src/main/java/exemplos/risco/aplicacao/MotorDeRisco.java#frescor">/**
+ * Usa o snapshot ingerido se ele for recente. Se for velho (ou não existir), pede uma
+ * leitura nova ao conector, mas só espera o orçamento da política. Passou disso, segue
+ * com o que tem: é melhor decidir com um dado de 5 minutos atrás (e dizer isso no motivo)
+ * do que deixar o pagamento do cliente esperando um banco lento.
+ */
+private Optional&lt;SnapshotDeSaldo&gt; snapshotConfiavel(PedidoDeDecisao p, Instant agora) {
+    Optional&lt;SnapshotDeSaldo&gt; guardado = armazem.ultimo(p.banco(), p.conta());
+    boolean velho = guardado.map(s -&gt; Duration.between(s.lidoEm(), agora).compareTo(politica.idadeParaReler()) &gt; 0).orElse(true);
+    if (!velho) {
+        return guardado;
+    }
+    Optional&lt;SnapshotDeSaldo&gt; novo = leitor.lerAgora(p.banco(), p.conta(), politica.orcamentoDeLeitura());
+    novo.ifPresent(armazem::aceitar);
+    return novo.isPresent() ? novo : guardado;
+}</pre></div>
+    <div class="sim">
+      <h3>Simulador: qual decisão sai?</h3>
+      <div class="controles">
+        <div class="controle"><label for="frIdade">Idade do saldo guardado <output id="frIdadeV">10 min</output></label><input id="frIdade" type="range" min="0" max="60" value="10"></div>
+        <div class="controle"><label for="frLat">Latência do conector <output id="frLatV">50 ms</output></label><input id="frLat" type="range" min="10" max="1500" step="10" value="50"></div>
+        <div><span class="hint">Sem saldo guardado?</span><div class="botoes"><button type="button" id="frSem" aria-pressed="false">não há saldo</button></div></div>
+        <div><span class="hint">Modo de falha</span><div class="botoes" id="frModo"><button type="button" data-m="FECHADA">fechada</button><button type="button" data-m="ABERTA">aberta</button><button type="button" data-m="REVISAO" aria-pressed="true">revisão</button></div></div>
+      </div>
+      <div class="log" id="frLog"></div>
+      <p class="hint">Política padrão: relê se o saldo tem mais de 2 min, orçamento de 300 ms, e a regra de frescor manda para revisão se o saldo usado tiver mais de 15 min.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Regras como dados, decisões como tipos</h2>
+    <div class="codigo-par">
+      <div class="bloco"><span class="rotulo">dominio/Regra.java</span><pre class="codigo" data-regiao="02-risk-engine/src/main/java/exemplos/risco/dominio/Regra.java#regras">/**
+ * Uma regra de risco. As regras são DADOS (records), não classes com herança: uma política é
+ * só uma lista de regras com parâmetros. Isso permite versionar a política, comparar duas
+ * versões lado a lado (shadow mode) e, num passo seguinte, carregar as regras de configuração
+ * sem recompilar.
+ *
+ * &lt;p&gt;Repare que não existe uma regra "saldo suficiente" aqui. A checagem de saldo não pode
+ * ser uma regra como as outras: ela precisa ser atômica com a reserva do saldo, senão duas
+ * transações simultâneas passam pela mesma checagem. Ela mora em {@code Reservas}.
+ */
+public sealed interface Regra {
+
+    /** O que cada regra vê: o pedido, o snapshot usado e quantas transações a conta fez na janela. */
+    record Contexto(PedidoDeDecisao pedido, SnapshotDeSaldo snapshot, Instant agora, int transacoesNaJanela) {}
+
+    /** O resultado de uma regra. {@code Duvida} manda para revisão em vez de negar. */
+    sealed interface Resultado {
+        record Passou() implements Resultado {}
+        record Reprovou(Motivo motivo) implements Resultado {}
+        record Duvida(Motivo motivo) implements Resultado {}
+    }
+
+    Resultado avaliar(Contexto c);
+
+    /** O snapshot não pode ser mais velho que {@code idadeMaxima}. */
+    record DadoFresco(Duration idadeMaxima) implements Regra {
+        public Resultado avaliar(Contexto c) {
+            Duration idade = Duration.between(c.snapshot().lidoEm(), c.agora());
+            return idade.compareTo(idadeMaxima) &lt;= 0
+                    ? new Resultado.Passou()
+                    : new Resultado.Duvida(Motivo.de("DADO_VELHO", "saldo lido há %s (máximo %s)",
+                            Tipos.idade(c.snapshot().lidoEm(), c.agora()), Tipos.duracao(idadeMaxima)));
+        }
+    }
+
+    /** Nenhuma transação isolada acima de {@code maximoCentavos}. */
+    record LimitePorTransacao(long maximoCentavos) implements Regra {
+        public Resultado avaliar(Contexto c) {
+            return c.pedido().valorCentavos() &lt;= maximoCentavos
+                    ? new Resultado.Passou()
+                    : new Resultado.Reprovou(Motivo.de("LIMITE_POR_TRANSACAO", "%s acima do limite de %s",
+                            Tipos.reais(c.pedido().valorCentavos()), Tipos.reais(maximoCentavos)));
+        }
+    }
+
+    /** Velocidade: no máximo {@code maximo} transações por conta dentro de {@code janela}. Pega automação e ataque de conta tomada. */
+    record Velocidade(int maximo, Duration janela) implements Regra {
+        public Resultado avaliar(Contexto c) {
+            return c.transacoesNaJanela() &lt; maximo
+                    ? new Resultado.Passou()
+                    : new Resultado.Duvida(Motivo.de("VELOCIDADE", "%d transações em %d s (máximo %d)",
+                            c.transacoesNaJanela(), janela.toSeconds(), maximo));
+        }
+    }
+
+    /** Valores acima do limite vão para revisão humana mesmo com saldo. */
+    record RevisaoAcimaDe(long centavos) implements Regra {
+        public Resultado avaliar(Contexto c) {
+            return c.pedido().valorCentavos() &lt;= centavos
+                    ? new Resultado.Passou()
+                    : new Resultado.Duvida(Motivo.de("VALOR_ALTO", "%s pede revisão (acima de %s)",
+                            Tipos.reais(c.pedido().valorCentavos()), Tipos.reais(centavos)));
+        }
+    }
+}</pre></div>
+      <div class="bloco"><span class="rotulo">dominio/Decisao.java</span><pre class="codigo" data-regiao="02-risk-engine/src/main/java/exemplos/risco/dominio/Decisao.java#decisao">/**
+ * O resultado de uma avaliação. É uma interface selada (sealed): só existem estas três
+ * decisões, e o compilador obriga todo {@code switch} sobre uma {@code Decisao} a tratar as
+ * três. Se amanhã surgir uma quarta ("aprovada com limite reduzido"), todo lugar que decide
+ * algo a partir da decisão deixa de compilar até ser revisto. É o tipo trabalhando por você.
+ */
+public sealed interface Decisao {
+
+    String idTransacao();
+
+    List&lt;Motivo&gt; motivos();
+
+    /** Aprovada, com o id da reserva que segura o saldo até o pagamento ser liquidado ou desfeito. */
+    record Aprovada(String idTransacao, String idReserva, List&lt;Motivo&gt; motivos) implements Decisao {}
+
+    /** Negada: o pagamento não deve seguir. */
+    record Negada(String idTransacao, List&lt;Motivo&gt; motivos) implements Decisao {}
+
+    /** Em revisão: não há como decidir com segurança agora (dado ausente, velho, ou regra pediu análise). */
+    record EmRevisao(String idTransacao, List&lt;Motivo&gt; motivos) implements Decisao {}
+
+    /** Nome curto, para logs e JSON. */
+    default String nome() {
+        return switch (this) {
+            case Aprovada a -&gt; "APROVADA";
+            case Negada n -&gt; "NEGADA";
+            case EmRevisao r -&gt; "EM_REVISAO";
+        };
+    }
+}</pre></div>
+    </div>
+    <div class="bloco"><span class="rotulo">a checagem de saldo fica junto da reserva: MotorDeRisco.java</span><pre class="codigo" data-regiao="02-risk-engine/src/main/java/exemplos/risco/aplicacao/MotorDeRisco.java#checar-saldo">private Decisao checarSaldo(PedidoDeDecisao pedido, SnapshotDeSaldo snapshot, boolean comEfeito) {
+    long comprometido = reservas.comprometido(pedido.chaveDaConta());
+    if (!comEfeito) {
+        // Modo sombra: só calcula, não reserva nada.
+        return snapshot.disponivelCentavos() - comprometido &gt;= pedido.valorCentavos()
+                ? new Decisao.Aprovada(pedido.idTransacao(), null, List.of())
+                : new Decisao.Negada(pedido.idTransacao(), List.of(new Motivo("SALDO_INSUFICIENTE", "sombra")));
+    }
+    return reservas.reservarSeCouber(pedido.chaveDaConta(), pedido.idTransacao(), pedido.valorCentavos(), snapshot.disponivelCentavos())
+            .&lt;Decisao&gt;map(r -&gt; new Decisao.Aprovada(pedido.idTransacao(), r.id(), List.of(Motivo.de("SALDO_OK",
+                    "disponível %s, já comprometido %s", Tipos.reais(snapshot.disponivelCentavos()), Tipos.reais(comprometido)))))
+            .orElseGet(() -&gt; new Decisao.Negada(pedido.idTransacao(), List.of(Motivo.de("SALDO_INSUFICIENTE",
+                    "pedido %s, disponível %s, já comprometido %s", Tipos.reais(pedido.valorCentavos()),
+                    Tipos.reais(snapshot.disponivelCentavos()), Tipos.reais(reservas.comprometido(pedido.chaveDaConta()))))));
+}</pre></div>
+  </section>
+
+  <section>
+    <h2>Idempotência da decisão e ordem da ingestão</h2>
+    <div class="codigo-par">
+      <div class="bloco"><span class="rotulo">"single flight": MotorDeRisco.java</span><pre class="codigo" data-regiao="02-risk-engine/src/main/java/exemplos/risco/aplicacao/MotorDeRisco.java#idempotencia-da-decisao">@Override
+public Decisao decidir(PedidoDeDecisao pedido) {
+    // "Single flight": a primeira chamada com este idTransacao registra um futuro e calcula;
+    // chamadas simultâneas com o mesmo id esperam o mesmo futuro. Nenhuma reserva em dobro,
+    // mesmo se a API de pagamentos repetir a chamada por timeout.
+    CompletableFuture&lt;Decisao&gt; meu = new CompletableFuture&lt;&gt;();
+    CompletableFuture&lt;Decisao&gt; existente = decididas.putIfAbsent(pedido.idTransacao(), meu);
+    if (existente != null) {
+        return existente.join();
+    }
+    try {
+        Decisao d = calcular(pedido);
+        meu.complete(d);
+        return d;
+    } catch (RuntimeException e) {
+        decididas.remove(pedido.idTransacao()); // erro inesperado: deixa tentar de novo
+        meu.completeExceptionally(e);
+        throw e;
+    }
+}</pre></div>
+      <div class="bloco"><span class="rotulo">só o mais novo entra: adaptadores/EmMemoria.java</span><pre class="codigo" data-regiao="02-risk-engine/src/main/java/exemplos/risco/adaptadores/EmMemoria.java#armazem">/**
+ * Guarda o último snapshot de cada conta. A ingestão é assíncrona e pode entregar fora de
+ * ordem (o conector publicou a leitura das 10:00:05 e depois a das 10:00:03, que ficou
+ * presa num retry). Por isso só aceitamos um snapshot mais novo do que o que já temos:
+ * "o último que chegou" não é "o mais recente".
+ */
+public static final class Armazem implements ArmazemDeSaldos {
+    private final Map&lt;String, SnapshotDeSaldo&gt; porConta = new ConcurrentHashMap&lt;&gt;();
+    public final AtomicInteger descartados = new AtomicInteger();
+
+    @Override
+    public boolean aceitar(SnapshotDeSaldo novo) {
+        boolean[] aceito = new boolean[1];
+        porConta.compute(novo.chaveDaConta(), (k, atual) -&gt; {
+            if (atual != null &amp;&amp; !novo.lidoEm().isAfter(atual.lidoEm())) {
+                return atual; // duplicado ou fora de ordem: fica o que já temos
+            }
+            aceito[0] = true;
+            return novo;
+        });
+        if (!aceito[0]) descartados.incrementAndGet();
+        return aceito[0];
+    }
+
+    @Override
+    public Optional&lt;SnapshotDeSaldo&gt; ultimo(String banco, String conta) {
+        return Optional.ofNullable(porConta.get(banco + "/" + conta));
+    }
+}</pre></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Ciclo de vida de uma reserva</h2>
+    <figure>
+      <pre class="mermaid">
+stateDiagram-v2
+  [*] --> Aberta: decisão APROVADA
+  Aberta --> Encerrada: pagamento LIQUIDADO (o débito já está no saldo do banco)
+  Aberta --> Encerrada: pagamento REJEITADO ou compensado (o dinheiro volta a ficar livre)
+  Aberta --> Expirada: ninguém avisou em 24 h (exercício)
+  Encerrada --> [*]
+  Expirada --> [*]
+      </pre>
+      <figcaption>Entre a liquidação e o encerramento, o débito aparece no saldo do banco e a reserva ainda existe: o valor é descontado duas vezes por um instante. O erro é para o lado seguro (negar a mais, nunca aprovar a mais).</figcaption>
+    </figure>
+  </section>
+
+  <section>
+    <h2>Saída da demo</h2>
+    <pre class="saida" data-saida="02-risk">1. Gasto duplo: 50 transações de R$ 80,00 ao mesmo tempo numa conta com R$ 1.000,00
+  ingênuo (check-then-act)     aprovadas: 50  total aprovado: R$ 4.000,00  &lt;- aprovou mais do que a conta tem
+  com reserva atômica          aprovadas: 12  total aprovado: R$ 960,00    ok, 12 x R$ 80 = R$ 960
+
+2. Idempotência: a API de pagamentos repete o mesmo pedido 5 vezes (timeouts)
+  5 pedidos, 1 decisão distinta, 1 reserva criada (sem idempotência seriam 5 tentativas de reservar R$ 60 de R$ 100)
+
+3. Frescor do dado e orçamento de leitura (300 ms)
+  saldo de 10 min, conector responde em 50 ms    -&gt; APROVADA   em  52 ms  SALDO_OK: disponível R$ 450,00, já comprometido R$ 0,00
+  saldo de 10 min, conector lento (800 ms)       -&gt; APROVADA   em 302 ms  SALDO_OK: disponível R$ 500,00, já comprometido R$ 0,00
+  saldo de 40 min, conector lento                -&gt; EM_REVISAO em 301 ms  DADO_VELHO: saldo lido há 40 min (máximo 15 min)
+  sem saldo nenhum, conector lento               -&gt; EM_REVISAO em 301 ms  SEM_DADO: nenhum saldo confiável e a leitura no banco não respondeu a tempo
+
+4. Ingestão fora de ordem: a leitura das 10:00:05 chega antes da das 10:00:03
+  aceitou a leitura atrasada? não. Saldo guardado: R$ 600,00 (o mais recente, não o último a chegar)
+
+5. Modo sombra: a política v2 (limite de R$ 3.000) decide junto com a v1 (R$ 5.000), sem efeito
+  8 decisões, 3 divergências. A v2 teria negado:
+    tx-s3 R$ 3.200,00 (v1: APROVADA)
+    tx-s4 R$ 4.100,00 (v1: APROVADA)
+    tx-s6 R$ 4.800,00 (v1: APROVADA)
+  Com esse relatório, o time de risco decide se a v2 vai para produção sabendo o custo.</pre>
+  </section>
+
+  <section>
+    <h2>A API HTTP, sem framework</h2>
+    <p>O servidor HTTP embutido do JDK com uma virtual thread por requisição. Código bloqueante simples (esperar o conector), milhares de requisições simultâneas, nenhum pool para dimensionar.</p>
+    <div class="codigo-par">
+      <div class="bloco"><span class="rotulo">adaptadores/Http.java</span><pre class="codigo" data-regiao="02-risk-engine/src/main/java/exemplos/risco/adaptadores/Http.java#api-http">/**
+ * API HTTP da Risk Engine usando o servidor embutido do JDK. Cada requisição roda numa
+ * virtual thread (Java 21+): dá para escrever código bloqueante simples (esperar o conector,
+ * esperar o banco de dados) e ainda assim atender milhares de requisições simultâneas,
+ * sem pool de threads para dimensionar e sem programação reativa.
+ */
+public static HttpServer servidor(int porta, AvaliadorDeRisco avaliador, MotorDeRisco motor,
+                                  ArmazemDeSaldos armazem, Auditoria auditoria) throws IOException {
+    HttpServer srv = HttpServer.create(new InetSocketAddress(porta), 0);
+    srv.setExecutor(Executors.newVirtualThreadPerTaskExecutor());</pre></div>
+      <div class="bloco"><span class="rotulo">adaptadores/Http.java</span><pre class="codigo" data-regiao="02-risk-engine/src/main/java/exemplos/risco/adaptadores/Http.java#leitor-http">/**
+ * Lê o saldo direto no conector (exemplo 01), com o orçamento de tempo como timeout da
+ * requisição. Qualquer falha vira "não consegui": quem decide o que fazer é a política,
+ * não o adaptador.
+ */
+public static final class LeitorDeSaldoViaConector implements LeitorDeSaldo {
+    private final String urlConector;
+    private final HttpClient cliente = HttpClient.newBuilder().connectTimeout(Duration.ofMillis(200)).build();
+
+    public LeitorDeSaldoViaConector(String urlConector) {
+        this.urlConector = urlConector;
+    }
+
+    @Override
+    public Optional&lt;SnapshotDeSaldo&gt; lerAgora(String banco, String conta, Duration orcamento) {
+        try {
+            var req = HttpRequest.newBuilder(URI.create(urlConector + "/v1/contas/" + banco + "/" + conta + "/saldo"))
+                    .timeout(orcamento).GET().build();
+            var resp = cliente.send(req, HttpResponse.BodyHandlers.ofString());
+            if (resp.statusCode() != 200) return Optional.empty();
+            var j = Json.objeto(resp.body());
+            return Optional.of(new SnapshotDeSaldo("leitura-direta", banco, conta,
+                    ((Number) j.get("disponivel_centavos")).longValue(), Instant.parse((String) j.get("lido_em"))));
+        } catch (IOException | RuntimeException e) {
+            return Optional.empty();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return Optional.empty();
+        }
+    }
+}</pre></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Limites deste exemplo</h2>
+    <ul>
+      <li><strong>Uma instância só.</strong> Reservas em memória não funcionam com duas réplicas atrás de um balanceador. Leve a reserva para o Postgres (<code>UPDATE saldo SET reservado = reservado + ? WHERE conta = ? AND disponivel - reservado &gt;= ?</code>) ou para um script atômico no Redis.</li>
+      <li><strong>A ingestão é HTTP.</strong> Com volume, use o tópico do Redpanda: durável, reprocessável e com ordem por conta (chave da mensagem = conta).</li>
+      <li><strong>Regras simples.</strong> Risco de verdade combina regras com modelos (score de fraude), listas, dispositivo e histórico. A estrutura (regras como dados, motivo em cada decisão, versão, sombra) é a mesma.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Na vida real</h2>
+    <div class="grade">
+      <div class="caixa"><h3>Feature store</h3><p>O armazém de saldos é um caso particular: atributos da conta, com data de leitura, prontos para a decisão em milissegundos. Em escala: Redis, Feast, tabelas materializadas por Flink.</p></div>
+      <div class="caixa"><h3>Motores de regra</h3><p>Drools, OPA (Rego) ou regras em tabela editáveis pelo time de risco. O ganho é tirar a política do ciclo de deploy; o preço é testar a política como se testa código.</p></div>
+      <div class="caixa"><h3>Champion/challenger</h3><p>O modo sombra daqui é o primeiro passo. O seguinte é mandar uma fração do tráfego real para a política nova e comparar perdas e aprovações.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Exercícios para evoluir</h2>
+    <div class="exercicio"><span class="nivel">básico</span><p>Adicione a regra <code>ContaNova(Duration)</code>: contas vistas pela primeira vez há menos de 7 dias vão para revisão acima de R$ 500.</p></div>
+    <div class="exercicio"><span class="nivel">básico</span><p>Faça reservas expirarem depois de 24 h sem encerramento e registre o evento na auditoria.</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>Troque <code>EmMemoria.Armazem</code> e <code>Reservas</code> por JDBC no Postgres do compose, com a reserva num único <code>UPDATE</code> condicional. Rode o teste <code>semGastoDuplo</code> contra ele.</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>Carregue a política de um arquivo (JSON ou YAML) e recarregue sem reiniciar. Cada recarga vira uma versão nova na auditoria.</p></div>
+    <div class="exercicio"><span class="nivel">avançado</span><p>Ingestão por Kafka: consuma <code>contas.saldos</code> do Redpanda com commit manual do offset só depois do <code>aceitar</code>, e meça o atraso (lag) entre a leitura no banco e a disponibilidade para decisão.</p></div>
+  </section>
+
+  <section>
+    <h2>Perguntas de entrevista</h2>
+    <details><summary>Por que a checagem de saldo não é uma regra como as outras?</summary><p>Porque ela precisa ser atômica com a reserva. As outras regras olham dados que não mudam por causa da decisão; a de saldo muda o próprio dado que checou. Separar "checar" de "reservar" reabre a janela do gasto duplo.</p></details>
+    <details><summary>Falhar aberto ou fechado?</summary><p>Depende do custo de cada erro. Falhar fechado protege o dinheiro e piora a conversão; falhar aberto faz o contrário. É uma decisão de negócio por faixa de valor e perfil de cliente, por isso fica na política (e na auditoria), e não num <code>catch</code>.</p></details>
+    <details><summary>Como você muda uma regra de risco sem susto?</summary><p>Versionando a política, rodando a nova em modo sombra sobre o tráfego real, medindo as divergências (quantas aprovações viram negações, e de que valor), e só então promovendo, de preferência para uma fração do tráfego primeiro.</p></details>
+    <details><summary>O que é "single flight" e por que ele existe aqui?</summary><p>Garantir que pedidos simultâneos com a mesma chave façam o trabalho uma vez e compartilhem o resultado. Aqui evita que um retry da API de pagamentos, chegando enquanto a primeira decisão ainda está sendo calculada, crie uma segunda reserva.</p></details>
+  </section>
+
+  <section>
+    <h2>Rodando</h2>
+    <pre class="saida">./mvnw -q -pl 02-risk-engine compile exec:java                 # demo
+./mvnw -q -pl 02-risk-engine test
+./mvnw -q -pl 02-risk-engine compile exec:java -Dexec.mainClass=exemplos.risco.RiskEngineApp -Dexec.args="8083 http://localhost:8082"
+curl -X POST localhost:8083/v1/ingestao/saldos -d '{"id_evento":"e1","banco":"aurora","conta":"ana-001","disponivel_centavos":100000,"lido_em":"2027-01-04T17:02:11Z"}'
+curl -X POST localhost:8083/v1/decisoes -d '{"id_transacao":"tx-1","banco":"aurora","conta":"ana-001","valor_centavos":80000}'
+curl "localhost:8083/v1/auditoria?banco=aurora&amp;conta=ana-001"</pre>
+  </section>
+</main>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const reais = (c) => "R$ " + (c / 100).toLocaleString("pt-BR", { minimumFractionDigits: 0 });
+
+  // ---------- gasto duplo
+  function rotular() {
+    $("gdSaldoV").textContent = reais($("gdSaldo").value * 100);
+    $("gdValorV").textContent = reais($("gdValor").value * 100);
+    $("gdNV").textContent = $("gdN").value;
+  }
+  function gastoDuplo() {
+    const saldo = Number($("gdSaldo").value), valor = Number($("gdValor").value), n = Number($("gdN").value);
+    // Ingênuo: cada transação faz "ler" e depois "gravar"; o escalonador intercala ao acaso.
+    const passos = [];
+    for (let i = 0; i < n; i++) passos.push({ i, fase: "ler" });
+    let comprometido = 0, aprovado = 0;
+    const lido = new Map();
+    const fila = [...passos];
+    while (fila.length) {
+      const k = Math.floor(Math.random() * Math.min(fila.length, 8)); // janela de concorrência
+      const p = fila.splice(k, 1)[0];
+      if (p.fase === "ler") {
+        if (saldo - comprometido >= valor) { lido.set(p.i, comprometido); fila.push({ i: p.i, fase: "gravar" }); }
+      } else {
+        comprometido = lido.get(p.i) + valor; // grava a partir do que leu: perde a gravação alheia
+        aprovado += valor;
+      }
+    }
+    const atomico = Math.min(n, Math.floor(saldo / valor)) * valor;
+    $("gdIng").textContent = reais(aprovado * 100);
+    $("gdAto").textContent = reais(atomico * 100);
+    $("gdExc").textContent = reais(Math.max(0, aprovado - saldo) * 100);
+  }
+  for (const id of ["gdSaldo", "gdValor", "gdN"]) $(id).addEventListener("input", rotular);
+  $("gdRodar").addEventListener("click", gastoDuplo);
+  rotular();
+
+  // ---------- frescor
+  let modo = "REVISAO", semSaldo = false;
+  function frescor() {
+    const idade = Number($("frIdade").value), lat = Number($("frLat").value);
+    $("frIdadeV").textContent = idade + " min";
+    $("frLatV").textContent = lat + " ms";
+    const l = [];
+    let usado = semSaldo ? null : idade;
+    if (semSaldo || idade > 2) {
+      l.push(semSaldo ? "não há saldo guardado: pede leitura ao conector" : `saldo de ${idade} min é velho (mais de 2 min): pede leitura ao conector`);
+      if (lat <= 300) { l.push(`conector respondeu em ${lat} ms, dentro do orçamento de 300 ms: usa o saldo novo`); usado = 0; }
+      else l.push(`conector não respondeu em 300 ms: desiste da leitura (o pedido esperou 300 ms, não ${lat})`);
+    } else l.push(`saldo de ${idade} min é recente: usa o guardado, sem chamar ninguém`);
+    if (usado === null) {
+      const saida = { FECHADA: "NEGADA (SEM_DADO)", ABERTA: "APROVADA sem reserva (SEM_DADO, risco aceito)", REVISAO: "EM_REVISAO (SEM_DADO)" }[modo];
+      l.push(`sem dado confiável, modo de falha ${modo}: ${saida}`);
+    } else if (usado > 15) {
+      l.push(`regra de frescor: saldo de ${usado} min passa dos 15 min: EM_REVISAO (DADO_VELHO)`);
+    } else {
+      l.push(`regras passaram; reserva atômica decide: APROVADA (ou NEGADA por saldo)${usado > 0 ? `, com o motivo registrando saldo de ${usado} min` : ""}`);
+    }
+    $("frLog").textContent = l.map((x, i) => `${i + 1}. ${x}`).join("\n");
+  }
+  for (const id of ["frIdade", "frLat"]) $(id).addEventListener("input", frescor);
+  $("frSem").addEventListener("click", () => { semSaldo = !semSaldo; $("frSem").setAttribute("aria-pressed", String(semSaldo)); frescor(); });
+  for (const b of document.querySelectorAll("#frModo button")) {
+    b.addEventListener("click", () => {
+      modo = b.dataset.m;
+      for (const o of document.querySelectorAll("#frModo button")) o.setAttribute("aria-pressed", String(o === b));
+      frescor();
+    });
+  }
+  frescor();
+})();
+</script>
+</body>
+</html>

@@ -2,7 +2,7 @@
 
 Sete aplicações pequenas, mas completas, que juntas formam o caminho de um pagamento: ler o saldo no banco, decidir o risco, criar o pagamento, movimentar o dinheiro, registrar no razão, receber o aviso do banco e conferir o extrato no fim do dia. Os bancos são fictícios e rodam num simulador que falha de propósito.
 
-Continua o [caderno de arquitetura de aplicação](https://github.com/flaviolovatti/arquitetura-de-aplicacao). Lá cada técnica aparece isolada. Aqui elas aparecem juntas e sob falha real. O código é comentado em português e cada exemplo tem:
+Continua o [caderno de arquitetura de aplicação](https://flaviolovatti.github.io/arquitetura-de-aplicacao/), um dos cadernos da [Trilha dos cadernos](https://flaviolovatti.github.io/). Lá cada técnica aparece isolada. Aqui elas aparecem juntas e sob falha real. O código é comentado em português e cada exemplo tem:
 
 - o **código antes**: o problema acontecendo;
 - o **código depois**: a técnica aplicada, com o porquê de cada decisão nos comentários;

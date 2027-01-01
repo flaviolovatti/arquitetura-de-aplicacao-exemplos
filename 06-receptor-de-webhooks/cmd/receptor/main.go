@@ -1,9 +1,10 @@
 // Serviço receptor de webhooks.
 //
-//	go run ./06-receptor-de-webhooks/cmd/receptor -porta 8086
+//	go run ./06-receptor-de-webhooks/cmd/receptor -porta 8086 -api http://localhost:8084
 //	go run ./00-bancos-simulados/cmd/bancos -webhook http://localhost:8086/webhooks
 //
 // Depois de alguns pagamentos no simulador: curl localhost:8086/admin/estados e /metrics.
+// Com -api vazio o receptor só registra os eventos, sem avisar ninguém.
 package main
 
 import (
@@ -21,15 +22,19 @@ import (
 
 func main() {
 	porta := flag.Int("porta", 8086, "porta HTTP")
+	api := flag.String("api", "http://localhost:8084", "API de pagamentos (exemplo 03) a avisar; vazio = só registrar")
 	segredos := flag.String("segredos", "segredo-de-exemplo", "segredos HMAC aceitos, separados por vírgula (rotação)")
 	flag.Parse()
 
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	// O efeito de cada mudança de status. Aqui só registra; o próximo passo natural é chamar a
-	// API de pagamentos (exemplo 03) para mover o pagamento e encerrar a reserva na Risk Engine.
-	destino := func(_ context.Context, ev receptor.Evento) error {
-		log.Info("status aplicado", "pagamento", ev.PagamentoID, "status", ev.Status, "versao", ev.Versao)
-		return nil
+	// O efeito de cada mudança de status: avisar a API de pagamentos, que move o pagamento e
+	// encerra a reserva na Risk Engine (exemplo 02). Sem API, só registra.
+	destino := receptor.DestinoAPI(*api, nil)
+	if *api == "" {
+		destino = func(_ context.Context, ev receptor.Evento) error {
+			log.Info("status aplicado", "pagamento", ev.PagamentoID, "status", ev.Status, "versao", ev.Versao)
+			return nil
+		}
 	}
 	proc := receptor.NovoProcessador(1000, 8, 5, receptor.NovosEstados(), destino, log)
 	rc := &receptor.Receptor{Segredos: strings.Split(*segredos, ","), Janela: 5 * time.Minute, Inbox: receptor.NovaInbox(),

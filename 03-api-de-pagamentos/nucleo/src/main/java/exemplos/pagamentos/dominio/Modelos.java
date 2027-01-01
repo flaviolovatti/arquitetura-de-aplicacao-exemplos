@@ -17,6 +17,12 @@ public final class Modelos {
      */
     public record Evento(String id, String tipo, String pagamentoId, Map<String, Object> dados, Instant ocorridoEm) {}
 
+    /**
+     * O resultado que o banco informou, do jeito que chega do receptor de webhooks (exemplo 06):
+     * a referência (EndToEndId) liga o aviso ao pagamento, e o status diz como ele terminou.
+     */
+    public record ResultadoDoBanco(String referencia, String status, String motivo) {}
+
     /** Resposta que volta para o cliente e fica guardada junto da chave de idempotência. */
     public record Resposta(int status, String pagamentoId, String estado, String detalhe) {}
 

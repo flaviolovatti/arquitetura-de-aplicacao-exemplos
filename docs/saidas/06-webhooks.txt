@@ -1,15 +1,15 @@
 
 1. Tempestade: 200 pagamentos, 30% de duplicatas, 40% fora de ordem, 10 eventos forjados e 5 replays
    553 requisições HTTP no total
-   ingênuo: 551 eventos processados (551 efeitos disparados), 96 pagamentos com status final errado, 5 alterados por forjados/replays
-   robusto: 400 aceitos, 123 duplicatas descartadas, 88 obsoletos ignorados, 30 recusados por assinatura/replay
-            310 efeitos disparados, 1 pagamentos com status errado, 2 na DLQ: "API de pagamentos: pagamento travado por lock antigo"
+   ingênuo: 551 eventos processados (551 efeitos disparados), 93 pagamentos com status final errado, 6 alterados por forjados/replays
+   robusto: 400 aceitos, 123 duplicatas descartadas, 84 obsoletos ignorados, 30 recusados por assinatura/replay
+            314 efeitos disparados, 1 pagamentos com status errado, 2 na DLQ: "API de pagamentos: pagamento travado por lock antigo"
    depois da correção, reprocessando a DLQ: 2 reenfileirado(s) -> 0 pagamentos com status errado
 
 2. Backpressure: 300 eventos de uma vez, fila de 50, 8 trabalhadores e efeito lento (10 ms)
    rodada 1: 300 enviados, 234 recusados com 503 (o banco reenvia depois)
-   rodada 2: 234 enviados, 166 recusados com 503 (o banco reenvia depois)
-   rodada 3: 166 enviados, 105 recusados com 503 (o banco reenvia depois)
-   rodada 4: 105 enviados, 46 recusados com 503 (o banco reenvia depois)
-   rodada 5: 46 enviados, 0 recusados com 503 (o banco reenvia depois)
+   rodada 2: 234 enviados, 168 recusados com 503 (o banco reenvia depois)
+   rodada 3: 168 enviados, 100 recusados com 503 (o banco reenvia depois)
+   rodada 4: 100 enviados, 41 recusados com 503 (o banco reenvia depois)
+   rodada 5: 41 enviados, 0 recusados com 503 (o banco reenvia depois)
    no fim: 150 de 150 pagamentos liquidados, nenhum evento perdido, memória limitada à fila

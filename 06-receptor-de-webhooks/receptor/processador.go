@@ -120,11 +120,13 @@ func (p *Processador) processar(ev Evento) {
 		return
 	}
 	var ultimoErro error
+	tentativas := 0
 	for tentativa := 1; tentativa <= p.tentativas; tentativa++ {
+		tentativas = tentativa
 		ctx, cancelar := context.WithTimeout(context.Background(), 2*time.Second)
 		ultimoErro = p.destino(ctx, ev)
 		cancelar()
-		if ultimoErro == nil {
+		if ultimoErro == nil || errors.Is(ultimoErro, ErrDefinitivo) {
 			break
 		}
 		time.Sleep(time.Duration(tentativa*tentativa) * 10 * time.Millisecond)
@@ -134,7 +136,7 @@ func (p *Processador) processar(ev Evento) {
 		// O estado NÃO é aplicado, porque o efeito não aconteceu.
 		p.Contadores.Falhas.Add(1)
 		p.mu.Lock()
-		p.mortas = append(p.mortas, MensagemMorta{Evento: ev, Erro: ultimoErro.Error(), Tentativas: p.tentativas, Em: time.Now()})
+		p.mortas = append(p.mortas, MensagemMorta{Evento: ev, Erro: ultimoErro.Error(), Tentativas: tentativas, Em: time.Now()})
 		p.mu.Unlock()
 		return
 	}

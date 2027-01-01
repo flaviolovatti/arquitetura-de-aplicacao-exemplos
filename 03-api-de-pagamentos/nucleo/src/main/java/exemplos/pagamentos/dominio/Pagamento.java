@@ -9,10 +9,15 @@ import java.util.Set;
  *
  * <pre>
  *   CRIADO ──risco aprova──▶ APROVADO ──conector aceita──▶ ENVIADO ──webhook──▶ LIQUIDADO
- *      │                        │                            └──webhook──▶ REJEITADO
+ *      │                        │  │                         └──webhook──▶ REJEITADO
+ *      │                        │  └──webhook──▶ LIQUIDADO ou REJEITADO
  *      ├──risco nega──▶ NEGADO   └──conector recusa──▶ REJEITADO
  *      └──risco pede análise──▶ EM_REVISAO
  * </pre>
+ *
+ * <p>O webhook pode levar de APROVADO direto para o fim: num banco assíncrono, o aviso de
+ * liquidação pode chegar antes de a API registrar que o conector aceitou o pedido. Recusar
+ * esse aviso deixaria o pagamento preso num estado que o banco já superou.
  *
  * <p>As transições ficam aqui dentro, e não espalhadas em services: quem tem o pagamento só
  * consegue movê-lo pelos caminhos permitidos. A {@code versao} é o controle de concorrência
@@ -75,7 +80,7 @@ public final class Pagamento {
 
     public void marcarEnviado() { mover(Set.of(Status.APROVADO), Status.ENVIADO, null); }
 
-    public void liquidar() { mover(Set.of(Status.ENVIADO), Status.LIQUIDADO, null); }
+    public void liquidar() { mover(Set.of(Status.APROVADO, Status.ENVIADO), Status.LIQUIDADO, null); }
 
     public void rejeitar(String motivo) { mover(Set.of(Status.APROVADO, Status.ENVIADO), Status.REJEITADO, motivo); }
 

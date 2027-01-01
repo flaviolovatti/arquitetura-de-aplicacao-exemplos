@@ -231,6 +231,99 @@ public final class RelayDoOutbox {
   </section>
 
   <section>
+    <h2>Quando o banco responde</h2>
+    <p>Aprovar o pagamento reserva o valor na Risk Engine: o saldo disponível da Ana cai na hora, antes de o dinheiro sair. A reserva só fecha quando o banco diz como o pagamento terminou, e esse aviso chega pelo receptor de webhooks (<a href="06-receptor-de-webhooks.html">exemplo 06</a>) em <code>POST /v1/pagamentos/resultados</code>. Sem ele, o pagamento fica em <code>APROVADO</code> para sempre e cada reserva aberta continua descontando o valor do saldo.</p>
+    <p>O caso de uso <code>RegistrarResultadoDoBanco</code> faz duas coisas, nesta ordem:</p>
+    <ol>
+      <li>Move o pagamento (encontrado pela <code>referencia</code>, o EndToEndId) para <code>LIQUIDADO</code> ou <code>REJEITADO</code> e grava o evento na outbox, na mesma transação, com controle otimista. Um conflito de versão relê e tenta de novo, até três vezes.</li>
+      <li>Depois do commit, pede à Risk Engine para encerrar a reserva. Se ela estiver fora do ar, o status já está gravado e a resposta é 503 com <code>Retry-After</code>. O receptor repete, o caso de uso vê que o status já estava aplicado, não grava nada e só tenta encerrar de novo.</li>
+    </ol>
+    <p>Repetir o mesmo aviso é seguro: o status não muda, a outbox não ganha um segundo evento e encerrar uma reserva já encerrada não faz nada (a Risk Engine responde 404, que o cliente HTTP trata como feito). Um aviso que contradiz o anterior, como LIQUIDADO depois de REJEITADO, é recusado com 409: isso não se resolve repetindo, alguém precisa olhar.</p>
+    <div class="nota">O pagamento vai direto de <code>APROVADO</code> para <code>LIQUIDADO</code>: ninguém marca <code>ENVIADO</code> neste exemplo, porque quem fala com o banco é a saga (<a href="04-saga-de-transferencia.html">exemplo 04</a>), e a regra de transição aceita os dois caminhos.</div>
+    <div class="bloco"><span class="rotulo">aplicacao/RegistrarResultadoDoBanco.java</span><pre class="codigo" data-regiao="03-api-de-pagamentos/nucleo/src/main/java/exemplos/pagamentos/aplicacao/RegistrarResultadoDoBanco.java#registrar-resultado">public Resultado executar(ResultadoDoBanco aviso) {
+    if (aviso.referencia() == null || aviso.referencia().isBlank()) {
+        return new Resultado.Invalido("referencia é obrigatória");
+    }
+    Status alvo = switch (aviso.status() == null ? "" : aviso.status()) {
+        case "LIQUIDADO" -&gt; Status.LIQUIDADO;
+        case "REJEITADO" -&gt; Status.REJEITADO;
+        // EM_PROCESSAMENTO e outros avisos intermediários não mudam o pagamento.
+        default -&gt; null;
+    };
+    if (alvo == null) {
+        return new Resultado.Invalido("só LIQUIDADO e REJEITADO mudam o pagamento; recebido: " + aviso.status());
+    }
+    for (int tentativa = 1; ; tentativa++) {
+        Optional&lt;Pagamento&gt; lido = repositorio.porReferencia(aviso.referencia());
+        if (lido.isEmpty()) {
+            return new Resultado.NaoEncontrado(aviso.referencia());
+        }
+        Pagamento p = lido.get();
+        boolean jaEstava = p.status() == alvo;
+        if (!jaEstava) {
+            try {
+                if (alvo == Status.LIQUIDADO) p.liquidar(); else p.rejeitar(aviso.motivo());
+            } catch (TransicaoInvalida e) {
+                return new Resultado.Conflito(p.id(), e.getMessage());
+            }
+            try {
+                transacao.executar(() -&gt; {
+                    repositorio.atualizar(p);                  // confere a versão lida
+                    outbox.guardar(evento(p));                 // mesma transação da mudança
+                    return null;
+                });
+            } catch (ConflitoDeVersao e) {
+                if (tentativa == TENTATIVAS_POR_CONFLITO) throw e;
+                continue;                                      // outra operação gravou antes: relê
+            }
+        }
+        // Fora da transação, e também quando o aviso é repetido: é assim que uma queda entre o
+        // commit e esta chamada se resolve sozinha na próxima entrega.
+        if (p.idReservaNoRisco() != null) {
+            try {
+                reservas.encerrar(p.idReservaNoRisco());
+            } catch (RuntimeException e) {
+                return new Resultado.ReservaPendente(p.id(), p.status().name(), e.getMessage());
+            }
+        }
+        return jaEstava ? new Resultado.JaAplicado(p.id(), p.status().name())
+                        : new Resultado.Aplicado(p.id(), p.status().name());
+    }
+}</pre></div>
+    <div class="bloco"><span class="rotulo">PagamentosDemo.java: cenário 7</span><pre class="codigo" data-regiao="03-api-de-pagamentos/nucleo/src/main/java/exemplos/pagamentos/PagamentosDemo.java#demo-resultado">static void resultadoDoBanco() {
+    titulo("7. O banco avisa como o pagamento terminou (webhook, exemplo 06)");
+    var db = new EmMemoria(RELOGIO);
+    var risco = new EmMemoria.RiscoFalso(1_000_000);
+    var criar = caso(db, risco);
+    var registrar = new RegistrarResultadoDoBanco(db.repositorio, db.outboxPorta, db, risco, RELOGIO);
+    Pagamento p = db.repositorio.porId(criar.executar("chave-liquida", PEDIDO).pagamentoId()).orElseThrow();
+    System.out.printf("  sem o aviso: o pagamento fica %s e a reserva fica aberta (%d), descontando o valor do saldo%n",
+            p.status(), risco.abertas());
+
+    var liquidou = new ResultadoDoBanco(p.referencia(), "LIQUIDADO", null);
+    System.out.printf("  LIQUIDADO: %s; reservas abertas: %d%n", registrar.executar(liquidou), risco.abertas());
+    var repetido = registrar.executar(liquidou);
+    registrar.executar(liquidou);
+    System.out.printf("  o mesmo aviso mais 2 vezes: %s; eventos PagamentoLiquidado na outbox: %d%n",
+            repetido, contar(db, "PagamentoLiquidado"));
+
+    Pagamento q = db.repositorio.porId(criar.executar("chave-rejeita", PEDIDO).pagamentoId()).orElseThrow();
+    var rejeitou = new ResultadoDoBanco(q.referencia(), "REJEITADO", "conta de destino encerrada");
+    System.out.printf("  REJEITADO de outro pagamento: %s; a reserva foi liberada (abertas: %d)%n", registrar.executar(rejeitou), risco.abertas());
+    System.out.printf("  LIQUIDADO depois do REJEITADO: %s%n", registrar.executar(new ResultadoDoBanco(q.referencia(), "LIQUIDADO", null)));
+
+    Pagamento s = db.repositorio.porId(criar.executar("chave-risco-fora", PEDIDO).pagamentoId()).orElseThrow();
+    var aviso = new ResultadoDoBanco(s.referencia(), "LIQUIDADO", null);
+    risco.falharAoEncerrar = true;
+    System.out.printf("  Risk Engine fora do ar: %s -&gt; HTTP 503, o receptor repete%n", registrar.executar(aviso).getClass().getSimpleName());
+    System.out.printf("    o status já ficou gravado: %s; reservas abertas: %d%n",
+            db.repositorio.porId(s.id()).orElseThrow().status(), risco.abertas());
+    risco.falharAoEncerrar = false;
+    System.out.printf("  a repetição: %s; reservas abertas: %d%n", registrar.executar(aviso).getClass().getSimpleName(), risco.abertas());
+}</pre></div>
+  </section>
+
+  <section>
     <h2>Simulador</h2>
     <div class="sim">
       <div class="controles">
@@ -259,7 +352,7 @@ public final class RelayDoOutbox {
   <section>
     <h2>O app-spring: só adaptadores</h2>
     <p>O núcleo não importa nada do Spring. O módulo <code>app-spring</code> implementa as portas com <code>JdbcClient</code>, <code>TransactionTemplate</code>, <code>RestClient</code> e <code>KafkaTemplate</code>, expõe o controller e agenda o relay. O teste do Spring Modulith confere que os pacotes <code>api</code>, <code>persistencia</code>, <code>integracao</code> e <code>configuracao</code> não têm ciclos.</p>
-    <div class="nota">Este módulo foi escrito num ambiente sem acesso ao Maven Central e não foi compilado antes da entrega. O CI compila com <code>./mvnw -Pframeworks verify</code>; se algo da API do Spring Boot 4 tiver mudado, é lá que aparece.</div>
+    <div class="nota">O CI compila e testa este módulo com <code>./mvnw -Pframeworks verify</code>: o teste sobe o contexto com H2, cria um pagamento, registra o resultado do banco pelo controller e confere a tabela e a outbox. Outro teste usa <code>MockRestServiceServer</code> para conferir que o cliente da Risk Engine trata 404 ao encerrar como feito e 503 como erro.</div>
     <div class="codigo-par">
       <div class="bloco"><span class="rotulo">app-spring: Jdbc.java</span><pre class="codigo" data-regiao="03-api-de-pagamentos/app-spring/src/main/java/exemplos/pagamentos/spring/persistencia/Jdbc.java#idempotencia-jdbc">public record Idempotencia(JdbcClient jdbc, Clock relogio, Duration prazoDeAndamento) implements ArmazemDeIdempotencia {
     @Override
@@ -314,7 +407,7 @@ public void atualizar(Pagamento p) {
  * idempotência e o cliente recebe 500 e pode repetir. Não aprovamos "por via das dúvidas":
  * a decisão de falhar aberto ou fechado é da Risk Engine, não de quem a chama.
  */
-public record ClienteDeRiscoHttp(RestClient http) implements ClienteDeRisco {
+public record ClienteDeRiscoHttp(RestClient http) implements ClienteDeRisco, EncerradorDeReserva {
     record Motivo(String codigo, String descricao) {}
     record RespostaRisco(String id_transacao, String decisao, String id_reserva, List&lt;Motivo&gt; motivos) {}
 
@@ -330,6 +423,17 @@ public record ClienteDeRiscoHttp(RestClient http) implements ClienteDeRisco {
             case "NEGADA" -&gt; new DecisaoDeRisco.Negada(motivo);
             default -&gt; new DecisaoDeRisco.EmRevisao(motivo);
         };
+    }
+
+    /**
+     * {@code POST /v1/reservas/{id}/encerrar}. O 404 da Risk Engine quer dizer "essa reserva não
+     * existe mais": numa repetição, é o sinal de que o encerramento anterior deu certo, e não um erro.
+     */
+    @Override
+    public void encerrar(String idReserva) {
+        http.post().uri("/v1/reservas/{id}/encerrar", idReserva).retrieve()
+                .onStatus(s -&gt; s.value() == 404, (pedido, resposta) -&gt; { })
+                .toBodilessEntity();
     }
 }</pre></div>
       <div class="bloco"><span class="rotulo">app-spring: Integracoes.java</span><pre class="codigo" data-regiao="03-api-de-pagamentos/app-spring/src/main/java/exemplos/pagamentos/spring/integracao/Integracoes.java#publicador-kafka">/**
@@ -352,6 +456,29 @@ public record PublicadorKafka(KafkaTemplate&lt;String, String&gt; kafka, String 
     }
 }</pre></div>
     </div>
+    <div class="bloco"><span class="rotulo">app-spring: PagamentoController.java</span><pre class="codigo" data-regiao="03-api-de-pagamentos/app-spring/src/main/java/exemplos/pagamentos/spring/api/PagamentoController.java#endpoint-resultado">/**
+ * O banco avisou como o pagamento terminou. Quem chama é o receptor de webhooks, que repete
+ * enquanto não recebe 2xx e manda para a DLQ o que esgotar as tentativas. Por isso cada
+ * resposta diz se vale repetir: 503 sim (a reserva ficou pendente), 409 não (alguém precisa olhar).
+ *
+ * &lt;pre&gt;
+ * curl -X POST localhost:8084/v1/pagamentos/resultados -H 'Content-Type: application/json' \
+ *      -d '{"referencia":"E2E97770EA47A5C66D0","status":"LIQUIDADO"}'
+ * &lt;/pre&gt;
+ */
+@PostMapping("/resultados")
+public ResponseEntity&lt;?&gt; registrarResultado(@RequestBody ResultadoJson corpo) {
+    return switch (registrarResultado.executar(new ResultadoDoBanco(corpo.referencia(), corpo.status(), corpo.motivo()))) {
+        case Resultado.Aplicado a -&gt; ResponseEntity.ok(Map.of("pagamento_id", a.pagamentoId(), "status", a.status(), "efeito", "aplicado"));
+        case Resultado.JaAplicado j -&gt; ResponseEntity.ok(Map.of("pagamento_id", j.pagamentoId(), "status", j.status(), "efeito", "ja-aplicado"));
+        case Resultado.NaoEncontrado n -&gt; problema(HttpStatus.NOT_FOUND, "referencia-desconhecida", "nenhum pagamento com a referência " + n.referencia());
+        case Resultado.Conflito c -&gt; problema(HttpStatus.CONFLICT, "resultado-conflitante", c.detalhe());
+        case Resultado.Invalido i -&gt; problema(HttpStatus.BAD_REQUEST, "resultado-invalido", i.detalhe());
+        case Resultado.ReservaPendente r -&gt; ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).header("Retry-After", "5")
+                .body(problema(HttpStatus.SERVICE_UNAVAILABLE, "reserva-pendente",
+                        "status " + r.status() + " gravado; a Risk Engine não confirmou o encerramento da reserva").getBody());
+    };
+}</pre></div>
   </section>
 
   <section>
@@ -376,7 +503,17 @@ public record PublicadorKafka(KafkaTemplate&lt;String, String&gt; kafka, String 
 
 6. Falha no meio da transação (depois do INSERT, antes do commit)
   depois da falha: 0 pagamento, 0 evento (rollback desfez o INSERT)
-  o cliente repete com a mesma chave: HTTP 201, 1 pagamento, 1 evento</pre>
+  o cliente repete com a mesma chave: HTTP 201, 1 pagamento, 1 evento
+
+7. O banco avisa como o pagamento terminou (webhook, exemplo 06)
+  sem o aviso: o pagamento fica APROVADO e a reserva fica aberta (1), descontando o valor do saldo
+  LIQUIDADO: Aplicado[pagamentoId=pg-97770ea47a5c66d0, status=LIQUIDADO]; reservas abertas: 0
+  o mesmo aviso mais 2 vezes: JaAplicado[pagamentoId=pg-97770ea47a5c66d0, status=LIQUIDADO]; eventos PagamentoLiquidado na outbox: 1
+  REJEITADO de outro pagamento: Aplicado[pagamentoId=pg-cc71f63882dc62d1, status=REJEITADO]; a reserva foi liberada (abertas: 0)
+  LIQUIDADO depois do REJEITADO: Conflito[pagamentoId=pg-cc71f63882dc62d1, detalhe=pagamento pg-cc71f63882dc62d1 não pode ir de REJEITADO para LIQUIDADO]
+  Risk Engine fora do ar: ReservaPendente -&gt; HTTP 503, o receptor repete
+    o status já ficou gravado: LIQUIDADO; reservas abertas: 1
+  a repetição: JaAplicado; reservas abertas: 0</pre>
   </section>
 
   <section>
@@ -399,7 +536,7 @@ public record PublicadorKafka(KafkaTemplate&lt;String, String&gt; kafka, String 
 
   <section>
     <h2>Exercícios para evoluir</h2>
-    <div class="exercicio"><span class="nivel">básico</span><p>Escreva o caso de uso <code>RegistrarResultadoDoBanco</code>: recebe LIQUIDADO ou REJEITADO (vindo do receptor de webhooks, exemplo 06), move o pagamento com controle otimista, grava o evento na outbox e pede à Risk Engine para encerrar a reserva.</p></div>
+    <div class="exercicio"><span class="nivel">básico</span><p>Hoje, se a Risk Engine ficar fora do ar por mais tempo que as tentativas do receptor, a reserva fica aberta e o aviso vai para a DLQ do receptor. Grave um pedido de encerramento na outbox, junto com a mudança de status, e deixe um relay encerrar as reservas pendentes.</p></div>
     <div class="exercicio"><span class="nivel">médio</span><p>Faça dois relays rodarem juntos sem publicar o mesmo evento duas vezes, com <code>SELECT ... FOR UPDATE SKIP LOCKED</code> no Postgres.</p></div>
     <div class="exercicio"><span class="nivel">médio</span><p>Troque o <code>schema.sql</code> por migrações Flyway e adicione um teste com Testcontainers (Postgres e Redpanda).</p></div>
     <div class="exercicio"><span class="nivel">avançado</span><p>Publique o contrato com OpenAPI (springdoc) e gere um teste de contrato consumidor com Pact para a saga.</p></div>

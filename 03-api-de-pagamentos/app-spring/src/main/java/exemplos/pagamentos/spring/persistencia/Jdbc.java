@@ -77,6 +77,11 @@ public final class Jdbc {
         }
 
         @Override
+        public Optional<Pagamento> porReferencia(String referencia) {
+            return jdbc.sql("SELECT * FROM pagamento WHERE referencia = :ref").param("ref", referencia).query(Pagamentos::ler).optional();
+        }
+
+        @Override
         public List<Pagamento> todos() {
             return jdbc.sql("SELECT * FROM pagamento ORDER BY criado_em").query(Pagamentos::ler).list();
         }

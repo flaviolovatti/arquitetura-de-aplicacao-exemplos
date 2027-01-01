@@ -3,10 +3,12 @@ package exemplos.pagamentos.spring.configuracao;
 import exemplos.pagamentos.aplicacao.CriarPagamento;
 import exemplos.pagamentos.aplicacao.Portas.ArmazemDeIdempotencia;
 import exemplos.pagamentos.aplicacao.Portas.ClienteDeRisco;
+import exemplos.pagamentos.aplicacao.Portas.EncerradorDeReserva;
 import exemplos.pagamentos.aplicacao.Portas.Outbox;
 import exemplos.pagamentos.aplicacao.Portas.Publicador;
 import exemplos.pagamentos.aplicacao.Portas.RepositorioDePagamentos;
 import exemplos.pagamentos.aplicacao.Portas.UnidadeDeTrabalho;
+import exemplos.pagamentos.aplicacao.RegistrarResultadoDoBanco;
 import exemplos.pagamentos.aplicacao.RelayDoOutbox;
 import exemplos.pagamentos.spring.integracao.Integracoes;
 import exemplos.pagamentos.spring.persistencia.Jdbc;
@@ -59,6 +61,16 @@ public class Composicao {
     @Bean
     ClienteDeRisco clienteDeRisco(@Value("${exemplos.risk-engine.url}") String url,
                                   @Value("${exemplos.risk-engine.timeout}") Duration timeout) {
+        return riskEngine(url, timeout);
+    }
+
+    @Bean
+    EncerradorDeReserva encerradorDeReserva(@Value("${exemplos.risk-engine.url}") String url,
+                                            @Value("${exemplos.risk-engine.timeout}") Duration timeout) {
+        return riskEngine(url, timeout);
+    }
+
+    private static Integracoes.ClienteDeRiscoHttp riskEngine(String url, Duration timeout) {
         var fabrica = new SimpleClientHttpRequestFactory();
         fabrica.setConnectTimeout(timeout);
         fabrica.setReadTimeout(timeout);
@@ -81,6 +93,12 @@ public class Composicao {
     CriarPagamento criarPagamento(ArmazemDeIdempotencia i, RepositorioDePagamentos r, Outbox o, UnidadeDeTrabalho t,
                                   ClienteDeRisco c, Clock relogio) {
         return new CriarPagamento(i, r, o, t, c, relogio);
+    }
+
+    @Bean
+    RegistrarResultadoDoBanco registrarResultadoDoBanco(RepositorioDePagamentos r, Outbox o, UnidadeDeTrabalho t,
+                                                        EncerradorDeReserva e, Clock relogio) {
+        return new RegistrarResultadoDoBanco(r, o, t, e, relogio);
     }
 
     @Bean

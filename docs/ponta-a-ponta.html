@@ -85,9 +85,10 @@ sequenceDiagram
   Saga->>Led: lançar (dupla entrada, idempotente)
   Banco-)WH: webhook LIQUIDADO (assinado, pode duplicar e desordenar)
   WH->>WH: HMAC, inbox, versão
-  WH->>Pag: status LIQUIDADO
-  Pag->>Risk: encerrar reserva
-  Note over WH,Pag: os passos 17 e 18 ligam serviços que já existem: fica como exercício (página 06)
+  WH->>Pag: POST /v1/pagamentos/resultados LIQUIDADO
+  Pag->>Pag: APROVADO → LIQUIDADO + outbox (uma transação)
+  Pag->>Risk: encerrar reserva (depois do commit; 503 se falhar, o receptor repete)
+  Note over WH,Risk: repetir o aviso é seguro: o status já aplicado não grava nada, e encerrar de novo não faz nada
   Note over Banco,Led: no fim do dia, a reconciliação (07) cruza o extrato camt.053 com o ledger
       </pre>
     </figure>
@@ -132,7 +133,7 @@ flowchart LR
     <h2>Rodando tudo junto</h2>
     <p>As demos de cada exemplo rodam sozinhas, sem rede. Para ver os serviços conversando de verdade, em terminais separados:</p>
     <pre class="saida">go run ./00-bancos-simulados/cmd/bancos -porta 8081 -webhook http://localhost:8086/webhooks
-go run ./06-receptor-de-webhooks/cmd/receptor -porta 8086
+go run ./06-receptor-de-webhooks/cmd/receptor -porta 8086 -api ""   # com a API de pagamentos no ar: -api http://localhost:8084
 ./mvnw -q -pl 02-risk-engine compile exec:java -Dexec.mainClass=exemplos.risco.RiskEngineApp -Dexec.args="8083 http://localhost:8082"
 go run ./01-conector-bancario/cmd/conector -porta 8082 -bancos http://localhost:8081 -risk http://localhost:8083
 

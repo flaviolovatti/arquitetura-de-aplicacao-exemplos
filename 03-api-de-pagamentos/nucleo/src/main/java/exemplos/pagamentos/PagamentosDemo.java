@@ -4,10 +4,13 @@ import exemplos.pagamentos.adaptadores.EmMemoria;
 import exemplos.pagamentos.aplicacao.CriarPagamento;
 import exemplos.pagamentos.aplicacao.CriarPagamentoIngenuo;
 import exemplos.pagamentos.aplicacao.Portas.Outbox;
+import exemplos.pagamentos.aplicacao.RegistrarResultadoDoBanco;
 import exemplos.pagamentos.aplicacao.RelayDoOutbox;
 import exemplos.pagamentos.dominio.Modelos.Evento;
 import exemplos.pagamentos.dominio.Modelos.PedidoDePagamento;
 import exemplos.pagamentos.dominio.Modelos.Resposta;
+import exemplos.pagamentos.dominio.Modelos.ResultadoDoBanco;
+import exemplos.pagamentos.dominio.Pagamento;
 
 import java.time.Clock;
 import java.util.ArrayList;
@@ -20,7 +23,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Demo da API de pagamentos: idempotência e outbox, antes e depois.
+ * Demo da API de pagamentos: idempotência e outbox, antes e depois, e o resultado que o banco avisa.
  *
  * <pre>./mvnw -q -pl 03-api-de-pagamentos/nucleo compile exec:java</pre>
  */
@@ -36,6 +39,7 @@ public final class PagamentosDemo {
         escritaDupla();
         brokerForaDoAr();
         quedaDentroDaTransacao();
+        resultadoDoBanco();
     }
 
     static void retryDoCliente() {
@@ -130,6 +134,44 @@ public final class PagamentosDemo {
         Resposta r = criar.executar("chave-tx", PEDIDO);
         System.out.printf("  o cliente repete com a mesma chave: HTTP %d, %d pagamento, %d evento%n",
                 r.status(), db.repositorio.todos().size(), db.eventosNaOutbox().size());
+    }
+
+    // <regiao demo-resultado>
+    static void resultadoDoBanco() {
+        titulo("7. O banco avisa como o pagamento terminou (webhook, exemplo 06)");
+        var db = new EmMemoria(RELOGIO);
+        var risco = new EmMemoria.RiscoFalso(1_000_000);
+        var criar = caso(db, risco);
+        var registrar = new RegistrarResultadoDoBanco(db.repositorio, db.outboxPorta, db, risco, RELOGIO);
+        Pagamento p = db.repositorio.porId(criar.executar("chave-liquida", PEDIDO).pagamentoId()).orElseThrow();
+        System.out.printf("  sem o aviso: o pagamento fica %s e a reserva fica aberta (%d), descontando o valor do saldo%n",
+                p.status(), risco.abertas());
+
+        var liquidou = new ResultadoDoBanco(p.referencia(), "LIQUIDADO", null);
+        System.out.printf("  LIQUIDADO: %s; reservas abertas: %d%n", registrar.executar(liquidou), risco.abertas());
+        var repetido = registrar.executar(liquidou);
+        registrar.executar(liquidou);
+        System.out.printf("  o mesmo aviso mais 2 vezes: %s; eventos PagamentoLiquidado na outbox: %d%n",
+                repetido, contar(db, "PagamentoLiquidado"));
+
+        Pagamento q = db.repositorio.porId(criar.executar("chave-rejeita", PEDIDO).pagamentoId()).orElseThrow();
+        var rejeitou = new ResultadoDoBanco(q.referencia(), "REJEITADO", "conta de destino encerrada");
+        System.out.printf("  REJEITADO de outro pagamento: %s; a reserva foi liberada (abertas: %d)%n", registrar.executar(rejeitou), risco.abertas());
+        System.out.printf("  LIQUIDADO depois do REJEITADO: %s%n", registrar.executar(new ResultadoDoBanco(q.referencia(), "LIQUIDADO", null)));
+
+        Pagamento s = db.repositorio.porId(criar.executar("chave-risco-fora", PEDIDO).pagamentoId()).orElseThrow();
+        var aviso = new ResultadoDoBanco(s.referencia(), "LIQUIDADO", null);
+        risco.falharAoEncerrar = true;
+        System.out.printf("  Risk Engine fora do ar: %s -> HTTP 503, o receptor repete%n", registrar.executar(aviso).getClass().getSimpleName());
+        System.out.printf("    o status já ficou gravado: %s; reservas abertas: %d%n",
+                db.repositorio.porId(s.id()).orElseThrow().status(), risco.abertas());
+        risco.falharAoEncerrar = false;
+        System.out.printf("  a repetição: %s; reservas abertas: %d%n", registrar.executar(aviso).getClass().getSimpleName(), risco.abertas());
+    }
+    // </regiao demo-resultado>
+
+    static long contar(EmMemoria db, String tipo) {
+        return db.eventosNaOutbox().stream().filter(e -> e.tipo().equals(tipo)).count();
     }
 
     static CriarPagamento caso(EmMemoria db, EmMemoria.RiscoFalso risco) {

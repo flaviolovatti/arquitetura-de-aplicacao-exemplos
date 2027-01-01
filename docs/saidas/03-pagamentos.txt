@@ -20,3 +20,13 @@
 6. Falha no meio da transação (depois do INSERT, antes do commit)
   depois da falha: 0 pagamento, 0 evento (rollback desfez o INSERT)
   o cliente repete com a mesma chave: HTTP 201, 1 pagamento, 1 evento
+
+7. O banco avisa como o pagamento terminou (webhook, exemplo 06)
+  sem o aviso: o pagamento fica APROVADO e a reserva fica aberta (1), descontando o valor do saldo
+  LIQUIDADO: Aplicado[pagamentoId=pg-97770ea47a5c66d0, status=LIQUIDADO]; reservas abertas: 0
+  o mesmo aviso mais 2 vezes: JaAplicado[pagamentoId=pg-97770ea47a5c66d0, status=LIQUIDADO]; eventos PagamentoLiquidado na outbox: 1
+  REJEITADO de outro pagamento: Aplicado[pagamentoId=pg-cc71f63882dc62d1, status=REJEITADO]; a reserva foi liberada (abertas: 0)
+  LIQUIDADO depois do REJEITADO: Conflito[pagamentoId=pg-cc71f63882dc62d1, detalhe=pagamento pg-cc71f63882dc62d1 não pode ir de REJEITADO para LIQUIDADO]
+  Risk Engine fora do ar: ReservaPendente -> HTTP 503, o receptor repete
+    o status já ficou gravado: LIQUIDADO; reservas abertas: 1
+  a repetição: JaAplicado; reservas abertas: 0

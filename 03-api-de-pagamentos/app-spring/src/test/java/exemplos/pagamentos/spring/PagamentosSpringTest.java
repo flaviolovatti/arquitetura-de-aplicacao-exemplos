@@ -1,5 +1,10 @@
 package exemplos.pagamentos.spring;
 
+import exemplos.pagamentos.aplicacao.Portas.EncerradorDeReserva;
+import exemplos.pagamentos.dominio.Pagamento;
+import exemplos.pagamentos.spring.api.PagamentoController;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import exemplos.pagamentos.aplicacao.CriarPagamento;
 import exemplos.pagamentos.aplicacao.Portas.ClienteDeRisco;
 import exemplos.pagamentos.aplicacao.Portas.Outbox;
@@ -31,12 +36,48 @@ class PagamentosSpringTest {
         ClienteDeRisco riscoQueAprova() {
             return (id, banco, conta, valor, destino) -> new DecisaoDeRisco.Aprovada("rsv-" + id);
         }
+
+        @Bean
+        @Primary
+        EncerradorQueAnota encerradorQueAnota() {
+            return new EncerradorQueAnota();
+        }
+    }
+
+    /** Anota as reservas encerradas, no lugar da Risk Engine de verdade. */
+    static class EncerradorQueAnota implements EncerradorDeReserva {
+        final List<String> encerradas = new CopyOnWriteArrayList<>();
+
+        @Override
+        public void encerrar(String idReserva) {
+            encerradas.add(idReserva);
+        }
     }
 
     @Autowired CriarPagamento criarPagamento;
     @Autowired RepositorioDePagamentos repositorio;
     @Autowired Outbox outbox;
     @Autowired RelayDoOutbox relay;
+    @Autowired PagamentoController controller;
+    @Autowired EncerradorQueAnota encerrador;
+
+    @Test
+    void resultadoDoBancoComJdbc() {
+        var criado = criarPagamento.executar("chave-spring-2", new PedidoDePagamento("aurora", "ana-001", 5_000, "loja"));
+        Pagamento p = repositorio.porId(criado.pagamentoId()).orElseThrow();
+        var aviso = new PagamentoController.ResultadoJson(p.referencia(), "LIQUIDADO", null);
+
+        assertEquals(200, controller.registrarResultado(aviso).getStatusCode().value());
+        assertEquals(200, controller.registrarResultado(aviso).getStatusCode().value()); // repetição
+        assertEquals(Pagamento.Status.LIQUIDADO, repositorio.porReferencia(p.referencia()).orElseThrow().status());
+        assertEquals(2, encerrador.encerradas.stream().filter(p.idReservaNoRisco()::equals).count());
+        assertEquals(1, outbox.pendentes(50).stream().filter(e -> e.tipo().equals("PagamentoLiquidado")).count());
+
+        var rejeitado = new PagamentoController.ResultadoJson(p.referencia(), "REJEITADO", "tarde demais");
+        assertEquals(409, controller.registrarResultado(rejeitado).getStatusCode().value());
+        assertEquals(404, controller.registrarResultado(new PagamentoController.ResultadoJson("E2E-NADA", "LIQUIDADO", null))
+                .getStatusCode().value());
+    }
 
     @Test
     void idempotenciaEOutboxComJdbc() {

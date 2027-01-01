@@ -311,11 +311,13 @@ func (p *Processador) processar(ev Evento) {
 		return
 	}
 	var ultimoErro error
+	tentativas := 0
 	for tentativa := 1; tentativa &lt;= p.tentativas; tentativa++ {
+		tentativas = tentativa
 		ctx, cancelar := context.WithTimeout(context.Background(), 2*time.Second)
 		ultimoErro = p.destino(ctx, ev)
 		cancelar()
-		if ultimoErro == nil {
+		if ultimoErro == nil || errors.Is(ultimoErro, ErrDefinitivo) {
 			break
 		}
 		time.Sleep(time.Duration(tentativa*tentativa) * 10 * time.Millisecond)
@@ -325,7 +327,7 @@ func (p *Processador) processar(ev Evento) {
 		// O estado NÃO é aplicado, porque o efeito não aconteceu.
 		p.Contadores.Falhas.Add(1)
 		p.mu.Lock()
-		p.mortas = append(p.mortas, MensagemMorta{Evento: ev, Erro: ultimoErro.Error(), Tentativas: p.tentativas, Em: time.Now()})
+		p.mortas = append(p.mortas, MensagemMorta{Evento: ev, Erro: ultimoErro.Error(), Tentativas: tentativas, Em: time.Now()})
 		p.mu.Unlock()
 		return
 	}
@@ -346,20 +348,67 @@ func (p *Processador) contar(r Resultado, err error) {
   </section>
 
   <section>
+    <h2>O efeito: avisar a API de pagamentos</h2>
+    <p>O <code>destino</code> do serviço (<code>cmd/receptor</code>) é <code>DestinoAPI</code>: para LIQUIDADO e REJEITADO, chama <code>POST /v1/pagamentos/resultados</code> na API de pagamentos (<a href="03-api-de-pagamentos.html">exemplo 03</a>), que move o pagamento e encerra a reserva na Risk Engine (<a href="02-risk-engine.html">exemplo 02</a>). É isso que devolve o valor reservado ao limite da Ana. Status intermediários param no receptor.</p>
+    <p>A resposta da API decide o caminho. Um 503 (a API gravou o status, mas não conseguiu encerrar a reserva) é uma falha comum: o processador tenta de novo e, se esgotar, manda para a DLQ, de onde sai com <code>Reprocessar</code> quando a Risk Engine voltar. Como a API é idempotente, repetir não duplica nada. Já 404 (referência desconhecida) e 409 (resultado que contradiz o anterior) são <code>ErrDefinitivo</code>: repetir não resolve, então o evento vai direto para a DLQ, sem gastar as outras tentativas.</p>
+    <div class="bloco"><span class="rotulo">receptor/api.go</span><pre class="codigo" data-regiao="06-receptor-de-webhooks/receptor/api.go#destino-api">// DestinoAPI avisa a API de pagamentos (exemplo 03) de que o banco terminou um pagamento.
+// A API move o pagamento para LIQUIDADO ou REJEITADO e encerra a reserva na Risk Engine
+// (exemplo 02), o que devolve o valor reservado ao limite do cliente.
+//
+// Só os status finais interessam à API; os intermediários param aqui, sem erro.
+// A resposta decide o que o processador faz:
+//
+//	2xx       feito (inclusive repetição: a API é idempotente)
+//	404, 409  ErrDefinitivo: vai direto para a DLQ, para alguém olhar
+//	outro     erro comum: o processador tenta de novo e, se esgotar, manda para a DLQ
+//	          (503 é a API dizendo que gravou o status mas não conseguiu encerrar a reserva)
+func DestinoAPI(baseURL string, cliente *http.Client) Destino {
+	if cliente == nil {
+		cliente = &amp;http.Client{Timeout: 2 * time.Second}
+	}
+	return func(ctx context.Context, ev Evento) error {
+		if ev.Status != "LIQUIDADO" &amp;&amp; ev.Status != "REJEITADO" {
+			return nil
+		}
+		corpo, _ := json.Marshal(map[string]string{"referencia": ev.Referencia, "status": ev.Status})
+		pedido, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/pagamentos/resultados", bytes.NewReader(corpo))
+		if err != nil {
+			return err
+		}
+		pedido.Header.Set("Content-Type", "application/json")
+		resposta, err := cliente.Do(pedido)
+		if err != nil {
+			return err
+		}
+		defer resposta.Body.Close()
+		detalhe, _ := io.ReadAll(io.LimitReader(resposta.Body, 512))
+		switch c := resposta.StatusCode; {
+		case c &gt;= 200 &amp;&amp; c &lt; 300:
+			return nil
+		case c == http.StatusNotFound || c == http.StatusConflict:
+			return fmt.Errorf("%w: API respondeu %d: %s", ErrDefinitivo, c, detalhe)
+		default:
+			return fmt.Errorf("API respondeu %d: %s", c, detalhe)
+		}
+	}
+}</pre></div>
+  </section>
+
+  <section>
     <h2>Saída da demo</h2>
     <pre class="saida" data-saida="06-webhooks">1. Tempestade: 200 pagamentos, 30% de duplicatas, 40% fora de ordem, 10 eventos forjados e 5 replays
    553 requisições HTTP no total
-   ingênuo: 551 eventos processados (551 efeitos disparados), 96 pagamentos com status final errado, 5 alterados por forjados/replays
-   robusto: 400 aceitos, 123 duplicatas descartadas, 88 obsoletos ignorados, 30 recusados por assinatura/replay
-            310 efeitos disparados, 1 pagamentos com status errado, 2 na DLQ: "API de pagamentos: pagamento travado por lock antigo"
+   ingênuo: 551 eventos processados (551 efeitos disparados), 93 pagamentos com status final errado, 6 alterados por forjados/replays
+   robusto: 400 aceitos, 123 duplicatas descartadas, 84 obsoletos ignorados, 30 recusados por assinatura/replay
+            314 efeitos disparados, 1 pagamentos com status errado, 2 na DLQ: "API de pagamentos: pagamento travado por lock antigo"
    depois da correção, reprocessando a DLQ: 2 reenfileirado(s) -&gt; 0 pagamentos com status errado
 
 2. Backpressure: 300 eventos de uma vez, fila de 50, 8 trabalhadores e efeito lento (10 ms)
    rodada 1: 300 enviados, 234 recusados com 503 (o banco reenvia depois)
-   rodada 2: 234 enviados, 166 recusados com 503 (o banco reenvia depois)
-   rodada 3: 166 enviados, 105 recusados com 503 (o banco reenvia depois)
-   rodada 4: 105 enviados, 46 recusados com 503 (o banco reenvia depois)
-   rodada 5: 46 enviados, 0 recusados com 503 (o banco reenvia depois)
+   rodada 2: 234 enviados, 168 recusados com 503 (o banco reenvia depois)
+   rodada 3: 168 enviados, 100 recusados com 503 (o banco reenvia depois)
+   rodada 4: 100 enviados, 41 recusados com 503 (o banco reenvia depois)
+   rodada 5: 41 enviados, 0 recusados com 503 (o banco reenvia depois)
    no fim: 150 de 150 pagamentos liquidados, nenhum evento perdido, memória limitada à fila</pre>
   </section>
 
@@ -375,7 +424,7 @@ func (p *Processador) contar(r Resultado, err error) {
   <section>
     <h2>Exercícios para evoluir</h2>
     <div class="exercicio"><span class="nivel">básico</span><p>Adicione métrica de "idade do evento ao ser aplicado" (agora menos <code>ocorrido_em</code>) e exponha em <code>/metrics</code>.</p></div>
-    <div class="exercicio"><span class="nivel">médio</span><p>Ligue o <code>destino</code> de verdade: chame a API de pagamentos (exemplo 03) para mover o pagamento e encerrar a reserva na Risk Engine. É o elo que falta no diagrama <a href="ponta-a-ponta.html">ponta a ponta</a>.</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>O processador ignora o <code>Retry-After</code> do 503 e tenta de novo em milissegundos. Faça o <code>DestinoAPI</code> devolver um erro que carregue o prazo, e o processador reagendar o evento para depois dele em vez de dormir no trabalhador.</p></div>
     <div class="exercicio"><span class="nivel">médio</span><p>Inbox em Postgres: <code>INSERT ... ON CONFLICT DO NOTHING</code> no id do evento, na mesma transação da mudança de estado.</p></div>
     <div class="exercicio"><span class="nivel">avançado</span><p>Garanta ordem por pagamento no processamento: roteie cada evento para um trabalhador fixo por <code>hash(pagamento_id) % N</code> e remova a necessidade de checar versão. Discuta o que se ganha e o que se perde.</p></div>
   </section>
@@ -391,7 +440,7 @@ func (p *Processador) contar(r Resultado, err error) {
     <h2>Rodando</h2>
     <pre class="saida">go run ./06-receptor-de-webhooks/cmd/demo
 go test ./06-receptor-de-webhooks/...
-go run ./06-receptor-de-webhooks/cmd/receptor -porta 8086 &amp;
+go run ./06-receptor-de-webhooks/cmd/receptor -porta 8086 -api http://localhost:8084 &amp;   # -api "" só registra
 go run ./00-bancos-simulados/cmd/bancos -webhook http://localhost:8086/webhooks &amp;
 curl -X POST localhost:8081/aurora/v1/pagamentos -H 'Idempotency-Key: k1' -d '{"conta_origem":"ana-001","valor_centavos":1000,"destino":"loja","referencia":"E2E1"}'
 sleep 2; curl localhost:8086/admin/estados; curl localhost:8086/metrics</pre>

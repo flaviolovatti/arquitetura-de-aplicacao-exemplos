@@ -1,9 +1,12 @@
 package exemplos.pagamentos.spring.api;
 
 import exemplos.pagamentos.aplicacao.CriarPagamento;
+import exemplos.pagamentos.aplicacao.RegistrarResultadoDoBanco;
+import exemplos.pagamentos.aplicacao.RegistrarResultadoDoBanco.Resultado;
 import exemplos.pagamentos.aplicacao.Portas.RepositorioDePagamentos;
 import exemplos.pagamentos.dominio.Modelos.PedidoDePagamento;
 import exemplos.pagamentos.dominio.Modelos.Resposta;
+import exemplos.pagamentos.dominio.Modelos.ResultadoDoBanco;
 import exemplos.pagamentos.dominio.Pagamento;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
@@ -17,6 +20,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.net.URI;
+import java.util.Map;
 
 /**
  * Adaptador HTTP de entrada. Só traduz: HTTP para comando, resposta do caso de uso para HTTP.
@@ -42,11 +46,17 @@ public class PagamentoController {
         }
     }
 
+    /** Corpo do aviso do banco, como o receptor de webhooks (exemplo 06) repassa. */
+    public record ResultadoJson(String referencia, String status, String motivo) {}
+
     private final CriarPagamento criarPagamento;
+    private final RegistrarResultadoDoBanco registrarResultado;
     private final RepositorioDePagamentos repositorio;
 
-    public PagamentoController(CriarPagamento criarPagamento, RepositorioDePagamentos repositorio) {
+    public PagamentoController(CriarPagamento criarPagamento, RegistrarResultadoDoBanco registrarResultado,
+                               RepositorioDePagamentos repositorio) {
         this.criarPagamento = criarPagamento;
+        this.registrarResultado = registrarResultado;
         this.repositorio = repositorio;
     }
 
@@ -70,6 +80,32 @@ public class PagamentoController {
                 .<ResponseEntity<?>>map(p -> ResponseEntity.created(URI.create("/v1/pagamentos/" + p.id())).body(PagamentoJson.de(p)))
                 .orElseGet(() -> ResponseEntity.status(r.status()).body(r));
     }
+
+    // <regiao endpoint-resultado>
+    /**
+     * O banco avisou como o pagamento terminou. Quem chama é o receptor de webhooks, que repete
+     * enquanto não recebe 2xx e manda para a DLQ o que esgotar as tentativas. Por isso cada
+     * resposta diz se vale repetir: 503 sim (a reserva ficou pendente), 409 não (alguém precisa olhar).
+     *
+     * <pre>
+     * curl -X POST localhost:8084/v1/pagamentos/resultados -H 'Content-Type: application/json' \
+     *      -d '{"referencia":"E2E97770EA47A5C66D0","status":"LIQUIDADO"}'
+     * </pre>
+     */
+    @PostMapping("/resultados")
+    public ResponseEntity<?> registrarResultado(@RequestBody ResultadoJson corpo) {
+        return switch (registrarResultado.executar(new ResultadoDoBanco(corpo.referencia(), corpo.status(), corpo.motivo()))) {
+            case Resultado.Aplicado a -> ResponseEntity.ok(Map.of("pagamento_id", a.pagamentoId(), "status", a.status(), "efeito", "aplicado"));
+            case Resultado.JaAplicado j -> ResponseEntity.ok(Map.of("pagamento_id", j.pagamentoId(), "status", j.status(), "efeito", "ja-aplicado"));
+            case Resultado.NaoEncontrado n -> problema(HttpStatus.NOT_FOUND, "referencia-desconhecida", "nenhum pagamento com a referência " + n.referencia());
+            case Resultado.Conflito c -> problema(HttpStatus.CONFLICT, "resultado-conflitante", c.detalhe());
+            case Resultado.Invalido i -> problema(HttpStatus.BAD_REQUEST, "resultado-invalido", i.detalhe());
+            case Resultado.ReservaPendente r -> ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).header("Retry-After", "5")
+                    .body(problema(HttpStatus.SERVICE_UNAVAILABLE, "reserva-pendente",
+                            "status " + r.status() + " gravado; a Risk Engine não confirmou o encerramento da reserva").getBody());
+        };
+    }
+    // </regiao endpoint-resultado>
 
     @GetMapping("/{id}")
     public ResponseEntity<?> buscar(@PathVariable String id) {

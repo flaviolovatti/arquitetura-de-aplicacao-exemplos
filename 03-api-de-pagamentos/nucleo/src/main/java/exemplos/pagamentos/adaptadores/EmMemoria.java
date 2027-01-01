@@ -3,6 +3,7 @@ package exemplos.pagamentos.adaptadores;
 import exemplos.pagamentos.aplicacao.Portas;
 import exemplos.pagamentos.aplicacao.Portas.ArmazemDeIdempotencia;
 import exemplos.pagamentos.aplicacao.Portas.ClienteDeRisco;
+import exemplos.pagamentos.aplicacao.Portas.EncerradorDeReserva;
 import exemplos.pagamentos.aplicacao.Portas.Outbox;
 import exemplos.pagamentos.aplicacao.Portas.Publicador;
 import exemplos.pagamentos.aplicacao.Portas.RepositorioDePagamentos;
@@ -22,8 +23,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
@@ -104,6 +107,13 @@ public final class EmMemoria implements UnidadeDeTrabalho {
         public Optional<Pagamento> porId(String id) {
             synchronized (pagamentos) {
                 return Optional.ofNullable(pagamentos.get(id)).map(EmMemoria::copia);
+            }
+        }
+
+        @Override
+        public Optional<Pagamento> porReferencia(String referencia) {
+            synchronized (pagamentos) {
+                return pagamentos.values().stream().filter(x -> x.referencia().equals(referencia)).findFirst().map(EmMemoria::copia);
             }
         }
 
@@ -189,12 +199,20 @@ public final class EmMemoria implements UnidadeDeTrabalho {
         }
     }
 
-    /** Risk Engine falsa: aprova até um limite e conta quantas decisões distintas recebeu. */
-    public static final class RiscoFalso implements ClienteDeRisco {
+    /**
+     * Risk Engine falsa: aprova até um limite e conta quantas decisões distintas recebeu.
+     * Também encerra reservas; {@code falharAoEncerrar} simula a Risk Engine fora do ar nessa hora.
+     */
+    public static final class RiscoFalso implements ClienteDeRisco, EncerradorDeReserva {
         public final long limite;
         public final Map<String, String> reservas = new ConcurrentHashMap<>();
         /** Latência simulada da chamada à Risk Engine. */
         public volatile long latenciaMs;
+        /** Reservas encerradas, sem repetição: encerrar de novo não muda nada, como na Risk Engine. */
+        public final Set<String> encerradas = ConcurrentHashMap.newKeySet();
+        /** Quantas vezes alguém pediu para encerrar, contando as repetições. */
+        public final AtomicInteger pedidosDeEncerrar = new AtomicInteger();
+        public volatile boolean falharAoEncerrar;
 
         public RiscoFalso(long limite) {
             this.limite = limite;
@@ -208,6 +226,18 @@ public final class EmMemoria implements UnidadeDeTrabalho {
             if (valor > limite) return new DecisaoDeRisco.Negada("LIMITE_POR_TRANSACAO");
             // Idempotente como a Risk Engine de verdade: mesma transação, mesma reserva.
             return new DecisaoDeRisco.Aprovada(reservas.computeIfAbsent(idTransacao, k -> "rsv-" + reservas.size()));
+        }
+
+        @Override
+        public void encerrar(String idReserva) {
+            if (falharAoEncerrar) throw new IllegalStateException("Risk Engine indisponível");
+            pedidosDeEncerrar.incrementAndGet();
+            encerradas.add(idReserva);
+        }
+
+        /** Reservas aprovadas e ainda não encerradas: é o valor que a Risk Engine desconta do saldo. */
+        public long abertas() {
+            return reservas.values().stream().filter(r -> !encerradas.contains(r)).count();
         }
     }
 

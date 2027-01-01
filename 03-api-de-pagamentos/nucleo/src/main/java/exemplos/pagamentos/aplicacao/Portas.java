@@ -25,6 +25,9 @@ public final class Portas {
 
         Optional<Pagamento> porId(String id);
 
+        /** Pelo EndToEndId, que é o que o banco devolve no webhook. A coluna é única. */
+        Optional<Pagamento> porReferencia(String referencia);
+
         List<Pagamento> todos();
     }
 
@@ -84,5 +87,14 @@ public final class Portas {
     /** Cliente da Risk Engine (exemplo 02). */
     public interface ClienteDeRisco {
         DecisaoDeRisco decidir(String idTransacao, String banco, String conta, long valorCentavos, String destino);
+    }
+
+    /**
+     * Encerra uma reserva na Risk Engine quando o pagamento termina: liquidou (o débito já aparece
+     * no saldo do banco) ou foi rejeitado (o valor volta a ficar disponível). Tem que ser
+     * idempotente: encerrar uma reserva que já não existe não é erro, é trabalho já feito.
+     */
+    public interface EncerradorDeReserva {
+        void encerrar(String idReserva);
     }
 }

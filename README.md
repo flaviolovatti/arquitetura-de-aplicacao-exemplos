@@ -20,10 +20,10 @@ Abra `docs/index.html` no navegador para começar. Se publicar com o GitHub Page
 | 00 | Bancos simulados | Go | três APIs diferentes, caos configurável, webhooks assinados, camt.053 | [docs/00-bancos-simulados.html](docs/00-bancos-simulados.html) |
 | 01 | Conector bancário | Go | camada anticorrupção, timeout, retry com jitter, circuit breaker, bulkhead, rate limit, falha ambígua, W3C traceparent | [docs/01-conector-bancario.html](docs/01-conector-bancario.html) |
 | 02 | Risk Engine | Java | ingestão de saldos, frescor com orçamento de latência, reserva atômica, regras como dados, tipos selados, modo sombra, auditoria, virtual threads | [docs/02-risk-engine.html](docs/02-risk-engine.html) |
-| 03 | API de pagamentos | Java + Spring Boot | Idempotency-Key, transactional outbox, relay, Problem Details, lock otimista, Spring Modulith | [docs/03-api-de-pagamentos.html](docs/03-api-de-pagamentos.html) |
+| 03 | API de pagamentos | Java + Spring Boot | Idempotency-Key, transactional outbox, relay, Problem Details, lock otimista, resultado do banco que encerra a reserva, Spring Modulith | [docs/03-api-de-pagamentos.html](docs/03-api-de-pagamentos.html) |
 | 04 | Saga de transferência | Java + Temporal | passos compensáveis, pivô e repetíveis; orquestrador à mão e workflow durável | [docs/04-saga-de-transferencia.html](docs/04-saga-de-transferencia.html) |
 | 05 | Ledger | Rust | dupla entrada, event sourcing, "parse, don't validate", versão otimista, testes de propriedade | [docs/05-ledger.html](docs/05-ledger.html) |
-| 06 | Receptor de webhooks | Go | HMAC com anti-replay e rotação, inbox, ordem por versão, backpressure, DLQ | [docs/06-receptor-de-webhooks.html](docs/06-receptor-de-webhooks.html) |
+| 06 | Receptor de webhooks | Go | HMAC com anti-replay e rotação, inbox, ordem por versão, backpressure, DLQ, efeito que avisa a API de pagamentos | [docs/06-receptor-de-webhooks.html](docs/06-receptor-de-webhooks.html) |
 | 07 | Reconciliação | Rust | ISO 20022 camt.053 em streaming, conciliação exata, tolerante e em lote | [docs/07-reconciliacao.html](docs/07-reconciliacao.html) |
 
 Ordem de estudo recomendada: a da tabela. A página [ponta a ponta](docs/ponta-a-ponta.html) mostra como tudo se liga.
@@ -69,7 +69,7 @@ Ficam no perfil Maven `frameworks`, para que os núcleos continuem compilando me
 docker compose up -d     # Postgres, Redpanda (+ console), Temporal (+ UI), Grafana/OpenTelemetry
 ```
 
-> **Sobre a verificação.** Os núcleos em Go, Java e Rust, as demos, os testes e as páginas foram compilados, executados e conferidos antes da entrega (os núcleos Java com `--release 21`, um subconjunto do 25). Os dois módulos de framework e o `docker-compose.yml` foram escritos num ambiente sem acesso ao Maven Central nem ao Docker e **não foram compilados nem executados** lá. O job `java-frameworks` do CI compila esses módulos. Se alguma API tiver mudado nas versões fixadas no `pom.xml` raiz (`spring-boot.version`, `spring-modulith.version`, `temporal.version`), o erro aparece nesse job.
+> **Sobre a verificação.** Os núcleos em Go, Java e Rust, os dois módulos de framework, as demos, os testes e as páginas são compilados, executados e conferidos no CI (jobs `go`, `java-nucleos`, `java-frameworks`, `rust` e `docs`). O `docker-compose.yml` ainda não foi executado. O estado detalhado está na seção 8 da [especificação](ESPECIFICACAO.md).
 
 ## Portas
 

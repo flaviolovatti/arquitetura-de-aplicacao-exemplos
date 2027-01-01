@@ -1,6 +1,7 @@
 package exemplos.pagamentos.spring.integracao;
 
 import exemplos.pagamentos.aplicacao.Portas.ClienteDeRisco;
+import exemplos.pagamentos.aplicacao.Portas.EncerradorDeReserva;
 import exemplos.pagamentos.aplicacao.Portas.Publicador;
 import exemplos.pagamentos.dominio.Modelos.DecisaoDeRisco;
 import exemplos.pagamentos.dominio.Modelos.Evento;
@@ -31,7 +32,7 @@ public final class Integracoes {
      * idempotência e o cliente recebe 500 e pode repetir. Não aprovamos "por via das dúvidas":
      * a decisão de falhar aberto ou fechado é da Risk Engine, não de quem a chama.
      */
-    public record ClienteDeRiscoHttp(RestClient http) implements ClienteDeRisco {
+    public record ClienteDeRiscoHttp(RestClient http) implements ClienteDeRisco, EncerradorDeReserva {
         record Motivo(String codigo, String descricao) {}
         record RespostaRisco(String id_transacao, String decisao, String id_reserva, List<Motivo> motivos) {}
 
@@ -47,6 +48,17 @@ public final class Integracoes {
                 case "NEGADA" -> new DecisaoDeRisco.Negada(motivo);
                 default -> new DecisaoDeRisco.EmRevisao(motivo);
             };
+        }
+
+        /**
+         * {@code POST /v1/reservas/{id}/encerrar}. O 404 da Risk Engine quer dizer "essa reserva não
+         * existe mais": numa repetição, é o sinal de que o encerramento anterior deu certo, e não um erro.
+         */
+        @Override
+        public void encerrar(String idReserva) {
+            http.post().uri("/v1/reservas/{id}/encerrar", idReserva).retrieve()
+                    .onStatus(s -> s.value() == 404, (pedido, resposta) -> { })
+                    .toBodilessEntity();
         }
     }
     // </regiao cliente-risco>

@@ -161,7 +161,7 @@ Tópico `pagamentos.eventos`, chave da mensagem = id do pagamento.
   "ocorrido_em": "2027-01-04T17:05:00Z", "dados": { "banco": "aurora", "conta": "ana-001", "valor_centavos": 12000, "referencia": "E2E...", "status": "APROVADO" } }
 ```
 
-Tipos: `PagamentoAprovado`, `PagamentoNegado`, `PagamentoEmRevisao`.
+Tipos: `PagamentoAprovado`, `PagamentoNegado`, `PagamentoEmRevisao`, `PagamentoLiquidado`, `PagamentoRejeitado`.
 
 ### 4.5 Conector (saga → conector)
 
@@ -180,6 +180,24 @@ Falhas em Problem Details: `503 banco-indisponivel`, `503 banco-protegido` (disj
 ```
 
 Respostas do receptor: `202` aceito, `200` duplicata, `401` assinatura inválida ou fora da janela de 5 min, `400` corpo inválido, `503 + Retry-After` fila cheia.
+
+### 4.6.1 Resultado do banco (receptor → API de pagamentos)
+
+`POST /v1/pagamentos/resultados`, enviado pelo receptor só para os status finais:
+
+```json
+{ "referencia": "E2E...", "status": "LIQUIDADO", "motivo": null }
+```
+
+| Status | Quando | O receptor |
+|---|---|---|
+| 200 | aplicado, ou repetição de um resultado já aplicado; corpo `{pagamento_id, status, efeito}` | segue |
+| 400 | status diferente de LIQUIDADO/REJEITADO ou referência vazia | tenta de novo e manda para a DLQ |
+| 404 `referencia-desconhecida` | nenhum pagamento com essa referência | DLQ direto (`ErrDefinitivo`) |
+| 409 `resultado-conflitante` | contradiz o resultado anterior (LIQUIDADO depois de REJEITADO) | DLQ direto (`ErrDefinitivo`) |
+| 503 `reserva-pendente` + `Retry-After: 5` | status gravado, mas a Risk Engine não encerrou a reserva | tenta de novo; a repetição só encerra a reserva |
+
+A API move o pagamento e grava o evento `PagamentoLiquidado` ou `PagamentoRejeitado` na outbox, numa transação, e só depois chama `POST /v1/reservas/{id}/encerrar` na Risk Engine (404 lá = já encerrada, tratado como feito).
 
 ### 4.7 Exportação do ledger (ledger → reconciliação)
 
@@ -318,7 +336,8 @@ ISO 20022 `camt.053.001.08`, subconjunto: `Ntry/NtryRef`, `Ntry/Amt@Ccy`, `Ntry/
 - **Nenhuma chamada remota dentro da transação.**
 - **Transactional outbox:** pagamento, evento e conclusão da chave numa transação só.
 - **Relay** "pelo menos uma vez", que para no evento que falhou para preservar a ordem.
-- **Máquina de estados** do pagamento no domínio (`CRIADO → APROVADO → ENVIADO → LIQUIDADO`, `NEGADO`, `EM_REVISAO`, `REJEITADO`) e **controle otimista** por versão.
+- **Máquina de estados** do pagamento no domínio (`CRIADO → APROVADO → [ENVIADO →] LIQUIDADO`, `NEGADO`, `EM_REVISAO`, `REJEITADO`) e **controle otimista** por versão. Ninguém marca `ENVIADO` neste repositório, então o resultado do banco leva de `APROVADO` direto ao fim.
+- **Resultado do banco** (`RegistrarResultadoDoBanco`): move o pagamento pela referência com controle otimista (até 3 tentativas), grava o evento na outbox na mesma transação e, depois do commit, encerra a reserva na Risk Engine. Repetir é seguro; Risk Engine fora do ar vira 503 e a repetição só encerra a reserva.
 - No app-spring: `JdbcClient` com SQL explícito, `TransactionTemplate`, `RestClient` com timeout, `KafkaTemplate` com chave = id do pagamento e envio confirmado, `@Scheduled(fixedDelay)`, `ProblemDetail`, virtual threads no Tomcat, **Spring Modulith** verificando os pacotes `api`, `persistencia`, `integracao` e `configuracao`, perfis `postgres` e `kafka`.
 
 **Cenários da demo do núcleo e resultados observados.**
@@ -331,16 +350,17 @@ ISO 20022 `camt.053.001.08`, subconjunto: `Ntry/NtryRef`, `Ntry/Amt@Ccy`, `Ntry/
 | 4. Queda depois do INSERT | escrita dupla: 1 pagamento, 0 eventos; outbox: o relay publica ao reiniciar |
 | 5. Broker fora do ar | API responde 201; relay publica quando o broker volta |
 | 6. Falha no meio da transação | rollback desfaz tudo; repetição com a mesma chave cria 1 pagamento e 1 evento |
+| 7. O banco avisa o resultado (webhook, 06) | sem aviso: APROVADO e reserva aberta; LIQUIDADO fecha a reserva; repetido 2 vezes: 1 evento; REJEITADO libera a reserva; LIQUIDADO depois de REJEITADO: conflito; Risk Engine fora: 503, status gravado, a repetição encerra |
 
 **Esquema (app-spring).** Tabelas `pagamento` (com `versao` e `referencia` única), `chave_idempotencia` (PK na chave), `outbox` (identidade `posicao` para ordem, `publicado_em`).
 
 **Arquivos.** `nucleo/` (dominio, aplicacao, adaptadores em memória com transação commit/rollback, demo); `app-spring/` (controller, Jdbc, ParaJson, Integracoes, Composicao, `schema.sql`, `application.yml`).
 
-**Testes.** Núcleo (6): idempotência, validações 400/422, negado também gera evento, relay com broker falhando, controle otimista, transições inválidas. App-spring (2): idempotência e outbox com JDBC/H2 real, verificação do Spring Modulith.
+**Testes.** Núcleo (12): `CriarPagamentoTest` (6: idempotência, validações 400/422, negado também gera evento, relay com broker falhando, controle otimista, transições inválidas) e `RegistrarResultadoDoBancoTest` (6: liquida e encerra a reserva, repetição sem efeito duplicado, rejeitado libera a reserva, Risk Engine fora do ar, conflito, validações). App-spring (4): idempotência e outbox com JDBC/H2 real, resultado do banco pelo controller com JDBC (200, repetição, 409, 404), verificação do Spring Modulith, e o cliente da Risk Engine com `MockRestServiceServer` (404 ao encerrar = feito, 503 = erro).
 
 **Limites.** Outbox sem consumidor é desperdício; chave gerada no servidor não protege; retenção das chaves precisa ser definida.
 
-**Exercícios.** Caso de uso `RegistrarResultadoDoBanco` (liga ao 06 e encerra a reserva no 02); relays concorrentes com `FOR UPDATE SKIP LOCKED`; Flyway + Testcontainers; OpenAPI + Pact.
+**Exercícios.** Pedido de encerramento da reserva na outbox, para a reserva não depender das tentativas do receptor; relays concorrentes com `FOR UPDATE SKIP LOCKED`; Flyway + Testcontainers; OpenAPI + Pact.
 
 ---
 
@@ -422,6 +442,7 @@ ISO 20022 `camt.053.001.08`, subconjunto: `Ntry/NtryRef`, `Ntry/Amt@Ccy`, `Ntry/
 - **Fila interna limitada + trabalhadores:** fila cheia → `503 + Retry-After` (backpressure) e o id sai da inbox para a reentrega entrar.
 - **Ordem por versão:** evento com versão menor ou igual é obsoleto; **máquina de estados** recusa transições impossíveis; eventos obsoletos não disparam efeito.
 - **Retry do efeito e fila de mensagens mortas** com reprocessamento (`POST /admin/dlq/reprocessar`).
+- **Efeito ligado à API de pagamentos** (`DestinoAPI`): LIQUIDADO e REJEITADO viram `POST /v1/pagamentos/resultados` (contrato 4.6.1); 404 e 409 são `ErrDefinitivo` e vão direto para a DLQ; o resto é repetido. Flag `-api` (padrão `http://localhost:8084`; vazio = só registrar).
 - Limite de tamanho do corpo; métricas por resultado.
 
 **Cenários da demo e resultados observados.**
@@ -431,13 +452,13 @@ ISO 20022 `camt.053.001.08`, subconjunto: `Ntry/NtryRef`, `Ntry/Amt@Ccy`, `Ntry/
 | Tempestade: 200 pagamentos, 553 requisições (30% duplicadas, 40% fora de ordem, 10 forjados, 5 replays) | 551 efeitos, **~95 status finais errados**, forjados e replays aceitos | 400 aceitos, 123 duplicatas, ~85 obsoletos, 30 recusados; ~310 efeitos; 1 errado por causa da DLQ; **0 errados** depois de reprocessar |
 | Backpressure: 300 eventos, fila de 50, 8 trabalhadores, efeito de 10 ms | — | 5 rodadas de reentrega com 503; 150 de 150 liquidados, nada perdido |
 
-**Arquivos.** `receptor/assinatura.go`, `estado.go`, `processador.go` (inbox, processador, DLQ), `http.go` (receptor e versão ingênua), `cmd/receptor`, `cmd/demo`.
+**Arquivos.** `receptor/assinatura.go`, `estado.go`, `processador.go` (inbox, processador, DLQ), `api.go` (efeito que avisa a API de pagamentos), `http.go` (receptor e versão ingênua), `cmd/receptor`, `cmd/demo`.
 
-**Testes (4 grupos).** Assinatura (válida, rotação, corpo alterado, segredo errado, replay, cabeçalho quebrado); estados ignoram atrasado e recusam transição inválida; tempestade termina no estado certo; falha persistente vai para a DLQ e sai depois.
+**Testes (7).** Assinatura (válida, rotação, corpo alterado, segredo errado, replay, cabeçalho quebrado); estados ignoram atrasado e recusam transição inválida; tempestade termina no estado certo; falha persistente vai para a DLQ e sai depois; `DestinoAPI` só chama a API para status finais e classifica as respostas (2xx, 404/409 definitivos, 5xx repetíveis) contra um `httptest.Server`; falha definitiva vai para a DLQ sem gastar tentativas.
 
 **Limites.** Inbox, estados e fila em memória.
 
-**Exercícios.** Métrica de idade do evento; **ligar o efeito à API de pagamentos** (o elo que falta no ponta a ponta); inbox em Postgres com `ON CONFLICT DO NOTHING`; roteamento por hash do pagamento.
+**Exercícios.** Métrica de idade do evento; respeitar o `Retry-After` do 503 da API reagendando o evento; inbox em Postgres com `ON CONFLICT DO NOTHING`; roteamento por hash do pagamento.
 
 ---
 
@@ -506,17 +527,17 @@ python3 scripts/docs.py       # confere as páginas
 |---|---|---|
 | Go: simulador, conector, webhooks | sim | `gofmt`, `go vet`, `go test -race`, demos |
 | Rust: ledger, reconciliação | sim | `cargo test` (15), `cargo clippy -D warnings`, demos |
-| Java: núcleos 02, 03, 04 | sim | em 2027-01-01, com JDK 25 e o JUnit de verdade: `./mvnw verify` passa os 21 testes e as três demos reproduzem `docs/saidas/` (fora ids e tempos) |
+| Java: núcleos 02, 03, 04 | sim | em 2027-01-01, com JDK 25 e o JUnit de verdade: `./mvnw verify` passa os 27 testes e as três demos reproduzem `docs/saidas/` (fora ids e tempos) |
 | Integração 00 + 01 + 02 | sim | três processos conversando por HTTP |
 | Páginas HTML | sim | Chrome headless com o Mermaid local: 25 diagramas renderizados, simuladores clicados |
 | POMs, compose e CI | parcial | XML e YAML válidos |
-| `app-spring`, `app-temporal` | sim | em 2027-01-01, com JDK 25 e o Maven Central: `./mvnw -Pframeworks verify` compila sem avisos e passa os 4 testes (2 do Spring, 2 do Temporal) |
+| `app-spring`, `app-temporal` | sim | em 2027-01-01, com JDK 25 e o Maven Central: `./mvnw -Pframeworks verify` compila sem avisos e passa os 6 testes (4 do Spring, 2 do Temporal) |
 | `docker-compose.yml` | **não** | ambiente sem Docker |
 
 **Pendências conhecidas.**
 
 1. ~~Compilar o perfil `frameworks` com JDK 25 e acesso ao Maven Central.~~ Feito em 2027-01-01, sem ajustes. Falta rodar o `docker-compose.yml` numa máquina com Docker.
-2. Ligar o receptor de webhooks (06) à API de pagamentos (03) para marcar o pagamento como liquidado e encerrar a reserva na Risk Engine (02). Está descrito como exercício nas páginas 03 e 06.
+2. ~~Ligar o receptor de webhooks (06) à API de pagamentos (03) para marcar o pagamento como liquidado e encerrar a reserva na Risk Engine (02).~~ Feito em 2027-01-01: `RegistrarResultadoDoBanco` no 03, `POST /v1/pagamentos/resultados` no app-spring e `DestinoAPI` no 06, com testes nos três níveis e o cenário 7 da demo. Não rodou com os três processos juntos, porque o app-spring em modo completo pede Postgres e Kafka (Docker).
 3. O ledger e a reconciliação não têm API HTTP; ficam como exercício (axum).
 
 ---

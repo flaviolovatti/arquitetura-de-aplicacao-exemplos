@@ -495,7 +495,7 @@ ISO 20022 `camt.053.001.08`, subconjunto: `Ntry/NtryRef`, `Ntry/Amt@Ccy`, `Ntry/
 | `docs/ponta-a-ponta.html` | diagrama de contêineres (C4 nível 2), sequência completa de um pagamento, tabela de garantias por salto, traceparent e EndToEndId, como subir tudo junto |
 | `docs/00-...07-*.html` | uma página por exemplo, na ordem: caso de uso → onde fica → diagramas → conceitos → antes/depois → simulador → saída da demo → limites → na vida real → exercícios → entrevista → rodando |
 
-**Diagramas:** 25 diagramas Mermaid (fluxogramas, sequência, estados, C4), carregados do jsDelivr, com o texto legível mesmo sem rede.
+**Diagramas:** 56 diagramas Mermaid (fluxogramas, sequência, estados, C4), carregados do jsDelivr, com o texto legível mesmo sem rede.
 
 **Simuladores interativos:** disjuntor com retry por degrau (01); gasto duplo e árvore de decisão de frescor (02); idempotência e outbox com queda do processo (03); saga por cenário de falha, ingênua × com estado (04); embaralhamento de webhooks (06).
 

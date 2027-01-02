@@ -125,17 +125,24 @@ public final class Jdbc {
     public record Idempotencia(JdbcClient jdbc, Clock relogio, Duration prazoDeAndamento) implements ArmazemDeIdempotencia {
         @Override
         public Situacao iniciar(String chave, String hash) {
-            try {
-                // A chave primária faz o trabalho pesado: de N inserts simultâneos, um ganha.
-                jdbc.sql("INSERT INTO chave_idempotencia (chave, hash_pedido, iniciada_em) VALUES (:c, :h, :t)")
-                        .param("c", chave).param("h", hash).param("t", ts(relogio.instant())).update();
-                return new Situacao.Nova();
-            } catch (DuplicateKeyException jaExiste) { // outro pedido já tinha a chave: ver em que estado ela está
-                // single(): exatamente uma linha. Se o dono da chave a liberou neste meio-tempo, não há
-                // linha, single() lança exceção e o cliente recebe 500 (raro; repetir resolve).
-                return jdbc.sql("SELECT * FROM chave_idempotencia WHERE chave = :c").param("c", chave)
-                        .query((rs, i) -> situacao(rs, chave, hash)).single();
+            // Poucas voltas bastam: cada volta extra exige que outro pedido pegue e libere a chave
+            // exatamente entre o nosso INSERT e o nosso SELECT.
+            for (int tentativa = 1; tentativa <= 3; tentativa++) {
+                try {
+                    // A chave primária faz o trabalho pesado: de N inserts simultâneos, um ganha.
+                    jdbc.sql("INSERT INTO chave_idempotencia (chave, hash_pedido, iniciada_em) VALUES (:c, :h, :t)")
+                            .param("c", chave).param("h", hash).param("t", ts(relogio.instant())).update();
+                    return new Situacao.Nova();
+                } catch (DuplicateKeyException jaExiste) { // outro pedido já tinha a chave: ver em que estado ela está
+                    // optional(), e não single(): se o dono da chave a liberou (a operação dele falhou)
+                    // entre o nosso INSERT e este SELECT, não há linha. A chave está livre: volta e
+                    // tenta o INSERT de novo, em vez de estourar exceção e devolver 500 ao cliente.
+                    Optional<Situacao> s = jdbc.sql("SELECT * FROM chave_idempotencia WHERE chave = :c").param("c", chave)
+                            .query((rs, i) -> situacao(rs, chave, hash)).optional();
+                    if (s.isPresent()) return s.get();
+                }
             }
+            return new Situacao.EmAndamento(); // a chave não para quieta: 409, e o cliente repete depois
         }
 
         /** Decide a Situacao a partir da linha lida: corpo diferente, concluída, abandonada ou em andamento. */

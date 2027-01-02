@@ -205,7 +205,7 @@ CSV `data;referencia;descricao;valor_centavos` (negativo = saída de dinheiro da
 
 ### 4.8 Extrato (banco → reconciliação)
 
-ISO 20022 `camt.053.001.08`, subconjunto: `Ntry/NtryRef`, `Ntry/Amt@Ccy`, `Ntry/CdtDbtInd`, `BookgDt/Dt`, `NtryDtls/TxDtls/Refs/EndToEndId`, `AddtlNtryInf`. Servido pelo simulador em `GET /{banco}/extratos/{AAAA-MM-DD}?conta=`.
+ISO 20022 `camt.053.001.08`, subconjunto: `Ntry/NtryRef`, `Ntry/Amt@Ccy` (só o `Amt` filho direto do `Ntry`; mais de duas casas decimais é erro), `Ntry/Sts` ou `Ntry/Sts/Cd` (obrigatório; só `BOOK` entra na conciliação), `Ntry/CdtDbtInd`, `BookgDt/Dt`, `NtryDtls/TxDtls/Refs/EndToEndId`, `AddtlNtryInf`. Servido pelo simulador em `GET /{banco}/extratos/{AAAA-MM-DD}?conta=`.
 
 ---
 
@@ -224,10 +224,10 @@ ISO 20022 `camt.053.001.08`, subconjunto: `Ntry/NtryRef`, `Ntry/Amt@Ccy`, `Ntry/
 | Estilo | REST moderno | Open Banking internacional | legado |
 | Dinheiro | centavos inteiros | `"123.45"` | `"123,45"` |
 | Saldo | um valor | `booked` e `available` | um valor, sem data |
-| Erros | HTTP correto | HTTP correto | **HTTP 200 sempre**, erro no campo `codigo` (51, 97, 99, 94, 30) |
+| Erros | HTTP correto | HTTP correto | **HTTP 200 sempre**, erro no campo `codigo` (51, 97, 99, 94, 30, 25) |
 | Pagamento | síncrono, 201 | assíncrono, 202, resultado só por webhook | síncrono, protocolo |
 | Repetir POST | seguro (`Idempotency-Key`) | **duplica** | seguro (NSU) |
-| Descobrir se pagou | repetir | `GET /payments?endToEndId=` | repetir com o NSU |
+| Descobrir se pagou | repetir | `GET /payments?endToEndId=` | `GET /cerrado/consulta?nsu=` (desfecho original em `codigo_original`; 25 = NSU desconhecido). Repetir com o NSU devolve 94, que só diz "já recebido" |
 
 **Caos configurável por banco** (`PUT /admin/caos/{banco}`): latência + jitter, taxa de erro, taxa de travamento (segura a conexão até o cliente desistir), limite por segundo (token bucket → 429 com `Retry-After` ou código 97), e **taxa de resposta perdida** (executa o handler e descarta a resposta).
 
@@ -237,7 +237,7 @@ ISO 20022 `camt.053.001.08`, subconjunto: `Ntry/NtryRef`, `Ntry/Amt@Ccy`, `Ntry/
 
 **Arquivos.** `simulador/caos.go`, `servidor.go`, `bancos.go`, `webhooks.go`, `extrato.go`, `cmd/bancos/main.go`.
 
-**Testes (7).** Decimal sem float, idempotência da Aurora, duplicação do Borealis, erro com HTTP 200 do Cerrado, limite por segundo, assinatura muda com o corpo, caos de webhook duplica e desordena, extrato contém tarifa sem EndToEndId.
+**Testes (8).** Consulta por NSU devolve o desfecho original, decimal sem float, idempotência da Aurora, duplicação do Borealis, erro com HTTP 200 do Cerrado, limite por segundo, assinatura muda com o corpo, caos de webhook duplica e desordena, extrato contém tarifa sem EndToEndId.
 
 **Exercícios.** Janela de manutenção; quarto banco com OAuth2 client credentials; falhas em ondas com cadeia de Markov.
 
@@ -256,6 +256,8 @@ ISO 20022 `camt.053.001.08`, subconjunto: `Ntry/NtryRef`, `Ntry/Amt@Ccy`, `Ntry/
 - **Decoradores de resiliência** (padrão Decorator), de fora para dentro: métricas → retry (backoff exponencial com full jitter, respeita `Retry-After`, não dorme além do prazo) → resolver ambiguidade (consulta por referência antes de repetir em banco sem idempotência) → disjuntor (fechado/aberto/meio-aberto; só falhas do banco contam) → limitador (token bucket) → anteparo (bulkhead, falha rápido) → timeout por tentativa.
 - **Prazo total** vindo do chamador no `context`; timeout por tentativa por dentro.
 - **Publicação do saldo para a Risk Engine** com fila limitada: cheia, descarta e conta; nunca bloqueia a leitura.
+- **Código 94 do Cerrado** (NSU já recebido) não é sucesso: o adaptador consulta o desfecho do pedido original pelo NSU e devolve o resultado verdadeiro; na dúvida, falha ambígua (504 `resultado-desconhecido` se persistir).
+- **Latências em janela circular** de 4.096 amostras por operação: memória fixa num serviço que roda por dias, percentis exatos sobre as chamadas recentes.
 - **Problem Details** com `type` distinto para cada classe de falha; **W3C traceparent** propagado aos bancos e aos logs (`slog` em JSON); métricas no formato texto do Prometheus em `/metrics`.
 
 **Degraus** (escolhidos por `-degrau` ou pela demo): 1 ingênuo · 2 timeout + retry para tudo · 3 retry com critério + resolução de ambiguidade + disjuntor + anteparo · 4 degrau 3 + limitador.
@@ -271,7 +273,7 @@ ISO 20022 `camt.053.001.08`, subconjunto: `Ntry/NtryRef`, `Ntry/Amt@Ccy`, `Ntry/
 
 **Arquivos.** `conector/` (tipos, falhas, trace), `adaptadores/` (comum, três bancos), `resiliencia/` (decorado, políticas, disjuntor e resolver, montagem e métricas), `api/` (HTTP, publicador), `cmd/conector`, `cmd/demo`.
 
-**Testes (15).** Retry só do seguro (5 casos), retry não dorme além do prazo, jitter dentro do teto, disjuntor abre, testa e fecha com relógio falso, disjuntor ignora erro de cliente, anteparo recusa excedente, limitador espalha chamadas; contratos dos adaptadores contra o simulador (saldo disponível do Borealis, códigos do Cerrado, NSU duplicado, POST ambíguo, Retry-After); API publica o saldo e devolve traceparent; falhas viram Problem Details.
+**Testes (18).** Memória das métricas limitada com percentis corretos; 94 de um pagamento recusado não é sucesso; 94 sem consulta possível é ambíguo; retry só do seguro (5 casos), retry não dorme além do prazo, jitter dentro do teto, disjuntor abre, testa e fecha com relógio falso, disjuntor ignora erro de cliente, anteparo recusa excedente, limitador espalha chamadas; contratos dos adaptadores contra o simulador (saldo disponível do Borealis, códigos do Cerrado, NSU duplicado, POST ambíguo, Retry-After); API publica o saldo e devolve traceparent; falhas viram Problem Details.
 
 **Limites.** Retry em várias camadas multiplica tráfego; disjuntor por falhas seguidas é ruim com pouco tráfego; timeout único para tudo.
 
@@ -335,6 +337,7 @@ ISO 20022 `camt.053.001.08`, subconjunto: `Ntry/NtryRef`, `Ntry/Amt@Ccy`, `Ntry/
 - **Id do pagamento derivado da chave**, para que a Risk Engine (também idempotente) devolva a mesma reserva numa repetição.
 - **Nenhuma chamada remota dentro da transação.**
 - **Transactional outbox:** pagamento, evento e conclusão da chave numa transação só.
+- **A repetição devolve a primeira resposta:** status e motivo vêm da resposta guardada com a chave, não do estado atual (que é o que `GET` mostra). Uma chave liberada entre o INSERT recusado e a leitura é tentada de novo, sem 500.
 - **Relay** "pelo menos uma vez", que para no evento que falhou para preservar a ordem.
 - **Máquina de estados** do pagamento no domínio (`CRIADO → APROVADO → [ENVIADO →] LIQUIDADO`, `NEGADO`, `EM_REVISAO`, `REJEITADO`) e **controle otimista** por versão. Ninguém marca `ENVIADO` neste repositório, então o resultado do banco leva de `APROVADO` direto ao fim.
 - **Resultado do banco** (`RegistrarResultadoDoBanco`): move o pagamento pela referência com controle otimista (até 3 tentativas), grava o evento na outbox na mesma transação e, depois do commit, encerra a reserva na Risk Engine. Repetir é seguro; Risk Engine fora do ar vira 503 e a repetição só encerra a reserva.
@@ -356,7 +359,7 @@ ISO 20022 `camt.053.001.08`, subconjunto: `Ntry/NtryRef`, `Ntry/Amt@Ccy`, `Ntry/
 
 **Arquivos.** `nucleo/` (dominio, aplicacao, adaptadores em memória com transação commit/rollback, demo); `app-spring/` (controller, Jdbc, ParaJson, Integracoes, Composicao, `schema.sql`, `application.yml`).
 
-**Testes.** Núcleo (12): `CriarPagamentoTest` (6: idempotência, validações 400/422, negado também gera evento, relay com broker falhando, controle otimista, transições inválidas) e `RegistrarResultadoDoBancoTest` (6: liquida e encerra a reserva, repetição sem efeito duplicado, rejeitado libera a reserva, Risk Engine fora do ar, conflito, validações). App-spring (4): idempotência e outbox com JDBC/H2 real, resultado do banco pelo controller com JDBC (200, repetição, 409, 404), verificação do Spring Modulith, e o cliente da Risk Engine com `MockRestServiceServer` (404 ao encerrar = feito, 503 = erro).
+**Testes.** Núcleo (12): `CriarPagamentoTest` (6: idempotência, validações 400/422, negado também gera evento, relay com broker falhando, controle otimista, transições inválidas) e `RegistrarResultadoDoBancoTest` (6: liquida e encerra a reserva, repetição sem efeito duplicado, rejeitado libera a reserva, Risk Engine fora do ar, conflito, validações). App-spring (6): idempotência e outbox com JDBC/H2 real, repetição horas depois devolve o corpo da primeira resposta mesmo com o pagamento já LIQUIDADO, chave liberada entre o INSERT e o SELECT (reproduzida com um proxy do `JdbcClient`), resultado do banco pelo controller com JDBC (200, repetição, 409, 404), verificação do Spring Modulith, e o cliente da Risk Engine com `MockRestServiceServer` (404 ao encerrar = feito, 503 = erro).
 
 **Limites.** Outbox sem consumidor é desperdício; chave gerada no servidor não protege; retenção das chaves precisa ser definida.
 
@@ -380,7 +383,7 @@ ISO 20022 `camt.053.001.08`, subconjunto: `Ntry/NtryRef`, `Ntry/Amt@Ccy`, `Ntry/
 | 4 | lançar no ledger | repetível | — |
 | 5 | encerrar a reserva | repetível | — |
 
-**Técnicas.** Orquestrador com **estado gravado depois de cada passo**; **chave de idempotência por passo** (`sagaId:passo`); retomada de sagas inacabadas; retry com backoff; compensação em ordem inversa, também com retry; estado `FALHOU` quando a compensação não dá certo; depois do pivô, só para a frente. No app-temporal, o mesmo fluxo como workflow: `Saga` com compensações registradas, dois stubs de atividade (antes do pivô, com `setDoNotRetry(FalhaDefinitiva)`; depois, repetindo por até um dia), `@QueryMethod` para o histórico.
+**Técnicas.** Orquestrador com **estado gravado depois de cada passo**; **chave de idempotência por passo** (`sagaId:passo`); retomada de sagas inacabadas; retry com backoff; compensação em ordem inversa, também com retry; estado `FALHOU` quando a compensação não dá certo; depois do pivô, só para a frente. **Falha ambígua** (a operação aconteceu e a resposta se perdeu): o débito é estornado pela chave do passo, não pelo id devolvido (estorno de débito inexistente não faz nada e anula a chave), e o crédito, que é o pivô, é consultado pela chave antes de decidir entre seguir e compensar. No app-temporal, o mesmo fluxo como workflow: `Saga` com compensações registradas, dois stubs de atividade (antes do pivô, com `setDoNotRetry(FalhaDefinitiva)`; depois, repetindo por até um dia), `@QueryMethod` para o histórico.
 
 **Cenários da demo do núcleo e resultados observados.**
 
@@ -393,9 +396,9 @@ ISO 20022 `camt.053.001.08`, subconjunto: `Ntry/NtryRef`, `Ntry/Amt@Ccy`, `Ntry/
 
 **Arquivos.** `nucleo/` (Portas, Transferencia com o estado, Orquestrador, SagaIngenua, Falsos, SagaDemo); `app-temporal/` (Contratos, TransferenciaWorkflowImpl, AtividadesImpl, TemporalDemo).
 
-**Testes.** Núcleo (5): caminho feliz, compensação, saldo insuficiente, **queda em cada um dos 5 passos seguida de retomada** (nunca debita ou credita duas vezes), falha depois do pivô. App-temporal (2), com `TestWorkflowEnvironment` em memória: caminho feliz com falhas transitórias, falha definitiva compensa sem repetir.
+**Testes.** Núcleo (9): caminho feliz, compensação, saldo insuficiente, **queda em cada um dos 5 passos seguida de retomada** (nunca debita ou credita duas vezes), falha depois do pivô, débito ambíguo é estornado, crédito ambíguo que aconteceu conclui, crédito que não aconteceu compensa e não entra depois, estorno antes do débito anula a chave. App-temporal (4), com `TestWorkflowEnvironment` em memória: caminho feliz com falhas transitórias, falha definitiva compensa sem repetir, débito com resposta perdida estornado pela chave, crédito com resposta perdida confirmado pela consulta.
 
-**Limites.** Sagas não têm isolamento (por isso a reserva vem antes); compensação pode falhar; repositório de sagas do núcleo é em memória.
+**Limites.** Sagas não têm isolamento (por isso a reserva vem antes); compensação pode falhar; repositório de sagas do núcleo é em memória; a reserva ainda é liberada pelo id (o mesmo problema ambíguo, do lado da Risk Engine); anular a chave depende de o banco oferecer isso, senão quem fecha a conta é a reconciliação.
 
 **Exercícios.** Prazo da transferência (timer); versão coreografada com o mesmo teste de queda; atividades chamando o conector e a Risk Engine de verdade; versionamento de workflow com `Workflow.getVersion`.
 
@@ -413,15 +416,15 @@ ISO 20022 `camt.053.001.08`, subconjunto: `Ntry/NtryRef`, `Ntry/Amt@Ccy`, `Ntry/
 - **"Parse, don't validate":** `LancamentoBalanceado` só nasce por `LancamentoBalanceado::novo`, que valida; `Ledger::registrar` só aceita esse tipo, então um lançamento não validado não compila como argumento.
 - **Newtype `Centavos`** com soma verificada (estouro vira erro).
 - **Event sourcing:** eventos `ContaAberta` e `LancamentoRegistrado` num log só de acréscimo; estado recalculado por replay; extrato como projeção.
-- **Armazém com versão esperada** (controle otimista): em memória e em arquivo (uma linha por evento, append + `fsync`, linha truncada ignorada).
+- **Armazém com versão esperada** (controle otimista): em memória e em arquivo (uma linha por evento, append + `fsync`). Ao abrir, a cauda cortada por uma queda é reparada: um evento inteiro sem `\n` é mantido e o `\n` completado; lixo é truncado, para a próxima gravação não ser colada nele. Falha de disco é `ErroDoArmazem::Disco`, separada do conflito de versão.
 - **Idempotência** pela chave do lançamento.
 - **Exportação CSV** para a reconciliação.
 
-**Cenários da demo e resultados observados.** Contas e depósito de R$ 1.500; três pagamentos, um com tarifa de R$ 1,50 (três partidas); lançamento desbalanceado recusado; repetição com a mesma chave → `JaRegistrado`; pagamento maior que o saldo recusado; dois processos na mesma versão → o segundo recebe `ConflitoDeVersao`, relê e é recusado por saldo; replay do arquivo (7 eventos) dá os mesmos saldos e soma de controle zero; exportação CSV.
+**Cenários da demo e resultados observados.** Contas e depósito de R$ 1.500; três pagamentos, um com tarifa de R$ 1,50 (três partidas); lançamento desbalanceado recusado; repetição com a mesma chave → `JaRegistrado`; pagamento maior que o saldo recusado; dois processos na mesma versão → o segundo recebe `Conflito(ConflitoDeVersao)`, relê e é recusado por saldo; replay do arquivo (7 eventos) dá os mesmos saldos e soma de controle zero; exportação CSV.
 
 **Arquivos.** `src/dinheiro.rs`, `lancamento.rs`, `eventos.rs`, `armazem.rs`, `ledger.rs`, `lib.rs`, `main.rs`, `tests/propriedades.rs`.
 
-**Testes (9).** Unitários (5): formatação, estouro, desbalanceado, várias partidas balanceadas, eventos ida e volta em texto. **Propriedades** (4), com gerador xorshift e semente na mensagem: soma de controle sempre zero (300 sequências), nenhum cliente negativo (300), replay igual ao estado (100), registrar duas vezes = uma (100).
+**Testes (13).** Unitários (9): formatação, estouro, desbalanceado, várias partidas balanceadas, eventos ida e volta em texto, linha cortada não engole a próxima gravação, última linha válida sem quebra é mantida, corte no meio de um acento não impede de abrir, falha de disco não vira conflito. **Propriedades** (4), com gerador xorshift e semente na mensagem: soma de controle sempre zero (300 sequências), nenhum cliente negativo (300), replay igual ao estado (100), registrar duas vezes = uma (100).
 
 **Limites.** Um stream só serializa as gravações; replay completo a cada carga; uma moeda só.
 
@@ -471,7 +474,7 @@ ISO 20022 `camt.053.001.08`, subconjunto: `Ntry/NtryRef`, `Ntry/Amt@Ccy`, `Ntry/
 **Técnicas.**
 
 - **Leitor camt.053 em streaming:** tokenizador mínimo sobre `BufRead`, pilha de elementos, cada `Ntry` emitido por callback ao fechar; valores para centavos sem float; moeda diferente de BRL é erro.
-- **Conciliação em etapas**, cada uma sobre o que sobrou da anterior: 1 exata (EndToEndId, com índice por referência, O(n+m)); divergência de valor quando a referência bate e o valor não; 2 tolerante (mesmo valor, data ±1 dia); 3 em lote (soma de 2 a 4 lançamentos do mesmo dia e sinal, com busca limitada); depois, só no banco e só no ledger.
+- **Conciliação em etapas**, cada uma sobre o que sobrou da anterior: 1 exata (EndToEndId, com índice por referência, O(n+m)); divergência de valor quando a referência bate e o valor não; 2 tolerante (mesmo valor, data ±1 dia); 3 em lote (soma de 2 a 4 lançamentos do mesmo dia e sinal, com busca limitada); depois, só no banco e só no ledger. Lançamento com `Sts` diferente de `BOOK` (pendente) fica fora das etapas e sai como pendência própria, "não contabilizado no banco".
 - **Datas sem crate** (algoritmo civil de Hinnant).
 - CLI com `--falhar-se-divergir` (código de saída 2, para jobs) e `--gerar N` (extrato sintético para medir o streaming).
 
@@ -479,7 +482,7 @@ ISO 20022 `camt.053.001.08`, subconjunto: `Ntry/NtryRef`, `Ntry/Amt@Ccy`, `Ntry/
 
 **Arquivos.** `src/camt053.rs`, `conciliar.rs`, `ledger_csv.rs`, `lib.rs`, `main.rs`, `tests/dados_de_exemplo.rs`, `dados/extrato-aurora-2027-01-04.xml`, `dados/ledger-aurora-2027-01-04.csv`.
 
-**Testes (6).** Datas e ano bissexto; lançamento com tag quebrada em linhas e entidade XML; moeda recusada; cada etapa pega o seu caso; divergência de valor; ponta a ponta com os arquivos de exemplo.
+**Testes (10).** Status pendente não concilia (nos dois formatos de `Sts`); `Sts` lido nos dois formatos e exigido; moeda dos detalhes não conta; mais de duas casas decimais é recusado; datas e ano bissexto; lançamento com tag quebrada em linhas e entidade XML; moeda recusada; cada etapa pega o seu caso; divergência de valor; ponta a ponta com os arquivos de exemplo.
 
 **Limites.** Tokenizador não cobre CDATA nem prefixos de namespace; etapa em lote é exponencial no pior caso; a conciliação guarda as linhas lidas em memória.
 
@@ -526,12 +529,12 @@ python3 scripts/docs.py       # confere as páginas
 | Parte | Verificado antes da entrega | Como |
 |---|---|---|
 | Go: simulador, conector, webhooks | sim | `gofmt`, `go vet`, `go test -race`, demos |
-| Rust: ledger, reconciliação | sim | `cargo test` (15), `cargo clippy -D warnings`, demos |
-| Java: núcleos 02, 03, 04 | sim | em 2027-01-01, com JDK 25 e o JUnit de verdade: `./mvnw verify` passa os 27 testes e as três demos reproduzem `docs/saidas/` (fora ids e tempos) |
+| Rust: ledger, reconciliação | sim | `cargo test` (23), `cargo clippy -D warnings`, demos |
+| Java: núcleos 02, 03, 04 | sim | em 2027-01-01, com JDK 25 e o JUnit de verdade: `./mvnw verify` passa os 31 testes e as três demos reproduzem `docs/saidas/` (fora ids e tempos) |
 | Integração 00 + 01 + 02 | sim | três processos conversando por HTTP |
 | Páginas HTML | sim | Chrome headless com o Mermaid 11: 56 diagramas renderizados sem erro em 2027-01-01 (eram 25 na entrega), simuladores clicados |
 | POMs, compose e CI | parcial | XML e YAML válidos |
-| `app-spring`, `app-temporal` | sim | em 2027-01-01, com JDK 25 e o Maven Central: `./mvnw -Pframeworks verify` compila sem avisos e passa os 6 testes (4 do Spring, 2 do Temporal) |
+| `app-spring`, `app-temporal` | sim | em 2027-01-01, com JDK 25 e o Maven Central: `./mvnw -Pframeworks verify` compila sem avisos e passa os 10 testes (6 do Spring, 4 do Temporal) |
 | `docker-compose.yml` | **não** | ambiente sem Docker |
 
 **Pendências conhecidas.**

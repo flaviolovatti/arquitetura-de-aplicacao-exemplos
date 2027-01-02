@@ -7,6 +7,7 @@ import exemplos.saga.Portas.Ledger;
 import exemplos.saga.Portas.Risco;
 
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -35,12 +36,23 @@ public final class Falsos {
     public static final class BancosFalsos implements Bancos {
         /** Saldo de cada conta, em centavos. Público para a demo e os testes montarem e conferirem. */
         public final Map<String, Long> saldos = new ConcurrentHashMap<>();
-        private final Map<String, String> feitos = new ConcurrentHashMap<>(); // chave -> id da operação
+        private final Map<String, String> feitos = new ConcurrentHashMap<>(); // chave -> id da operação (ou ANULADA)
+        private final Map<String, String> estornos = new ConcurrentHashMap<>(); // chave do estorno -> resultado
+        /** Marca de uma chave que um estorno ou uma consulta anulou antes de a operação chegar. */
+        private static final String ANULADA = "anulada";
         private final Map<String, Object[]> debitos = new ConcurrentHashMap<>(); // id -> {conta, centavos}
         /** Contas de destino que recusam crédito (conta encerrada, por exemplo). */
         public final Set<String> destinosRecusados = ConcurrentHashMap.newKeySet();
         /** Quantas falhas transitórias o próximo crédito sofre antes de funcionar. */
         public final AtomicInteger falhasNoCredito = new AtomicInteger();
+        /**
+         * Falha ambígua: quantas chamadas de débito executam o débito e depois "perdem a resposta"
+         * (timeout na volta). Para quem chamou, é uma {@link FalhaTransitoria} igual a qualquer
+         * outra; só que, desta vez, o dinheiro saiu da conta.
+         */
+        public final AtomicInteger respostasPerdidasNoDebito = new AtomicInteger();
+        /** O mesmo para o crédito: o banco de destino credita e a resposta se perde no caminho. */
+        public final AtomicInteger respostasPerdidasNoCredito = new AtomicInteger();
         /**
          * Quantas operações mudaram saldo de verdade. Repetições com a mesma chave não contam:
          * é o número que a demo usa para provar que o débito repetido não debitou de novo.
@@ -56,7 +68,7 @@ public final class Falsos {
          */
         @Override
         public String debitar(String chave, String banco, String conta, long centavos) {
-            return feitos.computeIfAbsent(chave, k -> {
+            String feito = feitos.computeIfAbsent(chave, k -> {
                 String c = banco + "/" + conta;
                 long saldo = saldos.getOrDefault(c, 0L);
                 if (saldo < centavos) throw new FalhaDefinitiva("saldo insuficiente em " + c);
@@ -66,21 +78,39 @@ public final class Falsos {
                 debitos.put(id, new Object[]{c, centavos}); // guardado para o estorno saber o que devolver
                 return id;
             });
+            if (ANULADA.equals(feito)) throw new FalhaDefinitiva("débito recusado: a chave " + chave + " foi anulada por um estorno");
+            perderRespostaSeProgramado(respostasPerdidasNoDebito, "débito");
+            return feito;
         }
 
+        // <regiao estorno-pela-chave>
         /**
-         * Devolve à conta de origem o valor de um débito anterior. Também idempotente pela chave:
-         * estornar duas vezes com a mesma chave devolve o dinheiro uma vez só.
+         * Devolve à conta de origem o valor do débito feito com {@code chaveDoDebito}. Idempotente
+         * pela chave do estorno: estornar duas vezes devolve o dinheiro uma vez só.
+         *
+         * <p>{@code putIfAbsent} é atômico: ou encontra o débito (e devolve o id dele), ou grava
+         * ANULADA no lugar, numa operação só. Não há janela em que um débito atrasado consiga
+         * entrar entre "não achei o débito" e "anulei a chave".
          */
         @Override
-        public void estornar(String chave, String banco, String idOperacao) {
-            feitos.computeIfAbsent(chave, k -> {
-                Object[] d = debitos.get(idOperacao);
+        public void estornar(String chave, String banco, String chaveDoDebito) {
+            estornos.computeIfAbsent(chave, k -> {
+                String idDebito = feitos.putIfAbsent(chaveDoDebito, ANULADA);
+                if (idDebito == null || ANULADA.equals(idDebito)) return "nada-a-estornar";
+                Object[] d = debitos.get(idDebito);
                 saldos.merge((String) d[0], (Long) d[1], Long::sum); // merge: soma ao saldo que já existe
                 operacoes.incrementAndGet();
                 return "est-" + seq.incrementAndGet();
             });
         }
+
+        /** Consulta pela chave; se a operação não existe, anula a chave (veja {@link Bancos#consultar}). */
+        @Override
+        public Optional<String> consultar(String banco, String chave) {
+            String id = feitos.putIfAbsent(chave, ANULADA);
+            return id == null || ANULADA.equals(id) ? Optional.empty() : Optional.of(id);
+        }
+        // </regiao estorno-pela-chave>
 
         /**
          * Credita a conta de destino. As duas falhas programáveis vêm antes da checagem de
@@ -94,11 +124,24 @@ public final class Falsos {
             // getAndUpdate devolve o valor antigo e grava o novo de forma atômica: cada chamada
             // "gasta" uma falha programada, sem descer abaixo de zero.
             if (falhasNoCredito.getAndUpdate(n -> Math.max(0, n - 1)) > 0) throw new FalhaTransitoria("banco de destino indisponível");
-            return feitos.computeIfAbsent(chave, k -> {
+            String feito = feitos.computeIfAbsent(chave, k -> {
                 saldos.merge(c, centavos, Long::sum);
                 operacoes.incrementAndGet();
                 return "cre-" + seq.incrementAndGet();
             });
+            if (ANULADA.equals(feito)) throw new FalhaDefinitiva("crédito recusado: a chave " + chave + " foi anulada por uma consulta");
+            perderRespostaSeProgramado(respostasPerdidasNoCredito, "crédito");
+            return feito;
+        }
+
+        /**
+         * Chamado DEPOIS de o efeito acontecer: se ainda há respostas a perder, quem chamou recebe
+         * um timeout, embora o banco tenha executado. É a falha ambígua, a mais perigosa numa saga.
+         */
+        private static void perderRespostaSeProgramado(AtomicInteger contador, String operacao) {
+            if (contador.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
+                throw new FalhaTransitoria("timeout: o " + operacao + " foi feito, mas a resposta se perdeu");
+            }
         }
 
         /** Saldo atual da conta, em centavos (0 se a conta não existe). */

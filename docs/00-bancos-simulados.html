@@ -149,14 +149,14 @@ flowchart LR
         <tr><td>Erros</td><td>HTTP correto (4xx, 5xx, 429)</td><td>HTTP correto</td><td><strong>HTTP 200 sempre</strong>, erro no campo <code>codigo</code></td></tr>
         <tr><td>Pagamento</td><td>síncrono, 201</td><td>assíncrono, 202, resultado só por webhook</td><td>síncrono, protocolo</td></tr>
         <tr><td>Repetir um POST</td><td>seguro com <code>Idempotency-Key</code> (200 com o mesmo pagamento); sem a chave, duplica</td><td><strong>duplica</strong>: não há idempotência</td><td>seguro: deduplica pelo NSU (código 94)</td></tr>
-        <tr><td>Descobrir se pagou</td><td>repetir o POST com a mesma chave</td><td><code>GET /payments?endToEndId=</code></td><td>repetir com o mesmo NSU (diz que chegou, não se liquidou)</td></tr>
+        <tr><td>Descobrir se pagou</td><td>repetir o POST com a mesma chave</td><td><code>GET /payments?endToEndId=</code></td><td><code>GET /cerrado/consulta?nsu=</code> (repetir com o mesmo NSU só diz que chegou)</td></tr>
       </tbody>
     </table></div>
     <p>O porquê de cada linha:</p>
     <ul>
       <li><strong>Dinheiro.</strong> Centavos inteiros não têm arredondamento. Texto com ponto ou vírgula exige conversão, e converter via <code>float64</code> perde centavos (<code>0.1 + 0.2</code> dá <code>0.30000000000000004</code>). Por isso o simulador e o conector usam <code>LerDecimal</code>, que separa a parte inteira e os centavos como texto.</li>
       <li><strong>Saldo.</strong> Usar o <code>booked</code> do Borealis no lugar do <code>available</code> é um erro que passa em todo teste "feliz" e aprova pagamento sem dinheiro.</li>
-      <li><strong>Erros.</strong> Um cliente que decide "deu certo" olhando só o status HTTP acha que toda resposta do Cerrado é sucesso, inclusive "SISTEMA INDISPONIVEL". O adaptador do Cerrado precisa ler o <code>codigo</code> e traduzir: <code>00</code> OK, <code>30</code> formato inválido, <code>51</code> conta inexistente ou saldo insuficiente, <code>94</code> NSU duplicado, <code>97</code> excesso de requisições, <code>99</code> sistema indisponível.</li>
+      <li><strong>Erros.</strong> Um cliente que decide "deu certo" olhando só o status HTTP acha que toda resposta do Cerrado é sucesso, inclusive "SISTEMA INDISPONIVEL". O adaptador do Cerrado precisa ler o <code>codigo</code> e traduzir: <code>00</code> OK, <code>25</code> NSU não encontrado (na consulta), <code>30</code> formato inválido, <code>51</code> conta inexistente ou saldo insuficiente, <code>94</code> NSU duplicado, <code>97</code> excesso de requisições, <code>99</code> sistema indisponível.</li>
       <li><strong>Pagamento.</strong> No Borealis o 202 não garante nada: o pagamento pode ser rejeitado depois, e só o webhook conta.</li>
       <li><strong>Repetir e descobrir.</strong> É aqui que a resposta perdida morde. Na Aurora e no Cerrado, repetir com a mesma chave é seguro. No Borealis, repetir paga de novo; o único jeito de saber é consultar pela referência.</li>
     </ul>
@@ -178,7 +178,9 @@ GET /borealis/api/payments?endToEndId=E2E-ANA-120
 POST /cerrado/transferencia
 {"conta":"ana-201","valor":"120,00","favorecido":"loja","nsu":"000123"}
 → 200 {"codigo":"00","mensagem":"OK","protocolo":"cer-00003"}
-  (repetido com o mesmo NSU → 200 {"codigo":"94","mensagem":"NSU DUPLICADO","protocolo":"cer-00003"})</pre>
+  (repetido com o mesmo NSU → 200 {"codigo":"94","mensagem":"NSU DUPLICADO","protocolo":"cer-00003"})
+GET /cerrado/consulta?nsu=000123
+→ 200 {"codigo":"00","mensagem":"OK","protocolo":"cer-00003","codigo_original":"00","mensagem_original":"OK"}</pre>
     <p class="hint">Cada uma destas diferenças existe no mercado. O adaptador de cada banco, no exemplo 01, é uma camada anticorrupção que traduz tudo isto para uma linguagem só: <code>disponivel_centavos</code>, erros classificados (transitório, definitivo, ambíguo) e uma única forma de pedir pagamento.</p>
   </section>
 
@@ -351,7 +353,7 @@ sequenceDiagram
       <li><strong>Repetir às cegas.</strong> O Borealis não tem idempotência: o segundo POST, idêntico, vira outro pagamento. O teste <code>TestBorealisDuplicaSemIdempotencia</code> prova que o simulador faz isso de propósito.</li>
       <li><strong>Consultar antes.</strong> O <code>GET ?endToEndId=</code> devolve o pagamento já existente, e o conector sabe que não deve repetir. Lista vazia quer dizer que o POST não chegou, e aí repetir é seguro. A consulta também passa pelo caos: se ela falhar, o resultado continua desconhecido, e o conector devolve <code>504 resultado-desconhecido</code> para quem chamou.</li>
     </ol>
-    <p>Na Aurora, o mesmo cenário se resolve repetindo o POST com a mesma <code>Idempotency-Key</code>: a segunda chamada devolve 200 com o pagamento original e não debita de novo. No Cerrado, repetir com o mesmo NSU devolve o código 94 com o protocolo original. A página do <a href="01-conector-bancario.html">conector</a> mostra o lado do cliente deste diagrama.</p>
+    <p>Na Aurora, o mesmo cenário se resolve repetindo o POST com a mesma <code>Idempotency-Key</code>: a segunda chamada devolve 200 com o pagamento original e não debita de novo. No Cerrado, repetir com o mesmo NSU devolve o código 94 com o protocolo original, mas não o desfecho: para saber se o original foi aprovado ou recusado, consulta-se <code>GET /cerrado/consulta?nsu=</code>, que devolve o código que o pedido original recebeu (<code>codigo_original</code>). A página do <a href="01-conector-bancario.html">conector</a> mostra o lado do cliente deste diagrama.</p>
     <p>A deduplicação mora em <code>registrar</code>, que os três bancos chamam. Procure duas coisas: a chave é prefixada pelo banco, e tudo (checar a chave, checar o saldo, debitar, guardar) acontece sob uma única trava.</p>
     <div class="bloco"><span class="rotulo">00-bancos-simulados/simulador/servidor.go</span><pre class="codigo" data-regiao="00-bancos-simulados/simulador/servidor.go#registrar">// registrar cria o pagamento e debita a conta. Devolve o pagamento existente se a chave
 // de deduplicação já foi vista. É aqui que mora a diferença entre os bancos: a Aurora passa
@@ -385,6 +387,7 @@ func (s *Servidor) registrar(banco, chave, conta string, centavos int64, destino
 		Destino: destino, Referencia: referencia, Status: StatusRecebido, CriadoEm: time.Now().UTC(),
 	}
 	saldoOk = existe &amp;&amp; saldo &gt;= centavos // conta inexistente conta como "sem saldo"
+	p.semSaldo = !saldoOk
 	if saldoOk {
 		s.saldos[banco][conta] = saldo - centavos
 	}
@@ -611,7 +614,7 @@ flowchart LR
       <li>O caos é aleatório com semente, então as demos são reproduzíveis (a menos da ordem em que requisições concorrentes sorteiam), mas não modela padrões reais como degradação gradual ou janelas de manutenção.</li>
       <li>O <code>PUT /admin/caos</code> substitui o caos inteiro: mandar só <code>{"taxa_erro":0.5}</code> zera a latência e as outras taxas daquele banco. Mande todos os campos que quer manter.</li>
       <li>A Aurora não compara o corpo do pedido com o da chave já vista: a mesma chave com outro valor devolve o pagamento antigo. Uma API real (como a do exemplo 03) recusaria com 422.</li>
-      <li>No Cerrado, repetir com o mesmo NSU diz que o pedido chegou (código 94 e protocolo), mas não se foi aprovado ou recusado.</li>
+      <li>No Cerrado, repetir com o mesmo NSU diz só que o pedido chegou (código 94 e protocolo); o desfecho vem da consulta por NSU. A consulta conhece só a decisão síncrona (aprovado ou sem saldo); uma recusa posterior, depois do 00, não é simulada.</li>
       <li>O extrato filtra pela conta, não pelo banco, e não valida nenhum dos dois: funciona porque os nomes de conta não se repetem, mas <code>/borealis/extratos/...?conta=ana-001</code> listaria pagamentos da Aurora. A tarifa aparece em qualquer extrato, até de conta inexistente.</li>
       <li>Os webhooks são assinados com o horário da geração; os retries reaproveitam a mesma assinatura. Um retry muito atrasado (mais de 5 minutos) seria recusado pelo receptor.</li>
     </ul>

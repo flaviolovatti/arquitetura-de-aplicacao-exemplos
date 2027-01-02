@@ -8,6 +8,7 @@ package resiliencia
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -162,5 +163,30 @@ func TestLimitadorEspalhaAsChamadas(t *testing.T) {
 	// 20 fichas na largada + 10 a 20/s = pelo menos ~500 ms
 	if d := time.Since(inicio); d < 400*time.Millisecond {
 		t.Fatalf("30 chamadas a 20/s terminaram rápido demais: %s", d)
+	}
+}
+
+// Garantia: as métricas usam memória limitada, por mais chamadas que o serviço atenda, e os
+// percentis continuam certos. Como prova: 200 mil latências sorteadas entre 1 e 1000 ms
+// (distribuição uniforme: p50 perto de 500 ms, p99 perto de 990 ms; semente fixa, para o
+// teste dar sempre o mesmo resultado); o número de amostras guardadas não passa do teto e
+// os percentis erram no máximo 3%.
+func TestMetricasTemMemoriaLimitada(t *testing.T) {
+	m := NovasMetricas(nil)
+	sorteio := rand.New(rand.NewPCG(1, 2))
+	for range 200_000 {
+		m.registrarLatencia("x", "saldo", time.Duration(sorteio.IntN(1000)+1)*time.Millisecond)
+	}
+	if n := m.amostrasGuardadas("x", "saldo"); n > tamanhoDaJanela {
+		t.Fatalf("guardou %d amostras; o teto é %d", n, tamanhoDaJanela)
+	}
+	for _, c := range []struct {
+		p        float64
+		esperado time.Duration
+	}{{50, 500 * time.Millisecond}, {99, 990 * time.Millisecond}} {
+		got := m.Percentil("x", "saldo", c.p)
+		if d := got - c.esperado; d < -c.esperado*3/100 || d > c.esperado*3/100 {
+			t.Errorf("p%.0f = %v, esperado %v ± 3%%", c.p, got, c.esperado)
+		}
 	}
 }

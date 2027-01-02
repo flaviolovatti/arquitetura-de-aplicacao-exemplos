@@ -6,6 +6,14 @@ package exemplos.pagamentos.spring;
 import exemplos.pagamentos.aplicacao.Portas.EncerradorDeReserva;
 import exemplos.pagamentos.dominio.Pagamento;
 import exemplos.pagamentos.spring.api.PagamentoController;
+import exemplos.pagamentos.spring.persistencia.Jdbc;
+import exemplos.pagamentos.aplicacao.Portas.ArmazemDeIdempotencia.Situacao;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.time.Clock;
+import java.time.Duration;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import exemplos.pagamentos.aplicacao.CriarPagamento;
@@ -71,6 +79,8 @@ class PagamentosSpringTest {
     @Autowired RelayDoOutbox relay;
     @Autowired PagamentoController controller;
     @Autowired EncerradorQueAnota encerrador;
+    @Autowired JdbcClient jdbc;
+    @Autowired Clock relogio;
 
     // Garantia: o aviso do banco pelo controller, com SQL de verdade (seção 4.6.1). Prova: 200 e 200
     // na repetição, status LIQUIDADO lido do banco, encerrar chamado 2 vezes, 1 evento na outbox;
@@ -103,10 +113,60 @@ class PagamentosSpringTest {
         var segunda = criarPagamento.executar("chave-spring-1", pedido);
 
         assertEquals(primeira, segunda);
-        assertEquals(1, repositorio.todos().size());
-        assertEquals(1, outbox.pendentes(10).size());
-        assertEquals(1, relay.executarUmaVez());
-        assertEquals(0, outbox.pendentes(10).size());
+        // O contexto é compartilhado: outros testes também criam pagamentos, por isso conta só os deste.
+        assertEquals(1, repositorio.todos().stream().filter(p -> p.id().equals(primeira.pagamentoId())).count());
+        assertEquals(1, outbox.pendentes(50).stream().filter(e -> e.pagamentoId().equals(primeira.pagamentoId())).count());
+        relay.executarUmaVez();
+        assertEquals(0, outbox.pendentes(50).size());
+    }
+
+    // Garantia: a repetição devolve a mesma resposta, mesmo depois de o pagamento mudar (contrato
+    // 4.3). Prova: cria pelo controller, o banco avisa LIQUIDADO, e o POST repetido com a mesma chave
+    // e o mesmo corpo devolve 201 com o corpo idêntico ao da primeira resposta (status APROVADO).
+    @Test
+    void repeticaoTardiaDevolveOCorpoDaPrimeiraResposta() {
+        var corpo = new PagamentoController.PedidoJson("aurora", "bia-002", 7_000L, "loja");
+        var primeira = controller.criar("chave-spring-3", corpo);
+        var criado = (PagamentoController.PagamentoJson) primeira.getBody();
+        assertEquals("APROVADO", criado.status());
+
+        // Horas depois: o banco avisa que liquidou. O pagamento muda; a resposta guardada, não.
+        controller.registrarResultado(new PagamentoController.ResultadoJson(criado.referencia(), "LIQUIDADO", null));
+        assertEquals(Pagamento.Status.LIQUIDADO, repositorio.porId(criado.id()).orElseThrow().status());
+
+        var repeticao = controller.criar("chave-spring-3", corpo);
+        assertEquals(201, repeticao.getStatusCode().value());
+        assertEquals(primeira.getHeaders().getLocation(), repeticao.getHeaders().getLocation());
+        assertEquals(criado, repeticao.getBody());
+    }
+
+    // Garantia: perder o INSERT para um dono que libera a chave logo em seguida não vira 500.
+    // Prova: um JdbcClient "com corrida" faz o dono liberar a chave exatamente entre o INSERT que
+    // falhou e o SELECT; o segundo pedido recebe Nova (tentou o INSERT de novo e ganhou a chave).
+    @Test
+    void chaveLiberadaEntreOInsertEOSelect() {
+        var dono = new Jdbc.Idempotencia(jdbc, relogio, Duration.ofSeconds(30));
+        assertEquals(new Situacao.Nova(), dono.iniciar("chave-spring-4", "h"));
+
+        // Proxy: um JdbcClient que repassa tudo ao de verdade, mas, no primeiro SELECT, antes deixa o
+        // dono liberar a chave. É a janela de corrida, reproduzida sem threads nem sleep.
+        var liberou = new AtomicBoolean();
+        var comCorrida = (JdbcClient) Proxy.newProxyInstance(JdbcClient.class.getClassLoader(), new Class<?>[]{JdbcClient.class},
+                (proxy, metodo, args) -> {
+                    if (metodo.getName().equals("sql") && ((String) args[0]).startsWith("SELECT") && liberou.compareAndSet(false, true)) {
+                        dono.liberar("chave-spring-4");
+                    }
+                    try {
+                        return metodo.invoke(jdbc, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+        var segundo = new Jdbc.Idempotencia(comCorrida, relogio, Duration.ofSeconds(30));
+
+        assertEquals(new Situacao.Nova(), segundo.iniciar("chave-spring-4", "h"));
+        assertEquals(true, liberou.get()); // a corrida aconteceu mesmo
+        assertEquals(new Situacao.EmAndamento(), dono.iniciar("chave-spring-4", "h")); // agora a chave é do segundo
     }
 
     // Garantia: as fronteiras entre api, persistencia, integracao e configuracao. Prova: o Spring

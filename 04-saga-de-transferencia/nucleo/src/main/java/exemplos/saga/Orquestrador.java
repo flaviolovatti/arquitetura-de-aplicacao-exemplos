@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 
 /**
  * Saga orquestrada, escrita à mão. Um orquestrador conduz os passos em ordem, grava o estado
@@ -148,13 +149,36 @@ public final class Orquestrador {
                     repositorio.salvar(e);
                     return e;
                 }
-                // Antes do pivô (ou no pivô): desistir e desfazer. Grava COMPENSANDO antes de
-                // compensar, para que uma queda durante a compensação seja retomada compensando.
-                e.motivoDaFalha = passo.nome() + ": " + falha.getMessage();
-                e.status = Status.COMPENSANDO;
-                e.historico.add("falhou em " + passo.nome() + " -> compensando");
-                repositorio.salvar(e);
-                break;
+                boolean pivoConfirmado = false;
+                if (passo.natureza() == Natureza.PIVO && falha instanceof FalhaTransitoria) {
+                    // Timeout no pivô é falha ambígua: o crédito pode ter acontecido. Compensar às
+                    // cegas estornaria a origem com o destino já creditado (dinheiro criado). O
+                    // crédito não tem "desfazer", então a dúvida se resolve perguntando ao banco.
+                    Optional<String> credito;
+                    try {
+                        credito = repetirAteDar(() -> bancos.consultar(e.pedido.bancoDestino(), e.chave("creditar")));
+                    } catch (FalhaTransitoria semResposta) {
+                        e.historico.add("crédito sem resposta e consulta fora do ar; será retomado");
+                        repositorio.salvar(e);
+                        return e;
+                    }
+                    if (credito.isPresent()) {
+                        e.idCredito = credito.get();
+                        e.historico.add("crédito sem resposta; a consulta pela chave confirmou " + e.idCredito);
+                        pivoConfirmado = true; // o pivô passou: segue como um passo que deu certo
+                    } else {
+                        e.historico.add("crédito sem resposta; a consulta pela chave diz que não aconteceu");
+                    }
+                }
+                if (!pivoConfirmado) {
+                    // Antes do pivô (ou no pivô): desistir e desfazer. Grava COMPENSANDO antes de
+                    // compensar, para que uma queda durante a compensação seja retomada compensando.
+                    e.motivoDaFalha = passo.nome() + ": " + falha.getMessage();
+                    e.status = Status.COMPENSANDO;
+                    e.historico.add("falhou em " + passo.nome() + " -> compensando");
+                    repositorio.salvar(e);
+                    break;
+                }
             }
             if (e.proximoPasso == cairDepoisDoPasso) {
                 cairDepoisDoPasso = -1;
@@ -198,15 +222,18 @@ public final class Orquestrador {
 
     /**
      * Executa um passo, passando a chave de idempotência do passo ({@code idDoPedido:passo}) e
-     * guardando no estado o id que o sistema externo devolveu. É esse id que a compensação usa
-     * depois (estornar precisa do id do débito; liberar, do id da reserva).
+     * guardando no estado o que a compensação vai precisar depois: o id da reserva (liberar
+     * precisa dele) e a marca de que o débito foi tentado (o estorno usa a chave do débito).
      */
     private void executar(String passo, Estado e) {
         Pedido p = e.pedido;
         // switch com "->": cada caso é uma expressão ou bloco, sem "break" e sem cair no caso seguinte.
         switch (passo) {
             case "reservar" -> e.idReserva = risco.reservar(e.chave(passo), p.bancoOrigem(), p.contaOrigem(), p.centavos());
-            case "debitar" -> e.idDebito = bancos.debitar(e.chave(passo), p.bancoOrigem(), p.contaOrigem(), p.centavos());
+            // estornoPendente é marcado ANTES de chamar o banco: se a resposta se perder (timeout
+            // com o débito feito), a compensação ainda sabe que precisa estornar, e estorna pela
+            // chave do débito, sem precisar do id que não chegou.
+            case "debitar" -> { e.estornoPendente = true; bancos.debitar(e.chave(passo), p.bancoOrigem(), p.contaOrigem(), p.centavos()); }
             case "creditar" -> e.idCredito = bancos.creditar(e.chave(passo), p.bancoDestino(), p.contaDestino(), p.centavos());
             case "lancar" -> ledger.lancar(e.chave(passo), p.bancoOrigem() + "/" + p.contaOrigem(), p.bancoDestino() + "/" + p.contaDestino(), p.centavos());
             // A reserva encerrada deixa de ser compensável: zerar o id impede que uma compensação
@@ -224,13 +251,15 @@ public final class Orquestrador {
      */
     private void compensar(Estado e) {
         try {
-            // Um id preenchido quer dizer "este passo aconteceu e ainda não foi desfeito".
-            if (e.idDebito != null) {
-                repetirAteDar(() -> bancos.estornar(e.chave("estornar"), e.pedido.bancoOrigem(), e.idDebito));
-                e.historico.add("compensado: estorno do débito " + e.idDebito);
-                e.idDebito = null;       // zerado e gravado: uma retomada não estorna duas vezes
+            // O débito foi tentado: pode ter acontecido mesmo sem resposta. O estorno referencia o
+            // débito pela chave dele; se o débito não existiu, o banco não faz nada e anula a chave.
+            if (e.estornoPendente) {
+                repetirAteDar(() -> bancos.estornar(e.chave("estornar"), e.pedido.bancoOrigem(), e.chave("debitar")));
+                e.historico.add("compensado: estorno do débito " + e.chave("debitar"));
+                e.estornoPendente = false; // zerado e gravado: uma retomada não estorna duas vezes
                 repositorio.salvar(e);
             }
+            // Um id preenchido quer dizer "a reserva está aberta e ainda não foi liberada".
             if (e.idReserva != null) {
                 repetirAteDar(() -> risco.liberar(e.chave("liberar"), e.idReserva));
                 e.historico.add("compensado: reserva " + e.idReserva + " liberada");
@@ -252,11 +281,18 @@ public final class Orquestrador {
      * tentativas. O teto no deslocamento ({@code Math.min(i, 6)}) limita a espera a 320 ms.
      */
     private void repetirAteDar(Runnable r) {
-        RuntimeException ultima = null;
+        repetirAteDar(() -> {
+            r.run();
+            return null;
+        });
+    }
+
+    /** O mesmo, para uma operação que devolve um valor (a consulta pela chave). */
+    private <T> T repetirAteDar(Supplier<T> operacao) {
+        FalhaTransitoria ultima = null;
         for (int i = 0; i < tentativas * 3; i++) {
             try {
-                r.run();
-                return;
+                return operacao.get();
             } catch (FalhaTransitoria t) {
                 ultima = t;
                 dormir(5L << Math.min(i, 6));

@@ -28,11 +28,11 @@ pub enum Etapa {
     MuitosParaUm,
 }
 
-/// O que aconteceu com cada linha: um enum com quatro formas, cada uma com os dados que
+/// O que aconteceu com cada linha: um enum com cinco formas, cada uma com os dados que
 /// fazem sentido para ela. Um par conciliado tem as duas pontas; "só no banco" tem só a linha
 /// do banco. Não existe como montar um `SoNoBanco` com linha do ledger: o tipo impede.
 /// O relatório (main.rs) faz `match` sobre isto e o compilador garante que nenhum caso fica
-/// sem tratamento. Só os três últimos são pendências.
+/// sem tratamento. Todos menos `Conciliado` são pendências.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resultado {
     /// Par encontrado. `ledger` é um `Vec` porque na etapa em lote uma linha do banco corresponde
@@ -44,6 +44,11 @@ pub enum Resultado {
     SoNoBanco(LinhaDoExtrato),
     /// Nós temos, o banco não (ainda não liquidou, ou falhou sem avisar).
     SoNoLedger(LinhaDoLedger),
+    /// O banco tem, mas ainda não contabilizou (`Sts` diferente de `BOOK`, em geral `PDNG`).
+    /// Não entra em nenhuma etapa: um pendente pode ser desfeito pelo banco, então casá-lo
+    /// diria "pago" para um pagamento que talvez não aconteça. Fica à parte, com o status, para
+    /// que quem investiga ligue esta linha ao "só no ledger" do mesmo pagamento, se houver.
+    NaoContabilizadoNoBanco(LinhaDoExtrato),
 }
 
 // <regiao conciliar>
@@ -62,6 +67,9 @@ pub fn conciliar(banco: Vec<LinhaDoExtrato>, ledger: Vec<LinhaDoLedger>) -> Vec<
     let mut livres_ledger: Vec<Option<LinhaDoLedger>> = ledger.into_iter().map(Some).collect();
     // Linhas do banco que a etapa 1 não casou; seguem para a etapa 2.
     let mut livres_banco: Vec<LinhaDoExtrato> = Vec::new();
+    // Antes de tudo, separa o que o banco ainda não efetivou. `partition` divide o Vec em dois
+    // pela condição: os contabilizados seguem para as etapas, os outros viram pendência.
+    let (banco, nao_contabilizados): (Vec<_>, Vec<_>) = banco.into_iter().partition(LinhaDoExtrato::contabilizado);
 
     // Etapa 1: exata, pela referência ponta a ponta. Um índice por referência evita comparar
     // cada linha do banco com todas as do ledger (O(n·m) vira O(n+m)): com 500 mil linhas de
@@ -155,6 +163,7 @@ pub fn conciliar(banco: Vec<LinhaDoExtrato>, ledger: Vec<LinhaDoLedger>) -> Vec<
     // O que sobrou vira pendência. `Resultado::SoNoBanco` usado como função embrulha cada
     // linha; `flatten` num iterador de Option pula os None (os lançamentos já casados).
     resultados.extend(sem_par.into_iter().map(Resultado::SoNoBanco));
+    resultados.extend(nao_contabilizados.into_iter().map(Resultado::NaoContabilizadoNoBanco));
     resultados.extend(livres_ledger.into_iter().flatten().map(Resultado::SoNoLedger));
     resultados
 }
@@ -212,7 +221,7 @@ mod testes {
 
     // Atalhos para montar linhas de teste com só o que importa (referência, valor, data).
     fn b(e2e: Option<&str>, valor: i64, data: &str) -> LinhaDoExtrato {
-        LinhaDoExtrato { ntry_ref: "n".into(), valor_centavos: valor, data: data.into(), end_to_end_id: e2e.map(Into::into), informacao: String::new() }
+        LinhaDoExtrato { ntry_ref: "n".into(), valor_centavos: valor, data: data.into(), end_to_end_id: e2e.map(Into::into), informacao: String::new(), status: "BOOK".into() }
     }
 
     fn l(r: &str, valor: i64, data: &str) -> LinhaDoLedger {

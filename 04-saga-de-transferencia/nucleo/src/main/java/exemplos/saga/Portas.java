@@ -1,5 +1,7 @@
 package exemplos.saga;
 
+import java.util.Optional;
+
 /**
  * O que a saga de transferência precisa do mundo lá fora. Todas as operações recebem uma
  * chave de idempotência: numa saga, qualquer passo pode ser executado mais de uma vez
@@ -56,11 +58,27 @@ public final class Portas {
         /** Debita a conta de origem. Devolve o id da operação no banco. */
         String debitar(String chave, String banco, String conta, long centavos);
 
-        /** Devolve um débito já feito (estorno). */
-        void estornar(String chave, String banco, String idOperacao);
+        /**
+         * Estorna o débito feito com a chave {@code chaveDoDebito}. O débito é referenciado pela
+         * chave, e não pelo id que o banco devolveu, porque esse id pode nunca ter chegado: se a
+         * resposta do débito se perdeu (timeout), o orquestrador não sabe se houve débito, mas
+         * sabe a chave que usou. Se não houver débito com essa chave, o estorno não faz nada e a
+         * chave fica anulada: um débito atrasado que chegue depois com ela é recusado. É o mesmo
+         * desenho do "estorno por referência à transação original" dos bancos e das redes de
+         * cartão (a "reversal" da ISO 8583), usado justamente quando a resposta não chegou.
+         */
+        void estornar(String chave, String banco, String chaveDoDebito);
 
         /** Credita a conta de destino. Devolve o id da operação no banco. É o pivô da saga. */
         String creditar(String chave, String banco, String conta, long centavos);
+
+        /**
+         * Consulta pela chave se uma operação aconteceu, e devolve o id dela. Se não aconteceu, a
+         * chave fica anulada (uma requisição atrasada com ela é recusada), para que o "não
+         * aconteceu" desta resposta continue verdadeiro depois. Serve para resolver a falha ambígua
+         * de um passo que não tem como ser desfeito, como o crédito (o pivô).
+         */
+        Optional<String> consultar(String banco, String chave);
     }
 
     /** Lançamento contábil no ledger (exemplo 05). */

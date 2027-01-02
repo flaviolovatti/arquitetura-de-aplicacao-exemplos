@@ -13,7 +13,7 @@
 //! Se aplicasse antes de gravar e a gravação falhasse, a memória mostraria um saldo que o
 //! log não tem, e o próximo replay "desfaria" o lançamento sem ninguém perceber.
 
-use crate::armazem::{ArmazemDeEventos, ConflitoDeVersao};
+use crate::armazem::{ArmazemDeEventos, ConflitoDeVersao, ErroDoArmazem};
 use crate::dinheiro::Centavos;
 use crate::eventos::{Evento, Natureza};
 use crate::lancamento::{ErroDeLancamento, LancamentoBalanceado, Partida};
@@ -32,6 +32,8 @@ pub enum ErroDoLedger {
     SaldoFicariaNegativo { conta: String, saldo_atual: Centavos, efeito: Centavos },
     /// Outro comando gravou antes (ver `armazem.rs`). Quem chama relê e decide de novo.
     Conflito(ConflitoDeVersao),
+    /// O armazém não conseguiu gravar no disco. Não adianta reler e repetir.
+    Disco(String),
     /// O erro veio da validação do lançamento (ex.: estouro na soma).
     Lancamento(ErroDeLancamento),
 }
@@ -45,6 +47,7 @@ impl fmt::Display for ErroDoLedger {
                 write!(f, "{conta} ficaria negativa (saldo {saldo_atual}, movimento {efeito})")
             }
             Self::Conflito(c) => write!(f, "conflito de versão: esperava {}, atual {}", c.esperada, c.atual),
+            Self::Disco(m) => write!(f, "falha ao gravar eventos: {m}"),
             Self::Lancamento(e) => write!(f, "{e}"),
         }
     }
@@ -53,11 +56,14 @@ impl fmt::Display for ErroDoLedger {
 impl std::error::Error for ErroDoLedger {}
 
 // `From` ensina a converter um tipo em outro. É o que permite ao `?` em `gravar` receber um
-// `ConflitoDeVersao` do armazém e devolvê-lo já embrulhado como `ErroDoLedger::Conflito`.
-/// Converte o conflito do armazém no erro do ledger.
-impl From<ConflitoDeVersao> for ErroDoLedger {
-    fn from(c: ConflitoDeVersao) -> Self {
-        ErroDoLedger::Conflito(c)
+// `ErroDoArmazem` e devolvê-lo já embrulhado como `ErroDoLedger::Conflito` ou `::Disco`.
+/// Converte o erro do armazém no erro do ledger, mantendo separados conflito e disco.
+impl From<ErroDoArmazem> for ErroDoLedger {
+    fn from(e: ErroDoArmazem) -> Self {
+        match e {
+            ErroDoArmazem::Conflito(c) => ErroDoLedger::Conflito(c),
+            ErroDoArmazem::Disco(m) => ErroDoLedger::Disco(m),
+        }
     }
 }
 
@@ -273,7 +279,7 @@ impl<A: ArmazemDeEventos> Ledger<A> {
 
     /// Grava com a versão que o estado em memória leu e, só se deu certo, aplica.
     fn gravar(&mut self, eventos: Vec<Evento>) -> Result<(), ErroDoLedger> {
-        // O `?` devolve o `ConflitoDeVersao` já convertido em `ErroDoLedger` (pelo `From`
+        // O `?` devolve o `ErroDoArmazem` já convertido em `ErroDoLedger` (pelo `From`
         // acima) e sai antes de aplicar: o estado em memória fica igual ao log.
         self.armazem.anexar(self.estado.versao(), &eventos)?;
         for e in &eventos {

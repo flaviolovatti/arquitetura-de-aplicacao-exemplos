@@ -56,6 +56,12 @@ public class PagamentoController {
             return new PagamentoJson(p.id(), p.banco(), p.conta(), p.valorCentavos(), p.destino(), p.referencia(),
                     p.status().name(), p.motivo());
         }
+
+        /** O pagamento como a Resposta guardada o descreve: status e motivo do momento em que ela foi gravada. */
+        static PagamentoJson de(Pagamento p, Resposta r) {
+            return new PagamentoJson(p.id(), p.banco(), p.conta(), p.valorCentavos(), p.destino(), p.referencia(),
+                    r.estado(), r.detalhe());
+        }
     }
 
     /** Corpo do aviso do banco, como o receptor de webhooks (exemplo 06) repassa. */
@@ -94,11 +100,17 @@ public class PagamentoController {
             };
             return problema(HttpStatus.valueOf(r.status()), tipo, r.detalhe());
         }
-        // Relê o pagamento para montar o corpo. Atenção: numa repetição tardia, isto mostra o estado
-        // ATUAL (ex.: LIQUIDADO), e não o corpo da primeira resposta; o status (201) e o id são os mesmos.
+        // <regiao corpo-da-repeticao>
+        // O corpo sai da Resposta, que numa repetição é a guardada junto da chave, na mesma
+        // transação que criou o pagamento: status e motivo são os da primeira resposta, mesmo que o
+        // pagamento já tenha liquidado. Se o corpo viesse do pagamento relido, uma repetição horas
+        // depois veria LIQUIDADO e o cliente não saberia o que a primeira tentativa respondeu.
+        // A releitura só completa o que nunca muda depois de criado: banco, conta, valor, destino e
+        // referência (os quatro primeiros são também os do pedido, que o hash da chave garante iguais).
         return repositorio.porId(r.pagamentoId())
-                .<ResponseEntity<?>>map(p -> ResponseEntity.created(URI.create("/v1/pagamentos/" + p.id())).body(PagamentoJson.de(p)))
+                .<ResponseEntity<?>>map(p -> ResponseEntity.created(URI.create("/v1/pagamentos/" + p.id())).body(PagamentoJson.de(p, r)))
                 .orElseGet(() -> ResponseEntity.status(r.status()).body(r));
+        // </regiao corpo-da-repeticao>
     }
 
     // <regiao endpoint-resultado>

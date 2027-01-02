@@ -606,7 +606,7 @@ static void resultadoDoBanco() {
         <tr><td><code>schema.sql</code>, <code>application.yml</code></td><td>as tabelas; portas, timeouts, perfis</td><td>—</td></tr>
       </tbody>
     </table></div>
-    <div class="nota">O CI compila e testa este módulo com <code>./mvnw -Pframeworks verify</code>: o teste sobe o contexto com H2, cria um pagamento, registra o resultado do banco pelo controller e confere a tabela e a outbox. Outro teste usa <code>MockRestServiceServer</code> para conferir que o cliente da Risk Engine trata 404 ao encerrar como feito e 503 como erro.</div>
+    <div class="nota">O CI compila e testa este módulo com <code>./mvnw -Pframeworks verify</code>: o teste sobe o contexto com H2, cria um pagamento, registra o resultado do banco pelo controller e confere a tabela e a outbox, a repetição tardia e a corrida no <code>iniciar</code>. Outro teste usa <code>MockRestServiceServer</code> para conferir que o cliente da Risk Engine trata 404 ao encerrar como feito e 503 como erro.</div>
     <p>Os dois trechos abaixo são o SQL que sustenta as garantias. À esquerda, a idempotência: procure o <code>catch (DuplicateKeyException)</code>, que é o "perdi o INSERT, vamos ver em que estado a chave está", e o UPDATE com <code>AND iniciada_em = :antes</code>, que deixa só um pedido assumir uma chave abandonada. À direita, o controle otimista: o <code>WHERE id = :id AND versao = :versao</code> e o teste de <code>linhas == 0</code>.</p>
     <div class="codigo-par">
       <div class="bloco"><span class="rotulo">app-spring: Jdbc.java</span><pre class="codigo" data-regiao="03-api-de-pagamentos/app-spring/src/main/java/exemplos/pagamentos/spring/persistencia/Jdbc.java#idempotencia-jdbc">// A tabela chave_idempotencia. iniciar roda FORA de transação (autocommit): o INSERT da chave
@@ -614,17 +614,24 @@ static void resultadoDoBanco() {
 public record Idempotencia(JdbcClient jdbc, Clock relogio, Duration prazoDeAndamento) implements ArmazemDeIdempotencia {
     @Override
     public Situacao iniciar(String chave, String hash) {
-        try {
-            // A chave primária faz o trabalho pesado: de N inserts simultâneos, um ganha.
-            jdbc.sql("INSERT INTO chave_idempotencia (chave, hash_pedido, iniciada_em) VALUES (:c, :h, :t)")
-                    .param("c", chave).param("h", hash).param("t", ts(relogio.instant())).update();
-            return new Situacao.Nova();
-        } catch (DuplicateKeyException jaExiste) { // outro pedido já tinha a chave: ver em que estado ela está
-            // single(): exatamente uma linha. Se o dono da chave a liberou neste meio-tempo, não há
-            // linha, single() lança exceção e o cliente recebe 500 (raro; repetir resolve).
-            return jdbc.sql("SELECT * FROM chave_idempotencia WHERE chave = :c").param("c", chave)
-                    .query((rs, i) -&gt; situacao(rs, chave, hash)).single();
+        // Poucas voltas bastam: cada volta extra exige que outro pedido pegue e libere a chave
+        // exatamente entre o nosso INSERT e o nosso SELECT.
+        for (int tentativa = 1; tentativa &lt;= 3; tentativa++) {
+            try {
+                // A chave primária faz o trabalho pesado: de N inserts simultâneos, um ganha.
+                jdbc.sql("INSERT INTO chave_idempotencia (chave, hash_pedido, iniciada_em) VALUES (:c, :h, :t)")
+                        .param("c", chave).param("h", hash).param("t", ts(relogio.instant())).update();
+                return new Situacao.Nova();
+            } catch (DuplicateKeyException jaExiste) { // outro pedido já tinha a chave: ver em que estado ela está
+                // optional(), e não single(): se o dono da chave a liberou (a operação dele falhou)
+                // entre o nosso INSERT e este SELECT, não há linha. A chave está livre: volta e
+                // tenta o INSERT de novo, em vez de estourar exceção e devolver 500 ao cliente.
+                Optional&lt;Situacao&gt; s = jdbc.sql("SELECT * FROM chave_idempotencia WHERE chave = :c").param("c", chave)
+                        .query((rs, i) -&gt; situacao(rs, chave, hash)).optional();
+                if (s.isPresent()) return s.get();
+            }
         }
+        return new Situacao.EmAndamento(); // a chave não para quieta: 409, e o cliente repete depois
     }
 
     /** Decide a Situacao a partir da linha lida: corpo diferente, concluída, abandonada ou em andamento. */
@@ -660,6 +667,17 @@ public void atualizar(Pagamento p) {
 }</pre></div>
     </div>
     <p>Sem a chave primária, a idempotência precisaria de um <code>SELECT</code> seguido de <code>INSERT</code>, e dois pedidos simultâneos passariam os dois pelo <code>SELECT</code> antes de qualquer um inserir. Sem a versão no <code>WHERE</code>, dois avisos simultâneos gravariam os dois e o último sobrescreveria o primeiro em silêncio: um LIQUIDADO e um REJEITADO chegando juntos deixariam os dois eventos na outbox e só um dos status na tabela.</p>
+    <p>Há uma janela menor no <code>iniciar</code>: o pedido perde o INSERT e, antes do SELECT, o dono da chave a libera (a Risk Engine falhou para ele). Não sobra linha para ler. Por isso o SELECT termina em <code>optional()</code>, e não em <code>single()</code>, que lançaria exceção e viraria 500: sem linha, a chave está livre, e o laço tenta o INSERT de novo. O teste <code>chaveLiberadaEntreOInsertEOSelect</code> reproduz essa ordem com um <code>JdbcClient</code> que libera a chave exatamente entre as duas consultas.</p>
+    <p>A última peça da idempotência está no controller. O corpo do 201 sai da <code>Resposta</code> que o caso de uso devolve, e numa repetição ela é a guardada junto da chave, na transação que criou o pagamento. Por isso uma repetição horas depois recebe o mesmo corpo da primeira, com <code>APROVADO</code>, mesmo que o pagamento já tenha liquidado; o estado atual é o <code>GET /v1/pagamentos/{id}</code> que mostra. O teste <code>repeticaoTardiaDevolveOCorpoDaPrimeiraResposta</code> cria, liquida e repete.</p>
+    <div class="bloco"><span class="rotulo">app-spring: PagamentoController.java</span><pre class="codigo" data-regiao="03-api-de-pagamentos/app-spring/src/main/java/exemplos/pagamentos/spring/api/PagamentoController.java#corpo-da-repeticao">// O corpo sai da Resposta, que numa repetição é a guardada junto da chave, na mesma
+// transação que criou o pagamento: status e motivo são os da primeira resposta, mesmo que o
+// pagamento já tenha liquidado. Se o corpo viesse do pagamento relido, uma repetição horas
+// depois veria LIQUIDADO e o cliente não saberia o que a primeira tentativa respondeu.
+// A releitura só completa o que nunca muda depois de criado: banco, conta, valor, destino e
+// referência (os quatro primeiros são também os do pedido, que o hash da chave garante iguais).
+return repositorio.porId(r.pagamentoId())
+        .&lt;ResponseEntity&lt;?&gt;&gt;map(p -&gt; ResponseEntity.created(URI.create("/v1/pagamentos/" + p.id())).body(PagamentoJson.de(p, r)))
+        .orElseGet(() -&gt; ResponseEntity.status(r.status()).body(r));</pre></div>
     <p>Agora as saídas para a rede. À esquerda, o cliente da Risk Engine com <code>RestClient</code>: procure o <code>onStatus(s -&gt; s.value() == 404, ...)</code> com o tratador vazio, que transforma "reserva não existe" em sucesso, e o <code>default</code> do <code>switch</code>, que trata qualquer decisão desconhecida como revisão, nunca como aprovação. À direita, o publicador Kafka: a chave da mensagem é <code>e.pagamentoId()</code> e o <code>.get(5, TimeUnit.SECONDS)</code> espera a confirmação do broker.</p>
     <div class="codigo-par">
       <div class="bloco"><span class="rotulo">app-spring: Integracoes.java</span><pre class="codigo" data-regiao="03-api-de-pagamentos/app-spring/src/main/java/exemplos/pagamentos/spring/integracao/Integracoes.java#cliente-risco">/**
@@ -821,7 +839,6 @@ public ResponseEntity&lt;?&gt; registrarResultado(@RequestBody ResultadoJson cor
     <ul>
       <li><strong>Reserva órfã.</strong> Se a Risk Engine aprovar e a transação falhar, a chave é liberada, mas a reserva continua aberta na Risk Engine. Ela só é reaproveitada se o app repetir com a mesma chave. Um app que desiste deixa o valor bloqueado; a defesa comum é a Risk Engine expirar sozinha reservas sem pagamento depois de um prazo.</li>
       <li><strong>Reserva pendente além das tentativas.</strong> Se a Risk Engine ficar fora mais do que as 5 tentativas do receptor, o aviso vai para a DLQ e a reserva fica aberta até alguém reprocessar (exercício básico abaixo).</li>
-      <li><strong>O corpo da repetição no app-spring.</strong> O controller relê o pagamento para montar o corpo do 201. Uma repetição horas depois recebe o mesmo status e o mesmo id, mas o estado atual (por exemplo, <code>LIQUIDADO</code>), e não o corpo exato da primeira resposta. O núcleo guarda a resposta original; só o controller não a usa.</li>
       <li><strong>Um relay só.</strong> Dois relays rodando juntos publicariam os mesmos eventos duas vezes. O exercício com <code>FOR UPDATE SKIP LOCKED</code> resolve.</li>
       <li><strong>O aviso não traz o motivo.</strong> O receptor (06) não envia o campo <code>motivo</code>, porque o webhook do banco não o traz; um REJEITADO chega com motivo vazio. E o receptor ignora o <code>Retry-After</code>: repete no seu próprio ritmo.</li>
     </ul>
@@ -842,7 +859,6 @@ public ResponseEntity&lt;?&gt; registrarResultado(@RequestBody ResultadoJson cor
     <div class="exercicio"><span class="nivel">básico</span><p>Hoje, se a Risk Engine ficar fora do ar por mais tempo que as tentativas do receptor, a reserva fica aberta e o aviso vai para a DLQ do receptor. Grave um pedido de encerramento na outbox, junto com a mudança de status, e deixe um relay encerrar as reservas pendentes.</p><p><strong>Por onde começar:</strong> em <code>RegistrarResultadoDoBanco.executar</code>, dentro do <code>transacao.executar</code>, grave um segundo evento (por exemplo, tipo <code>EncerrarReserva</code> com o id da reserva). Crie um <code>Publicador</code> que, para esse tipo, chama o <code>EncerradorDeReserva</code> em vez do Kafka. Teste copiando <code>riscoForaDoAr</code> em <code>RegistrarResultadoDoBancoTest</code>: com a Risk Engine de volta, basta rodar o relay, sem nova entrega do receptor.</p></div>
     <div class="exercicio"><span class="nivel">médio</span><p>Faça dois relays rodarem juntos sem publicar o mesmo evento duas vezes, com <code>SELECT ... FOR UPDATE SKIP LOCKED</code> no Postgres.</p><p><strong>Por onde começar:</strong> o comentário em <code>Jdbc.TabelaOutbox.pendentes</code>. O <code>FOR UPDATE</code> só trava dentro de uma transação, então <code>executarUmaVez</code> precisa rodar inteiro dentro de uma (ou em lotes, um por transação). Cuidado: publicar com a transação aberta é chamada de rede dentro de transação; meça quanto tempo o lote leva. Teste com Testcontainers, porque o H2 não se comporta igual.</p></div>
     <div class="exercicio"><span class="nivel">médio</span><p>Troque o <code>schema.sql</code> por migrações Flyway e adicione um teste com Testcontainers (Postgres e Redpanda).</p><p><strong>Por onde começar:</strong> mova o conteúdo de <code>schema.sql</code> para <code>db/migration/V1__inicial.sql</code>, adicione a dependência do Flyway e desligue <code>spring.sql.init.mode</code>. Depois copie <code>PagamentosSpringTest</code> para um teste que sobe os contêineres com <code>@ServiceConnection</code> e ativa o perfil <code>kafka</code>.</p></div>
-    <div class="exercicio"><span class="nivel">médio</span><p>Faça a repetição no app-spring devolver exatamente o corpo da primeira resposta, e não o estado atual do pagamento.</p><p><strong>Por onde começar:</strong> no método <code>criar</code> do <code>PagamentoController</code>, o trecho que relê o pagamento. A <code>Resposta</code> guardada tem id e estado; decida se guarda o corpo JSON inteiro na tabela <code>chave_idempotencia</code> (uma coluna a mais) ou se monta o corpo só com o que a <code>Resposta</code> tem.</p></div>
     <div class="exercicio"><span class="nivel">avançado</span><p>Publique o contrato com OpenAPI (springdoc) e gere um teste de contrato consumidor com Pact para a saga.</p><p><strong>Por onde começar:</strong> adicione o springdoc ao <code>app-spring</code> e confira em <code>/v3/api-docs</code> se o contrato gerado bate com a seção 4.3 da especificação. Para o Pact, o consumidor é quem escreve o contrato: comece pelo lado da saga, descrevendo o evento <code>PagamentoAprovado</code> que ela espera (seção 4.4).</p></div>
   </section>
 

@@ -54,6 +54,7 @@
         <tr><td>Passo compensável, pivô, repetível</td><td>As três naturezas de passo (termos de Chris Richardson, no livro <em>Microservices Patterns</em>). Compensável tem "desfazer". Pivô é o ponto sem volta: se der certo, a saga tem que terminar. Repetível vem depois do pivô e só falha por indisponibilidade, então é repetido até dar.</td><td>lista <code>PASSOS</code> no <code>Orquestrador</code></td></tr>
         <tr><td>Orquestração × coreografia</td><td>Duas formas de conduzir uma saga. Na orquestração, um componente central (o orquestrador) chama cada passo e decide o próximo. Na coreografia, não há centro: cada serviço reage a um evento e publica o seu. Este exemplo é orquestrado.</td><td>tabela de comparação, exercício médio</td></tr>
         <tr><td>Falha transitória × definitiva</td><td>Transitória é técnica e pode passar sozinha (timeout, 503, banco fora do ar): vale tentar de novo. Definitiva é de negócio (saldo insuficiente, conta encerrada): tentar de novo dá o mesmo erro. Distinguir as duas é o que permite decidir sozinho entre "repetir" e "compensar".</td><td><code>Portas.FalhaTransitoria</code>, <code>Portas.FalhaDefinitiva</code></td></tr>
+        <tr><td>Falha ambígua</td><td>A resposta não chegou (timeout, conexão caída) e não se sabe se o efeito aconteceu. Não é nem "deu certo" nem "não deu": tratar como "não aconteceu" perde dinheiro; tratar como "aconteceu" também. Resolve-se pela chave do passo: estornando pela chave, ou perguntando ao banco pela chave.</td><td><code>Bancos.estornar</code>, <code>Bancos.consultar</code></td></tr>
         <tr><td>Retry com backoff exponencial</td><td>Tentar de novo esperando cada vez mais entre as tentativas (5 ms, 10 ms, 20 ms... no núcleo; 200 ms, 400 ms, 800 ms no Temporal). Esperar dá tempo ao sistema de voltar; esperar cada vez mais evita afogar um serviço que já está com problema.</td><td><code>executarComRetry</code>, <code>RetryOptions</code></td></tr>
         <tr><td>Idempotência e chave de idempotência</td><td>Uma operação é idempotente quando fazê-la duas vezes tem o mesmo efeito de fazê-la uma. Para um débito isso não vale naturalmente; vale se o pedido levar uma chave e o banco guardar "esta chave já foi feita, o resultado foi deb-1". Aqui a chave é <code>idDoPedido:passo</code>, por exemplo <code>trf-001:debitar</code>: igual em toda repetição daquele passo, diferente entre passos.</td><td><code>Estado.chave</code>, todos os métodos das <code>Portas</code></td></tr>
         <tr><td>Estado persistido da saga</td><td>Um registro gravado fora da memória do processo (numa tabela, em produção) dizendo em que passo a saga está e os ids do que já foi feito. É o que sobrevive quando o processo morre e permite a alguém continuar.</td><td><code>Transferencia.Estado</code>, <code>RepositorioDeSagas</code></td></tr>
@@ -127,7 +128,7 @@ stateDiagram-v2
 
   <section>
     <h2>Orquestrador feito à mão</h2>
-    <p>Primeiro, o problema. À esquerda, a versão ingênua: procure onde fica guardado o fato de que o débito aconteceu. Só na variável local <code>debito</code>. Repare também nos <code>UUID.randomUUID()</code> passados como chave: uma chave nova em cada chamada é o mesmo que nenhuma chave. À direita, a primeira peça da solução: o <code>Estado</code>, um objeto que vai para o repositório depois de cada passo. Procure os campos <code>proximoPasso</code> (onde retomar) e <code>idDebito</code>/<code>idReserva</code> (o que desfazer), e o método <code>chave</code>, que dá ao mesmo passo da mesma saga sempre a mesma chave.</p>
+    <p>Primeiro, o problema. À esquerda, a versão ingênua: procure onde fica guardado o fato de que o débito aconteceu. Só na variável local <code>debito</code>. Repare também nos <code>UUID.randomUUID()</code> passados como chave: uma chave nova em cada chamada é o mesmo que nenhuma chave. À direita, a primeira peça da solução: o <code>Estado</code>, um objeto que vai para o repositório depois de cada passo. Procure os campos <code>proximoPasso</code> (onde retomar) e <code>estornoPendente</code>/<code>idReserva</code> (o que desfazer), e o método <code>chave</code>, que dá ao mesmo passo da mesma saga sempre a mesma chave.</p>
     <div class="codigo-par">
       <div class="bloco"><span class="rotulo antes">antes: SagaIngenua.java</span><pre class="codigo" data-regiao="04-saga-de-transferencia/nucleo/src/main/java/exemplos/saga/SagaIngenua.java#ingenua">/**
  * A versão "antes": chama os passos em sequência e, se der erro, tenta desfazer num catch.
@@ -156,7 +157,8 @@ public final class SagaIngenua {
         // Cada chamada usa um UUID aleatório como "chave": é o mesmo que não ter chave, porque
         // uma repetição nunca reaproveita a chave anterior e o banco executa tudo de novo.
         String reserva = risco.reservar(java.util.UUID.randomUUID().toString(), p.bancoOrigem(), p.contaOrigem(), p.centavos());
-        String debito = bancos.debitar(java.util.UUID.randomUUID().toString(), p.bancoOrigem(), p.contaOrigem(), p.centavos());
+        String debito = java.util.UUID.randomUUID().toString(); // a chave do débito: só nesta variável
+        bancos.debitar(debito, p.bancoOrigem(), p.contaOrigem(), p.centavos());
         if (cairDepoisDoDebito) throw new Orquestrador.QuedaDoProcesso();
         try {
             bancos.creditar(java.util.UUID.randomUUID().toString(), p.bancoDestino(), p.contaDestino(), p.centavos());
@@ -183,7 +185,7 @@ public static final class Estado {
     public Status status = Status.EM_ANDAMENTO;
     public int proximoPasso;               // índice do próximo passo a executar
     public String idReserva;               // preenchido = reserva aberta (a compensação libera)
-    public String idDebito;                // preenchido = débito feito e não estornado
+    public boolean estornoPendente;        // true = o débito foi tentado (pode ter acontecido): a compensação estorna pela chave
     public String idCredito;
     public String motivoDaFalha;
     public final List&lt;String&gt; historico = new ArrayList&lt;&gt;();
@@ -204,7 +206,7 @@ public static final class Estado {
         e.status = status;
         e.proximoPasso = proximoPasso;
         e.idReserva = idReserva;
-        e.idDebito = idDebito;
+        e.estornoPendente = estornoPendente;
         e.idCredito = idCredito;
         e.motivoDaFalha = motivoDaFalha;
         e.historico.addAll(historico);
@@ -227,13 +229,36 @@ public static final class Estado {
                 repositorio.salvar(e);
                 return e;
             }
-            // Antes do pivô (ou no pivô): desistir e desfazer. Grava COMPENSANDO antes de
-            // compensar, para que uma queda durante a compensação seja retomada compensando.
-            e.motivoDaFalha = passo.nome() + ": " + falha.getMessage();
-            e.status = Status.COMPENSANDO;
-            e.historico.add("falhou em " + passo.nome() + " -&gt; compensando");
-            repositorio.salvar(e);
-            break;
+            boolean pivoConfirmado = false;
+            if (passo.natureza() == Natureza.PIVO &amp;&amp; falha instanceof FalhaTransitoria) {
+                // Timeout no pivô é falha ambígua: o crédito pode ter acontecido. Compensar às
+                // cegas estornaria a origem com o destino já creditado (dinheiro criado). O
+                // crédito não tem "desfazer", então a dúvida se resolve perguntando ao banco.
+                Optional&lt;String&gt; credito;
+                try {
+                    credito = repetirAteDar(() -&gt; bancos.consultar(e.pedido.bancoDestino(), e.chave("creditar")));
+                } catch (FalhaTransitoria semResposta) {
+                    e.historico.add("crédito sem resposta e consulta fora do ar; será retomado");
+                    repositorio.salvar(e);
+                    return e;
+                }
+                if (credito.isPresent()) {
+                    e.idCredito = credito.get();
+                    e.historico.add("crédito sem resposta; a consulta pela chave confirmou " + e.idCredito);
+                    pivoConfirmado = true; // o pivô passou: segue como um passo que deu certo
+                } else {
+                    e.historico.add("crédito sem resposta; a consulta pela chave diz que não aconteceu");
+                }
+            }
+            if (!pivoConfirmado) {
+                // Antes do pivô (ou no pivô): desistir e desfazer. Grava COMPENSANDO antes de
+                // compensar, para que uma queda durante a compensação seja retomada compensando.
+                e.motivoDaFalha = passo.nome() + ": " + falha.getMessage();
+                e.status = Status.COMPENSANDO;
+                e.historico.add("falhou em " + passo.nome() + " -&gt; compensando");
+                repositorio.salvar(e);
+                break;
+            }
         }
         if (e.proximoPasso == cairDepoisDoPasso) {
             cairDepoisDoPasso = -1;
@@ -258,13 +283,15 @@ public static final class Estado {
  */
 private void compensar(Estado e) {
     try {
-        // Um id preenchido quer dizer "este passo aconteceu e ainda não foi desfeito".
-        if (e.idDebito != null) {
-            repetirAteDar(() -&gt; bancos.estornar(e.chave("estornar"), e.pedido.bancoOrigem(), e.idDebito));
-            e.historico.add("compensado: estorno do débito " + e.idDebito);
-            e.idDebito = null;       // zerado e gravado: uma retomada não estorna duas vezes
+        // O débito foi tentado: pode ter acontecido mesmo sem resposta. O estorno referencia o
+        // débito pela chave dele; se o débito não existiu, o banco não faz nada e anula a chave.
+        if (e.estornoPendente) {
+            repetirAteDar(() -&gt; bancos.estornar(e.chave("estornar"), e.pedido.bancoOrigem(), e.chave("debitar")));
+            e.historico.add("compensado: estorno do débito " + e.chave("debitar"));
+            e.estornoPendente = false; // zerado e gravado: uma retomada não estorna duas vezes
             repositorio.salvar(e);
         }
+        // Um id preenchido quer dizer "a reserva está aberta e ainda não foi liberada".
         if (e.idReserva != null) {
             repetirAteDar(() -&gt; risco.liberar(e.chave("liberar"), e.idReserva));
             e.historico.add("compensado: reserva " + e.idReserva + " liberada");
@@ -279,7 +306,7 @@ private void compensar(Estado e) {
     repositorio.salvar(e);
 }</pre></div>
     </div>
-    <p>Por que gravar <em>depois</em> e não antes do passo? Se gravasse "debitar feito" antes de debitar e o processo caísse, a retomada pularia o débito e creditaria o Borealis sem ter tirado da Aurora: dinheiro criado. Gravando depois, o pior caso é repetir um passo que já aconteceu, e a chave de idempotência torna essa repetição inofensiva. E por que zerar <code>idDebito</code> logo após o estorno? Para que uma queda entre o estorno e a liberação não leve a retomada a estornar de novo (a chave também protegeria, mas o estado fica honesto).</p>
+    <p>Por que gravar <em>depois</em> e não antes do passo? Se gravasse "debitar feito" antes de debitar e o processo caísse, a retomada pularia o débito e creditaria o Borealis sem ter tirado da Aurora: dinheiro criado. Gravando depois, o pior caso é repetir um passo que já aconteceu, e a chave de idempotência torna essa repetição inofensiva. E por que zerar <code>estornoPendente</code> logo após o estorno? Para que uma queda entre o estorno e a liberação não leve a retomada a estornar de novo (a chave também protegeria, mas o estado fica honesto).</p>
   </section>
 
   <section>
@@ -343,8 +370,8 @@ sequenceDiagram
   O->>Bo: creditar R$ 200
   Bo-->>O: FalhaDefinitiva, conta de destino recusou
   O->>Rep: grava COMPENSANDO e o motivo
-  O->>Au: estornar deb-1 (chave trf-001:estornar)
-  O->>Rep: grava, idDebito apagado
+  O->>Au: estornar o débito trf-001:debitar (chave trf-001:estornar)
+  O->>Rep: grava, estornoPendente apagado
   O->>Ri: liberar rsv-1 (chave trf-001:liberar)
   O->>Rep: grava, idReserva apagado
   O->>Rep: grava COMPENSADA
@@ -352,13 +379,51 @@ sequenceDiagram
       <figcaption>Falha definitiva antes do pivô: a saga desfaz, na ordem inversa, só o que chegou a ser feito. O extrato da Ana na Aurora mostra um débito e um estorno de R$ 200.</figcaption>
     </figure>
     <ol>
-      <li><strong>reservar e debitar</strong>: correm como no caminho feliz; os ids <code>rsv-1</code> e <code>deb-1</code> ficam no estado.</li>
+      <li><strong>reservar e debitar</strong>: correm como no caminho feliz; o id <code>rsv-1</code> e a marca <code>estornoPendente</code> ficam no estado.</li>
       <li><strong>creditar → FalhaDefinitiva</strong>: o orquestrador não repete (repetir "conta encerrada" não muda nada). Se fosse uma falha transitória, ele tentaria de novo antes; só depois de 3 tentativas sem sucesso trataria como desistência.</li>
       <li><strong>grava COMPENSANDO</strong>: antes de desfazer qualquer coisa. Uma queda daqui em diante é retomada compensando.</li>
-      <li><strong>estornar deb-1</strong>: devolve os R$ 200 à Aurora. Se a Aurora estiver instável, <code>repetirAteDar</code> tenta até 9 vezes; se ainda assim falhar, a saga vai para FALHOU.</li>
+      <li><strong>estornar o débito <code>trf-001:debitar</code></strong>: devolve os R$ 200 à Aurora. O estorno aponta para o débito pela chave dele, e não pelo id <code>deb-1</code>: é o que permite estornar mesmo quando o id nunca chegou (veja a próxima seção). Se a Aurora estiver instável, <code>repetirAteDar</code> tenta até 9 vezes; se ainda assim falhar, a saga vai para FALHOU.</li>
       <li><strong>liberar rsv-1</strong>: o valor volta a ficar disponível para outras compras da Ana.</li>
       <li><strong>grava COMPENSADA</strong>: estado final. Saldos: R$ 1.500,00 e R$ 500,00, como no início.</li>
     </ol>
+  </section>
+
+  <section>
+    <h2>Falha ambígua: a resposta que não chegou</h2>
+    <p>O caso mais traiçoeiro de uma saga não é o banco dizer "não". É o banco não dizer nada: o débito sai da conta da Ana, mas a resposta se perde no caminho e o orquestrador recebe um timeout. Repetir com a mesma chave é seguro (o banco devolve o resultado da primeira vez), e quase sempre resolve. Mas, se as tentativas se esgotarem, a saga precisa decidir sem saber o que aconteceu. Numa versão anterior deste exemplo, a compensação dependia do id devolvido pelo banco: sem resposta, não havia id, o estorno não era feito (no Temporal, nem chegava a ser registrado) e os R$ 200 ficavam debitados. No crédito, o erro era o inverso: um crédito feito sem resposta levava a saga a estornar a origem, com o destino já creditado.</p>
+    <p>A saída usa a chave de idempotência do passo (<code>trf-001:debitar</code>), que o orquestrador sempre conhece, porque foi ele que a mandou. Há duas formas de usá-la, e a saga usa uma para cada tipo de passo:</p>
+    <ul>
+      <li><strong>Passo compensável (o débito): estornar pela chave.</strong> A compensação não precisa do id: ela pede "estorne o débito feito com a chave <code>trf-001:debitar</code>". Se o débito existe, o banco devolve o dinheiro; se não existe, não faz nada. Assim o estorno é seguro nos dois casos e pode ser decidido sem perguntar nada antes. No núcleo, a marca <code>estornoPendente</code> é ligada antes de chamar o banco; no Temporal, a compensação é registrada antes de agendar o débito. É o mesmo desenho do estorno por referência à transação original que bancos e redes de cartão usam justamente quando a resposta não chegou (a "reversal" da ISO 8583 aponta para a transação original, não para uma resposta que talvez nunca tenha existido).</li>
+      <li><strong>Pivô (o crédito): consultar pela chave.</strong> O crédito não tem "desfazer", então estornar às cegas não serve: se ele aconteceu, a saga tem de seguir em frente. A dúvida se resolve perguntando ao banco de destino "a operação com a chave <code>trf-001:creditar</code> aconteceu?". Se sim, o pivô passou e a saga continua para o ledger; se não, compensa. É o que as APIs de pagamento oferecem para esse caso: consultar o status pela referência do pedido (no Pix, pelo <code>endToEndId</code>; o conector do exemplo 01 devolve <code>504 resultado-desconhecido</code> para avisar que é preciso consultar).</li>
+    </ul>
+    <p>Falta um detalhe: um "não aconteceu" só vale se continuar valendo. A requisição original pode estar presa na rede e chegar ao banco um segundo depois da consulta (ou do estorno). Por isso, nos dois casos, quando a operação não existe, o banco anula a chave: um débito ou crédito atrasado com aquela chave é recusado. Nos bancos de verdade, esse papel costuma ser feito por um prazo de validade da ordem ou por um cancelamento pela referência; nos falsos, por um <code>putIfAbsent</code>, que procura e anula numa operação atômica:</p>
+    <div class="bloco"><span class="rotulo">Falsos.java</span><pre class="codigo" data-regiao="04-saga-de-transferencia/nucleo/src/main/java/exemplos/saga/Falsos.java#estorno-pela-chave">/**
+ * Devolve à conta de origem o valor do débito feito com {@code chaveDoDebito}. Idempotente
+ * pela chave do estorno: estornar duas vezes devolve o dinheiro uma vez só.
+ *
+ * &lt;p&gt;{@code putIfAbsent} é atômico: ou encontra o débito (e devolve o id dele), ou grava
+ * ANULADA no lugar, numa operação só. Não há janela em que um débito atrasado consiga
+ * entrar entre "não achei o débito" e "anulei a chave".
+ */
+@Override
+public void estornar(String chave, String banco, String chaveDoDebito) {
+    estornos.computeIfAbsent(chave, k -&gt; {
+        String idDebito = feitos.putIfAbsent(chaveDoDebito, ANULADA);
+        if (idDebito == null || ANULADA.equals(idDebito)) return "nada-a-estornar";
+        Object[] d = debitos.get(idDebito);
+        saldos.merge((String) d[0], (Long) d[1], Long::sum); // merge: soma ao saldo que já existe
+        operacoes.incrementAndGet();
+        return "est-" + seq.incrementAndGet();
+    });
+}
+
+/** Consulta pela chave; se a operação não existe, anula a chave (veja {@link Bancos#consultar}). */
+@Override
+public Optional&lt;String&gt; consultar(String banco, String chave) {
+    String id = feitos.putIfAbsent(chave, ANULADA);
+    return id == null || ANULADA.equals(id) ? Optional.empty() : Optional.of(id);
+}</pre></div>
+    <p>No <code>conduzir</code> lá de cima, é o trecho do <code>if (passo.natureza() == Natureza.PIVO &amp;&amp; falha instanceof FalhaTransitoria)</code>: só uma falha transitória no pivô é ambígua (uma recusa é resposta clara). Se nem a consulta responder, a saga não decide nada: fica EM_ANDAMENTO, para ser retomada. Para simular o problema, os <code>BancosFalsos</code> têm os modos <code>respostasPerdidasNoDebito</code> e <code>respostasPerdidasNoCredito</code>: executam a operação e, em seguida, lançam timeout. Os testes <code>debitoAmbiguo</code>, <code>creditoAmbiguo</code>, <code>creditoQueNaoAconteceu</code> e <code>estornoAntesDoDebito</code> (núcleo) e <code>debitoComRespostaPerdidaEEstornadoPelaChave</code> e <code>creditoComRespostaPerdidaEConfirmadoPelaConsulta</code> (app-temporal) cobrem os quatro casos.</p>
   </section>
 
   <section>
@@ -406,7 +471,7 @@ sequenceDiagram
         <tr><td>Stub de atividade</td><td>Um objeto que implementa a interface das atividades, mas, em vez de executar, pede ao servidor para agendar a atividade e espera o resultado (ou o lê do histórico, no replay). Cada stub carrega as suas opções de timeout e retry.</td><td><code>antesDoPivo</code> e <code>paraFrente</code></td></tr>
         <tr><td>Política de retry</td><td>Quantas vezes, com que espera e com que teto o Temporal repete uma atividade que falhou. <code>setDoNotRetry</code> lista os tipos de erro que não devem ser repetidos (as falhas de negócio).</td><td><code>RetryOptions</code> nos dois stubs</td></tr>
         <tr><td>Timeouts de atividade</td><td><code>StartToClose</code> é o limite de uma tentativa (se o worker morrer no meio, a tentativa vence e é repetida). <code>ScheduleToClose</code> é o limite da atividade somando todas as tentativas.</td><td>10 s por tentativa; até 1 dia no total para <code>paraFrente</code></td></tr>
-        <tr><td><code>Saga</code> (classe do SDK)</td><td>Um utilitário do SDK Java que guarda uma pilha de compensações. Você registra o "desfazer" logo depois de cada passo dar certo, e <code>compensate()</code> executa todos, do último para o primeiro.</td><td><code>saga.addCompensation</code>, <code>saga.compensate()</code></td></tr>
+        <tr><td><code>Saga</code> (classe do SDK)</td><td>Um utilitário do SDK Java que guarda uma pilha de compensações. Você registra o "desfazer" de cada passo (depois do passo, se o desfazer precisa do resultado dele; antes, se o desfazer é seguro mesmo que o passo não aconteça), e <code>compensate()</code> executa todos, do último para o primeiro.</td><td><code>saga.addCompensation</code>, <code>saga.compensate()</code></td></tr>
         <tr><td>Query (consulta)</td><td>Um método do workflow que pode ser chamado de fora enquanto ele roda, só para ler. Não pode mudar o estado.</td><td><code>@QueryMethod historico()</code></td></tr>
         <tr><td><code>TestWorkflowEnvironment</code></td><td>Um servidor Temporal de teste, dentro do próprio processo do JUnit. Não precisa de Docker e "pula" o tempo: uma espera de 5 minutos entre tentativas passa na hora.</td><td><code>TransferenciaWorkflowTest</code></td></tr>
       </tbody>
@@ -465,7 +530,7 @@ sequenceDiagram
   S->>W2: execute creditar
   W2-->>S: creditar concluída
       </pre>
-      <figcaption>O replay reconstrói as variáveis locais (<code>idReserva</code>, <code>idDebito</code>) a partir do histórico. O banco só é chamado para o que ainda não tem resultado gravado.</figcaption>
+      <figcaption>O replay reconstrói as variáveis locais (como <code>idReserva</code>) a partir do histórico. O banco só é chamado para o que ainda não tem resultado gravado.</figcaption>
     </figure>
     <ol>
       <li><strong>O worker 1 começa</strong> e avança normalmente: cada atividade concluída vira um evento no histórico.</li>
@@ -482,7 +547,8 @@ sequenceDiagram
     <p>Agora o código. Compare com o <code>conduzir</code> e o <code>compensar</code> lá de cima: somem o repositório de sagas, a retomada e o laço de retry. O que procurar no trecho:</p>
     <ul>
       <li><strong>Dois stubs com políticas diferentes.</strong> <code>antesDoPivo</code> tenta até 4 vezes e nunca repete <code>FalhaDefinitiva</code>: depois disso, o workflow desiste e compensa. <code>paraFrente</code> não tem limite de tentativas (só o prazo de um dia) e espera até 5 minutos entre elas: é usado depois do pivô e nas compensações, onde desistir não é opção.</li>
-      <li><strong>A compensação é registrada logo depois do passo dar certo</strong> (<code>saga.addCompensation</code>), e não antes: se o débito falhar, não há estorno na pilha.</li>
+      <li><strong>Cada compensação é registrada no momento certo</strong> (<code>saga.addCompensation</code>). A liberação, depois da reserva, porque precisa do id da reserva. O estorno, <em>antes</em> do débito: se o débito der timeout depois de a Aurora ter debitado, o workflow nunca recebe o id, e um estorno registrado depois nem existiria. Como ele referencia o débito pela chave, é seguro também quando o débito não aconteceu.</li>
+      <li><strong>O <code>try</code> em volta do <code>creditar</code></strong> resolve a falha ambígua do pivô: se a falha não é uma recusa do banco, o workflow consulta o destino pela chave antes de compensar, com o stub <code>paraFrente</code>, porque a dúvida precisa de uma resposta e não de uma desistência.</li>
       <li><strong>O <code>catch (ActivityFailure ...)</code></strong> só envolve os passos até o pivô. É a mesma fronteira do <code>if (REPETIVEL)</code> do núcleo, escrita com a estrutura do código.</li>
       <li><strong>Nenhuma chamada proibida</strong>: nada de relógio, aleatoriedade ou I/O. Até a base das chaves vem de <code>Workflow.getInfo().getWorkflowId()</code>.</li>
     </ul>
@@ -530,17 +596,31 @@ public class TransferenciaWorkflowImpl implements TransferenciaWorkflow {
         String idReserva;
         try {
             idReserva = antesDoPivo.reservar(id + ":reservar", p.bancoOrigem(), p.contaOrigem(), p.centavos());
-            // A compensação é registrada DEPOIS que o passo deu certo: se reservar falhar, não há o
-            // que liberar. As compensações usam o stub paraFrente, porque desfazer não pode desistir.
+            // A liberação é registrada DEPOIS que a reserva deu certo, porque precisa do id da reserva.
+            // As compensações usam o stub paraFrente, porque desfazer não pode desistir.
             saga.addCompensation(paraFrente::liberar, id + ":liberar", idReserva);
             historico.add("ok: reservar");
 
-            String idDebito = antesDoPivo.debitar(id + ":debitar", p.bancoOrigem(), p.contaOrigem(), p.centavos());
-            saga.addCompensation(paraFrente::estornar, id + ":estornar", p.bancoOrigem(), idDebito);
+            // O estorno é registrado ANTES do débito. Se o débito der timeout depois de o banco ter
+            // debitado, a atividade termina em falha e o workflow nunca recebe o id do débito;
+            // registrando depois, a compensação nem existiria e o dinheiro ficaria debitado. Por
+            // isso o estorno referencia o débito pela chave, não pelo id, e é seguro se o débito
+            // não aconteceu (o banco não faz nada e anula a chave).
+            saga.addCompensation(paraFrente::estornar, id + ":estornar", p.bancoOrigem(), id + ":debitar");
+            antesDoPivo.debitar(id + ":debitar", p.bancoOrigem(), p.contaOrigem(), p.centavos());
             historico.add("ok: debitar");
 
-            antesDoPivo.creditar(id + ":creditar", p.bancoDestino(), p.contaDestino(), p.centavos()); // pivô
-            historico.add("ok: creditar");
+            try {
+                antesDoPivo.creditar(id + ":creditar", p.bancoDestino(), p.contaDestino(), p.centavos()); // pivô
+                historico.add("ok: creditar");
+            } catch (ActivityFailure falha) {
+                // Recusa do banco é resposta clara: compensa. Qualquer outra coisa (tentativas
+                // esgotadas, timeout) é ambígua: o crédito pode ter acontecido, e não tem desfazer.
+                // Antes de compensar, pergunta ao banco pela chave; a consulta usa o stub
+                // paraFrente, porque a dúvida precisa de uma resposta, não de uma desistência.
+                if (recusaDoBanco(falha) || paraFrente.consultar(p.bancoDestino(), id + ":creditar") == null) throw falha;
+                historico.add("ok: creditar (sem resposta; confirmado pela consulta pela chave)");
+            }
         } catch (ActivityFailure falha) {
             // ActivityFailure chega quando a atividade desistiu: falha definitiva (não repetida) ou
             // as 4 tentativas esgotadas. A causa traz a exceção original da atividade.
@@ -557,6 +637,11 @@ public class TransferenciaWorkflowImpl implements TransferenciaWorkflow {
         paraFrente.liberar(id + ":encerrarReserva", idReserva);
         historico.add("ok: encerrarReserva");
         return new Resultado("CONCLUIDA", null, List.copyOf(historico));
+    }
+
+    /** A atividade falhou com FalhaDefinitiva (o banco disse "não"), e não por falta de resposta. */
+    private static boolean recusaDoBanco(ActivityFailure falha) {
+        return falha.getCause() instanceof ApplicationFailure af &amp;&amp; Portas.FalhaDefinitiva.class.getName().equals(af.getType());
     }
 
     @Override
@@ -618,7 +703,7 @@ public class TransferenciaWorkflowImpl implements TransferenciaWorkflow {
     - ok: reservar
     - ok: debitar
     - falhou em creditar -&gt; compensando
-    - compensado: estorno do débito deb-1
+    - compensado: estorno do débito trf-001:debitar
     - compensado: reserva rsv-1 liberada
   saldos: aurora/ana-001 R$ 1.500,00, borealis/ana-101 R$ 500,00; reservas abertas: 0; lançamentos no ledger: 0
 
@@ -653,7 +738,8 @@ public class TransferenciaWorkflowImpl implements TransferenciaWorkflow {
       <li>Sagas não têm isolamento: entre o débito e o estorno, alguém pode ver o saldo reduzido. É por isso que a reserva na Risk Engine vem antes de tudo.</li>
       <li>Compensação pode falhar. O estado <code>FALHOU</code> existe para isso e precisa de alerta e de gente.</li>
       <li>O repositório de sagas do núcleo é em memória. Numa tabela, grave o estado e o efeito do passo com o mesmo cuidado da outbox (exemplo 03).</li>
-      <li><strong>Falha ambígua não é tratada.</strong> Se o débito der timeout depois de a Aurora ter debitado, o passo termina como falha e <code>idDebito</code> nunca é preenchido (no Temporal, a compensação do estorno nunca é registrada). Se as tentativas se esgotarem, a saga compensa só a reserva, e os R$ 200 ficam debitados. O mesmo vale para um crédito que deu timeout mas aconteceu: a saga estornaria a origem com o destino já creditado. Na prática, antes de compensar um passo cuja resposta se perdeu, consulte o banco pela chave (o conector do exemplo 01 devolve <code>504 resultado-desconhecido</code> justamente para esse caso).</li>
+      <li>A falha ambígua é tratada no débito e no crédito, mas não na reserva: se <code>reservar</code> der timeout com a reserva aberta, a liberação (que usa o id) não acontece e a reserva fica aberta até expirar na Risk Engine. A correção seria a mesma do débito: liberar pela chave do passo.</li>
+      <li>A anulação da chave (o "não aconteceu" que não muda depois) depende de o banco oferecê-la. Um banco que só tem consulta, sem prazo de validade nem cancelamento, deixa uma janela: a consulta diz "não" e a ordem atrasada chega logo depois. Nesse caso, quem fecha a conta é a reconciliação com o extrato (exemplo 07).</li>
       <li>Ninguém chama <code>retomar</code> sozinho no núcleo: a demo e os testes chamam à mão. Um serviço de verdade precisa de um laço que, ao subir e de tempos em tempos, leia <code>inacabadas()</code>, e de um jeito de impedir que duas instâncias retomem a mesma saga ao mesmo tempo (um lock ou uma versão na linha da tabela).</li>
       <li>O <code>RiscoFalso.liberar</code> não distingue liberar de encerrar. Na Risk Engine de verdade (exemplo 02), encerrar uma reserva e liberá-la têm efeitos diferentes na auditoria.</li>
     </ul>
@@ -663,6 +749,7 @@ public class TransferenciaWorkflowImpl implements TransferenciaWorkflow {
     <h2>Na vida real</h2>
     <ul>
       <li>Nos bancos, um estorno costuma ser uma nova movimentação, e não o apagamento da anterior. É por isso que a compensação aqui é "estornar", e não "cancelar o débito".</li>
+      <li>Para a resposta que não chegou, o mercado usa a referência do pedido, e não a da resposta: redes de cartão mandam um estorno que aponta para a transação original quando a autorização dá timeout, e APIs de pagamento permitem consultar o status pela chave ou referência enviada (no Pix, pelo <code>endToEndId</code>). Por isso a chave de cada passo precisa ser determinística e conhecida antes da chamada.</li>
       <li>O Temporal é open source e pode ser operado por você ou contratado como serviço gerenciado. Outros motores de workflow resolvem problemas parecidos com modelos próprios (por exemplo, AWS Step Functions e Camunda); compare o modelo de programação e o custo de operação antes de escolher.</li>
       <li>Orquestrador à mão é comum e legítimo para uma ou duas sagas. O sinal de que ele virou produto é quando você começa a escrever prazos, versionamento de fluxo, painel de sagas travadas e reprocessamento manual.</li>
     </ul>
@@ -672,7 +759,7 @@ public class TransferenciaWorkflowImpl implements TransferenciaWorkflow {
     <h2>Exercícios para evoluir</h2>
     <div class="exercicio"><span class="nivel">básico</span><p>Adicione um prazo: se a transferência não concluir em 10 minutos, compense (no núcleo, com relógio injetado; no Temporal, com <code>Workflow.newTimer</code> e <code>Async</code>).</p><p><strong>Por onde começar:</strong> no núcleo, guarde no <code>Estado</code> o instante de início e passe um <code>java.time.Clock</code> ao <code>Orquestrador</code>; no começo de cada volta do laço de <code>conduzir</code>, se o prazo passou e o pivô ainda não aconteceu, mude para COMPENSANDO. Escreva o teste primeiro, com um relógio que você avança à mão. Lembre: depois do pivô, prazo vencido não pode compensar.</p></div>
     <div class="exercicio"><span class="nivel">médio</span><p>Implemente a versão coreografada: cada passo publica um evento e o próximo serviço reage. Escreva o mesmo teste de "queda em qualquer passo" e compare.</p><p><strong>Por onde começar:</strong> modele os eventos (<code>ReservaFeita</code>, <code>DebitoFeito</code>, <code>CreditoRecusado</code>...) e um barramento em memória, uma fila simples. Cada "serviço" é um consumidor que reage a um tipo de evento. Depois copie o teste <code>quedaERetomada</code> e descubra onde o estado da saga passou a morar.</p></div>
-    <div class="exercicio"><span class="nivel">médio</span><p>Troque os falsos das atividades por clientes HTTP do conector (01) e da Risk Engine (02) e rode contra o simulador com caos.</p><p><strong>Por onde começar:</strong> implemente <code>Portas.Bancos</code> com <code>java.net.http.HttpClient</code> chamando o contrato da seção 4.5 da especificação (<code>POST /v1/pagamentos</code> do conector) e decida como a chave do passo chega ao banco (o contrato tem o campo <code>referencia</code>). Mapeie <code>422</code> para <code>FalhaDefinitiva</code> e <code>503</code> para <code>FalhaTransitoria</code>, e decida o que fazer com <code>504 resultado-desconhecido</code> (veja o limite da falha ambígua).</p></div>
+    <div class="exercicio"><span class="nivel">médio</span><p>Troque os falsos das atividades por clientes HTTP do conector (01) e da Risk Engine (02) e rode contra o simulador com caos.</p><p><strong>Por onde começar:</strong> implemente <code>Portas.Bancos</code> com <code>java.net.http.HttpClient</code> chamando o contrato da seção 4.5 da especificação (<code>POST /v1/pagamentos</code> do conector) e decida como a chave do passo chega ao banco (o contrato tem o campo <code>referencia</code>). Mapeie <code>422</code> para <code>FalhaDefinitiva</code> e <code>503</code> para <code>FalhaTransitoria</code>, e decida o que fazer com <code>504 resultado-desconhecido</code> (veja a seção da falha ambígua: é uma <code>FalhaTransitoria</code>, e a consulta pela chave decide).</p></div>
     <div class="exercicio"><span class="nivel">avançado</span><p>Versione o workflow: mude a ordem de dois passos com <code>Workflow.getVersion</code> sem quebrar os workflows que já estão em andamento.</p><p><strong>Por onde começar:</strong> com o <code>TestWorkflowEnvironment</code>, inicie um workflow que fica parado no ledger (muitas falhas), troque a implementação e veja o erro de não determinismo no replay. Depois envolva a mudança em <code>Workflow.getVersion("ordem-dos-passos", Workflow.DEFAULT_VERSION, 1)</code> e faça os dois caminhos conviverem.</p></div>
   </section>
 
@@ -686,7 +773,7 @@ public class TransferenciaWorkflowImpl implements TransferenciaWorkflow {
     <details><summary>Orquestração ou coreografia?</summary><p>Orquestração deixa o fluxo num lugar só: fácil de ler, testar e acompanhar, ao custo de um componente central que conhece todos os passos. Coreografia deixa cada serviço independente, mas o fluxo fica implícito, espalhado nos consumidores de eventos, e difícil de enxergar sem tracing. Para fluxos com compensação e mais de três passos, a orquestração costuma ser mais fácil de manter.</p></details>
     <details><summary>Por que o código de um workflow do Temporal precisa ser determinístico?</summary><p>Porque o Temporal reconstrói o estado do workflow reexecutando o método do começo (replay) com as respostas gravadas no histórico. Se o método tomar outra decisão no replay (porque leu o relógio, sorteou um número ou leu um arquivo), ele diverge do histórico e o Temporal não tem como continuar. Tudo o que não é determinístico vai para atividades ou para as APIs <code>Workflow.*</code>, cujos resultados também são gravados.</p></details>
     <details><summary>Se o Temporal já guarda o histórico, por que as atividades ainda precisam de chave de idempotência?</summary><p>Porque o Temporal garante que o workflow continua, não que cada atividade roda exatamente uma vez. Se o worker morrer depois de o banco debitar e antes de o resultado chegar ao servidor, a tentativa vence pelo timeout e a atividade roda de novo. Sem chave, a Ana seria debitada duas vezes.</p></details>
-    <details><summary>E se o débito der timeout, mas tiver acontecido no banco?</summary><p>É a falha ambígua: não se sabe se o efeito aconteceu. Repetir com a mesma chave é seguro e resolve na maioria dos casos. Se for preciso desistir, não dá para compensar às cegas: primeiro consulte o banco pela chave para saber se há um débito a estornar. Tratar timeout como "não aconteceu" é a forma clássica de perder dinheiro numa saga.</p></details>
+    <details><summary>E se o débito der timeout, mas tiver acontecido no banco?</summary><p>É a falha ambígua: não se sabe se o efeito aconteceu. Repetir com a mesma chave é seguro e resolve na maioria dos casos. Se for preciso desistir, não dá para compensar pelo id, porque ele nunca chegou. Aqui, o estorno referencia o débito pela chave do passo e é seguro nos dois casos (se o débito não existiu, o banco não faz nada e anula a chave). No pivô, que não tem desfazer, consulta-se o banco pela chave antes de decidir. Tratar timeout como "não aconteceu" é a forma clássica de perder dinheiro numa saga.</p></details>
     <details><summary>Por que a reserva vem antes do débito?</summary><p>Porque a saga não tem isolamento. Entre o primeiro e o último passo, outras operações enxergam o estado pela metade. A reserva na Risk Engine é uma contramedida: ela "segura" o valor desde o início, para que nenhuma outra compra aprovada conte com dinheiro que esta transferência já vai usar.</p></details>
   </section>
 

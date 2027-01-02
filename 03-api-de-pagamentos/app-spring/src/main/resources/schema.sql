@@ -38,7 +38,6 @@ CREATE TABLE IF NOT EXISTS outbox (
     ocorrido_em     TIMESTAMP WITH TIME ZONE NOT NULL,
     publicado_em    TIMESTAMP WITH TIME ZONE        -- null = pendente; o relay preenche depois de o broker confirmar
 );
--- Índice para o SELECT do relay (ORDER BY posicao). Na prática repete o índice que a chave
--- primária já cria; no Postgres, um índice parcial "WHERE publicado_em IS NULL" ajudaria mais,
--- porque ficaria só com os pendentes (ver o exercício de relays concorrentes na página).
-CREATE INDEX IF NOT EXISTS outbox_pendentes ON outbox (posicao) ;
+-- O SELECT do relay (ORDER BY posicao) usa o índice que a chave primária já cria; um índice
+-- só em posicao seria uma cópia dele. No Postgres, um índice parcial "WHERE publicado_em IS NULL"
+-- ajudaria de verdade, porque ficaria só com os pendentes (ver o exercício de relays concorrentes).

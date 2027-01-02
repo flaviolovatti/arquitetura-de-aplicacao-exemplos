@@ -41,7 +41,7 @@
         <tr><td>Centavos inteiros</td><td>Dinheiro guardado como número inteiro de centavos: R$ 120,00 é <code>12000</code>. Números de ponto flutuante (<code>float64</code>) não representam 0,10 exatamente, e os restos de arredondamento viram diferenças na conferência do fim do dia.</td><td><code>conector.Saldo</code>, funções <code>centavos</code> e <code>texto</code></td></tr>
         <tr><td>Pagamento recebido × liquidado</td><td>Quando o banco responde ao pedido de pagamento, em geral ele só diz que <em>recebeu</em> (status <code>RECEBIDO</code>; HTTP 202 no Borealis). A <em>liquidação</em> é o momento em que o dinheiro efetivamente mudou de conta; ela chega depois, por um aviso do banco (webhook, exemplo 06).</td><td><code>Recibo.Status</code></td></tr>
         <tr><td>EndToEndId (<code>referencia</code>)</td><td>Um identificador único do pagamento, criado por quem pede, que viaja com ele até o extrato do banco. Sem ele, não há como perguntar ao banco "este pagamento existe?", nem repetir um pedido de forma segura.</td><td><code>PedidoDePagamento.Referencia</code>; vira <code>Idempotency-Key</code> na Aurora, <code>endToEndId</code> no Borealis e NSU no Cerrado</td></tr>
-        <tr><td>NSU</td><td>Número sequencial único: o identificador que sistemas bancários legados usam para reconhecer uma transação repetida. O Cerrado responde o código <code>94</code> quando recebe um NSU que já conhece.</td><td><code>Cerrado.Pagar</code>, <code>falhaCerrado</code></td></tr>
+        <tr><td>NSU</td><td>Número sequencial único: o identificador que sistemas bancários legados usam para reconhecer uma transação repetida. O Cerrado responde o código <code>94</code> quando recebe um NSU que já conhece, e deixa consultar pelo NSU como o pedido original terminou.</td><td><code>Cerrado.Pagar</code>, <code>falhaCerrado</code>, <code>desfechoDoOriginal</code></td></tr>
         <tr><td>Risk Engine e <code>SaldoLido</code></td><td>A Risk Engine (exemplo 02) decide se um pagamento pode ser aprovado, olhando o saldo da conta. <code>SaldoLido</code> é o evento que o conector manda para ela a cada leitura de saldo, para que ela tenha um número recente sem precisar perguntar.</td><td><code>api/api.go</code> (publicador)</td></tr>
       </tbody>
     </table></div>
@@ -281,18 +281,22 @@ flowchart TD
   q4 -->|5xx| t4["Transitória"]
   q4 -->|"4xx, como 422"| d1["Definitiva"]
   q4 -->|"200 do Cerrado"| q5{"código no corpo"}
-  q5 -->|"00 ou 94"| ok["Sucesso"]
+  q5 -->|"00"| ok["Sucesso"]
+  q5 -->|"94: NSU já recebido"| q6{"consulta o NSU:<br/>o original foi..."}
+  q6 -->|aprovado| ok
+  q6 -->|"recusado, como 51"| d2
+  q6 -->|"a consulta não diz"| amb
   q5 -->|"97 ou 99"| t5["Transitória"]
   q5 -->|"outro, como 51"| d2["Definitiva"]
       </pre>
-      <figcaption>A classificação, de <code>adaptadores/comum.go</code> e <code>bancos.go</code>. Só um caminho termina em "ambígua": o POST que saiu e não teve resposta.</figcaption>
+      <figcaption>A classificação, de <code>adaptadores/comum.go</code> e <code>bancos.go</code>. Dois caminhos terminam em "ambígua": o POST que saiu e não teve resposta, e o 94 do Cerrado cujo desfecho a consulta não conseguiu dizer.</figcaption>
     </figure>
     <ol>
       <li><strong>Chegou resposta?</strong> Se não chegou nada, o erro é de transporte (rede, timeout) e a pergunta passa a ser até onde o pedido foi.</li>
       <li><strong>A conexão abriu?</strong> A etapa de abrir a conexão TCP se chama <em>dial</em>. Se falhou ali (banco fora do ar, porta fechada), nenhum byte do pedido saiu; nem um POST pode ter sido executado. Por isso é transitória mesmo em pagamento.</li>
       <li><strong>Era GET?</strong> Se a conexão abriu e a resposta não veio, uma leitura pode ser repetida sem dano. Um POST, não: o banco pode ter recebido, executado e perdido a resposta no caminho. É o caso ambíguo.</li>
       <li><strong>Qual status?</strong> Com resposta, o status decide: 429 (limite) e 5xx (erro do servidor) são transitórias; 4xx é um pedido que o banco entendeu e recusou, portanto definitiva.</li>
-      <li><strong>O caso do Cerrado.</strong> O banco legado responde 200 para tudo; quem decide é o código no corpo. <code>00</code> é sucesso, <code>94</code> (NSU repetido) também é sucesso para nós, <code>97</code> (excesso de pedidos) e <code>99</code> (sistema indisponível) são transitórias, e o resto é definitiva.</li>
+      <li><strong>O caso do Cerrado.</strong> O banco legado responde 200 para tudo; quem decide é o código no corpo. <code>00</code> é sucesso, <code>97</code> (excesso de pedidos) e <code>99</code> (sistema indisponível) são transitórias, e o resto é definitiva. O <code>94</code> (NSU repetido) é especial: diz que o pedido chegou, não que foi pago. O adaptador consulta o NSU e devolve o desfecho do original (sucesso ou a mesma recusa); se nem a consulta souber, é ambígua.</li>
     </ol>
     <p>Nos dois trechos abaixo, procure: à esquerda, os três valores de <code>TipoDeFalha</code> e o campo <code>RetryAfter</code> da <code>Falha</code>; à direita, o teste <code>opErr.Op == "dial"</code> e a separação entre GET e POST.</p>
     <div class="codigo-par">
@@ -369,13 +373,18 @@ func (b base) falhaDeRede(metodo string, err error) error {
 }</pre></div>
     </div>
     <p>Sem essa distinção, só sobram duas políticas ruins: repetir todo POST que falhou (e pagar duas vezes quando a resposta se perdeu) ou não repetir nenhum (e desistir de pagamentos que nem saíram, como numa conexão recusada).</p>
-    <p>No Cerrado, a tradução fica num <code>switch</code> sobre o código do corpo. Procure o <code>94</code> tratado como sucesso e o <code>97</code> ganhando um <code>RetryAfter</code> fixo de 1 s, já que o banco legado não manda o cabeçalho.</p>
+    <p>No Cerrado, a tradução fica num <code>switch</code> sobre o código do corpo. Procure o <code>94</code> virando ambíguo (e não sucesso) e o <code>97</code> ganhando um <code>RetryAfter</code> fixo de 1 s, já que o banco legado não manda o cabeçalho.</p>
     <div class="bloco"><span class="rotulo">o Cerrado responde 200 para tudo: adaptadores/bancos.go</span><pre class="codigo" data-regiao="01-conector-bancario/adaptadores/bancos.go#cerrado-codigos">// falhaCerrado traduz a tabela de códigos do banco legado. O HTTP 200 não quer dizer nada
 // aqui: quem decide se deu certo é o campo "codigo".
 func (c *Cerrado) falhaCerrado(r respostaCerrado) error {
 	switch r.Codigo {
-	case "00", "94": // 94 = NSU duplicado: o pagamento já existe, portanto para nós é sucesso
+	case "00":
 		return nil
+	case "94":
+		// NSU duplicado: o pedido já tinha chegado, mas o 94 não diz se foi aprovado ou
+		// recusado. Sozinho, é um resultado desconhecido (ambíguo), nunca um sucesso; Pagar
+		// troca isto pelo desfecho real, consultando o NSU.
+		return &amp;conector.Falha{Tipo: conector.Ambigua, Banco: c.nome, Motivo: "NSU já recebido, desfecho desconhecido"}
 	case "97": // excesso de requisições: o equivalente legado do HTTP 429
 		return &amp;conector.Falha{Tipo: conector.Transitoria, Banco: c.nome, Motivo: r.Mensagem, RetryAfter: time.Second}
 	case "99": // sistema indisponível
@@ -385,6 +394,36 @@ func (c *Cerrado) falhaCerrado(r respostaCerrado) error {
 	}
 }</pre></div>
     <p>Se o adaptador olhasse só o status HTTP, toda resposta do Cerrado seria sucesso, inclusive "saldo insuficiente": a saga seguiria em frente com um débito que não aconteceu.</p>
+    <p>O <code>94</code> tinha o mesmo perigo, por outro caminho. Se o primeiro pedido foi recusado por saldo e a resposta se perdeu, o retry repete com o mesmo NSU e recebe <code>94</code>: "já recebi". Tratar isso como sucesso faria a saga seguir com um pagamento recusado. Por isso, ao receber <code>94</code>, <code>Pagar</code> pergunta ao banco como o pedido original terminou (<code>GET /cerrado/consulta?nsu=</code>, a consulta de transação que bancos legados oferecem) e devolve esse desfecho. Procure os três destinos: <code>00</code> vira recibo, <code>51</code> vira a mesma falha definitiva do original, e qualquer dúvida vira ambígua, que o retry repete (o NSU torna isso seguro) e a API, se persistir, responde como resultado desconhecido.</p>
+    <div class="bloco"><span class="rotulo">o 94 só diz "chegou": adaptadores/bancos.go</span><pre class="codigo" data-regiao="01-conector-bancario/adaptadores/bancos.go#cerrado-94">// desfechoDoOriginal resolve um 94 perguntando ao Cerrado como terminou o pedido com este
+// NSU (GET /cerrado/consulta). Aprovado (00) vira o recibo; recusado (51...) vira a mesma
+// falha definitiva que o original teria recebido. Se nem a consulta responder com clareza
+// (rede, 97, 99, NSU não encontrado), o resultado fica ambíguo: é o caminho que já existe
+// para "não sei se pagou" (o retry repete, porque o Cerrado deduplica, e se ainda assim não
+// souber a API responde 504 resultado-desconhecido). O que não pode acontecer é presumir sucesso.
+func (c *Cerrado) desfechoDoOriginal(ctx context.Context, nsu string) (conector.Recibo, error) {
+	ambigua := func(motivo string, causa error) (conector.Recibo, error) {
+		return conector.Recibo{}, &amp;conector.Falha{Tipo: conector.Ambigua, Banco: c.nome,
+			Motivo: "NSU já recebido e " + motivo, Causa: causa}
+	}
+	var r respostaCerrado
+	status, _, err := c.chamar(ctx, http.MethodGet, "/cerrado/consulta?nsu="+url.QueryEscape(nsu), nil, nil, &amp;r)
+	if err != nil {
+		return ambigua("a consulta falhou", err)
+	}
+	if status != http.StatusOK || r.Codigo != "00" {
+		return ambigua(fmt.Sprintf("a consulta não respondeu (HTTP %d, código %s)", status, r.Codigo), nil)
+	}
+	switch r.CodigoOriginal {
+	case "00":
+		return conector.Recibo{Banco: c.nome, IDNoBanco: r.Protocolo, Status: "RECEBIDO"}, nil
+	case "", "94", "97", "99":
+		// Sem desfecho (ou um código que não é desfecho de pagamento): não dá para saber.
+		return ambigua("a consulta não trouxe o desfecho", nil)
+	default:
+		return conector.Recibo{}, c.falhaCerrado(respostaCerrado{Codigo: r.CodigoOriginal, Mensagem: r.MensagemOriginal})
+	}
+}</pre></div>
   </section>
 
   <section>
@@ -1043,9 +1082,7 @@ sequenceDiagram
     <h3>O que este exemplo ainda deixa passar</h3>
     <ul>
       <li><strong>A consulta pode chegar cedo demais.</strong> Se o Borealis ainda estiver gravando o pagamento quando o resolver consulta, a resposta "não existe" está errada, e a repetição paga duas vezes. A espera de 100 ms reduz a chance, não a elimina. A reconciliação do fim do dia (exemplo 07) é a rede de segurança.</li>
-      <li><strong>O 94 do Cerrado diz "chegou", não "pagou".</strong> Um NSU repetido é tratado como sucesso, mas o pagamento original pode ter sido recusado por saldo. O resultado final vem pelo webhook, como em qualquer pagamento <code>RECEBIDO</code>.</li>
       <li><strong>A fila de saldos é em memória.</strong> Se o processo cair, os eventos na fila se perdem. Aqui é aceitável (o próximo saldo substitui o perdido); para eventos que não podem se perder, o caminho é um tópico Kafka ou uma outbox (exemplo 03).</li>
-      <li><strong>As métricas guardam todas as latências.</strong> A lista só cresce: num serviço que roda por dias, é um vazamento de memória. Um histograma de verdade guarda só contagens por faixa.</li>
       <li><strong>5xx é tratado como "não executou".</strong> É uma suposição sobre o contrato dos bancos. Um banco que debitasse e depois devolvesse 500 exigiria tratar 5xx em POST como ambíguo.</li>
     </ul>
   </section>
@@ -1053,6 +1090,51 @@ sequenceDiagram
   <section>
     <h2>Na vida real</h2>
     <p>Em produção, é comum usar uma biblioteca ou a malha de serviços para estas políticas, em vez de escrevê-las à mão. O que muda é onde elas moram; o que não muda é a classificação da falha, que depende do contrato de cada banco e continua sendo do seu código.</p>
+    <p>Um detalhe que pesa num serviço que roda por dias: as métricas não podem guardar todas as latências, ou a memória cresce sem parar. Há dois jeitos clássicos de limitar. Um <strong>histograma por baldes</strong>, como o do Prometheus, guarda só contagens por faixa ("quantas levaram até 50 ms, até 100 ms..."): memória mínima e soma entre réplicas, mas o percentil sai aproximado pela largura do balde. Uma <strong>janela circular</strong> guarda as últimas N amostras num espaço fixo, sobrescrevendo a mais antiga: percentil exato das chamadas recentes, mas não descreve o histórico inteiro nem se soma entre instâncias. O conector usa a janela (4096 amostras, 32 KiB por operação), porque publica um <em>summary</em> com quantis prontos e a demo compara p99 exatos entre degraus.</p>
+    <div class="bloco"><span class="rotulo">memória limitada: resiliencia/montagem.go</span><pre class="codigo" data-regiao="01-conector-bancario/resiliencia/montagem.go#janela-de-latencias">// tamanhoDaJanela é quantas latências recentes cada operação guarda: 4096 durações de 8
+// bytes são 32 KiB por operação, não importa quantos dias o serviço fique no ar.
+const tamanhoDaJanela = 4096
+
+// janela é um buffer circular: uma fatia de tamanho fixo e a posição da próxima escrita.
+// Quando enche, a amostra nova sobrescreve a mais antiga, então a janela sempre tem as
+// últimas tamanhoDaJanela chamadas. Nada cresce depois do primeiro preenchimento.
+type janela struct {
+	amostras []time.Duration
+	proxima  int // onde a próxima amostra entra; volta a 0 ao chegar no fim
+}
+
+func (j *janela) registrar(d time.Duration) {
+	if len(j.amostras) &lt; tamanhoDaJanela {
+		j.amostras = append(j.amostras, d) // ainda enchendo
+		return
+	}
+	j.amostras[j.proxima] = d
+	j.proxima = (j.proxima + 1) % tamanhoDaJanela
+}
+
+// registrarLatencia guarda uma amostra na janela da operação (criada na primeira chamada).
+func (m *Metricas) registrarLatencia(banco, operacao string, dur time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j, ok := m.latencias[banco+"|"+operacao]
+	if !ok {
+		// Capacidade reservada de uma vez: deixado por conta do append, o Go dobraria a
+		// fatia ao encher e passaria do teto (4096 viraria 5120 ou 8192).
+		j = &amp;janela{amostras: make([]time.Duration, 0, tamanhoDaJanela)}
+		m.latencias[banco+"|"+operacao] = j
+	}
+	j.registrar(dur)
+}
+
+// amostrasGuardadas diz quanta memória a janela ocupa (em amostras); existe para o teste.
+func (m *Metricas) amostrasGuardadas(banco, operacao string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if j, ok := m.latencias[banco+"|"+operacao]; ok {
+		return cap(j.amostras)
+	}
+	return 0
+}</pre></div>
     <div class="grade">
       <div class="caixa"><h3>Bibliotecas</h3><p><code>failsafe-go</code> ou <code>sony/gobreaker</code> em Go; <code>resilience4j</code> em Java. Mesmas ideias, com janelas deslizantes e métricas prontas.</p></div>
       <div class="caixa"><h3>Na malha de serviços</h3><p>Envoy/Istio fazem retry, timeout e outlier detection fora do código. Bom para o genérico; a classificação "ambígua" continua sendo do seu código.</p></div>

@@ -93,7 +93,7 @@ flowchart LR
         <tr><td>Empréstimo (borrow): <code>&amp;</code> e <code>&amp;mut</code></td><td>Uma referência ao valor sem tomar posse. A regra: muitos empréstimos de leitura (<code>&amp;</code>) <em>ou</em> um único de escrita (<code>&amp;mut</code>), nunca os dois ao mesmo tempo. O "borrow checker" confere isso na compilação.</td><td><code>decidir_lancamento(&amp;self, ...)</code> não consegue alterar o estado; <code>aplicar(&amp;mut self, ...)</code> consegue; o comentário "Calcula antes" em <code>Estado::aplicar</code>.</td></tr>
         <tr><td><code>String</code> e <code>&amp;str</code></td><td><code>String</code> é um texto com dono (alocado, pode crescer); <code>&amp;str</code> é um texto emprestado. Funções recebem <code>&amp;str</code> e fazem <code>to_string()</code> quando precisam guardar.</td><td><code>Partida::debito(conta: &amp;str, ...)</code>.</td></tr>
         <tr><td><code>Option&lt;T&gt;</code></td><td>"Talvez haja um valor": <code>Some(valor)</code> ou <code>None</code>. Não existe <code>null</code> em Rust; o compilador obriga a tratar o caso vazio.</td><td><code>Centavos::somar</code> devolve <code>None</code> no estouro.</td></tr>
-        <tr><td><code>Result&lt;T, E&gt;</code> e <code>?</code></td><td>"Deu certo com T" (<code>Ok</code>) ou "deu errado com E" (<code>Err</code>). O erro faz parte do tipo de retorno; não há exceções escondidas. O <code>?</code> depois de uma chamada diz: se for <code>Err</code>, devolva o erro agora para quem me chamou (convertendo o tipo, se houver um <code>From</code>); se for <code>Ok</code>, tire o valor de dentro e siga.</td><td><code>LancamentoBalanceado::novo</code>; <code>Ledger::gravar</code> (o <code>ConflitoDeVersao</code> vira <code>ErroDoLedger</code> pelo <code>From</code>); <code>main</code>.</td></tr>
+        <tr><td><code>Result&lt;T, E&gt;</code> e <code>?</code></td><td>"Deu certo com T" (<code>Ok</code>) ou "deu errado com E" (<code>Err</code>). O erro faz parte do tipo de retorno; não há exceções escondidas. O <code>?</code> depois de uma chamada diz: se for <code>Err</code>, devolva o erro agora para quem me chamou (convertendo o tipo, se houver um <code>From</code>); se for <code>Ok</code>, tire o valor de dentro e siga.</td><td><code>LancamentoBalanceado::novo</code>; <code>Ledger::gravar</code> (o <code>ErroDoArmazem</code> vira <code>ErroDoLedger</code> pelo <code>From</code>); <code>main</code>.</td></tr>
         <tr><td><code>enum</code> com dados</td><td>Um tipo com um conjunto fechado de variantes, e cada variante pode carregar campos próprios. É mais que o enum de Java: parece mais com uma hierarquia selada de classes.</td><td><code>Evento</code> (dois formatos de fato), <code>ErroDeLancamento</code>, <code>ErroDoLedger</code>.</td></tr>
         <tr><td><code>match</code></td><td>Compara um valor com padrões e desmonta os campos de dentro. É exaustivo: se faltar uma variante, não compila. Se um dia surgir um terceiro tipo de evento, todo <code>match</code> que o ignora vira erro de compilação.</td><td><code>Partida::efeito</code>, <code>Estado::aplicar</code>; padrões de fatia em <code>Evento::de_linha</code>.</td></tr>
         <tr><td><code>struct</code>, <code>impl</code> e privacidade</td><td>Dados em <code>struct</code>, métodos em <code>impl</code>. Campos sem <code>pub</code> são privados ao módulo: é exatamente isso que impede criar um <code>LancamentoBalanceado</code> fora de <code>novo</code>.</td><td><code>LancamentoBalanceado</code>, <code>Centavos</code>.</td></tr>
@@ -144,7 +144,8 @@ flowchart LR
   decidir -->|chave já vista| ja["Registro::JaRegistrado<br/>nada é gravado"]
   decidir -->|regra violada| erro2["ErroDoLedger<br/>ex.: SaldoFicariaNegativo"]
   decidir -->|eventos| anexar["Armazém::anexar<br/>versão esperada"]
-  anexar -->|versão mudou| conflito["ConflitoDeVersao<br/>quem chamou relê e decide de novo"]
+  anexar -->|versão mudou| conflito["ErroDoArmazem::Conflito<br/>quem chamou relê e decide de novo"]
+  anexar -->|disco falhou| disco["ErroDoArmazem::Disco<br/>sobe como falha, sem repetir"]
   anexar -->|acrescenta no fim| log[("log de eventos<br/>uma linha por evento")]
   anexar -->|ok| aplicar["Estado::aplicar"]
   log -->|na carga| replay["Estado::de_eventos<br/>replay"] --> aplicar
@@ -158,7 +159,8 @@ flowchart LR
       <li><strong>Chave já vista → <code>JaRegistrado</code>.</strong> A idempotência vem antes de tudo. Uma repetição responde "já registrado" e não grava nada, mesmo que o saldo de hoje não permitisse mais o lançamento.</li>
       <li><strong>Regra violada → <code>ErroDoLedger</code>.</strong> Conta inexistente ou saldo insuficiente. Também sem gravar nada.</li>
       <li><strong>Eventos → <code>anexar</code>.</strong> A decisão produziu um evento <code>LancamentoRegistrado</code>. O armazém só o aceita se a versão do log ainda for a que o estado leu.</li>
-      <li><strong>Versão mudou → <code>ConflitoDeVersao</code>.</strong> Outro comando gravou no meio. A decisão foi tomada olhando um estado velho, então não vale: quem chamou relê e decide de novo (o <code>Ledger</code> não repete sozinho).</li>
+      <li><strong>Versão mudou → <code>ErroDoArmazem::Conflito</code>.</strong> Outro comando gravou no meio. A decisão foi tomada olhando um estado velho, então não vale: quem chamou relê e decide de novo (o <code>Ledger</code> não repete sozinho).</li>
+      <li><strong>Disco falhou → <code>ErroDoArmazem::Disco</code>.</strong> Disco cheio, sem permissão, pasta inexistente. É um erro diferente do conflito de propósito: reler e repetir não conserta um disco, então o erro sobe como falha (no <code>Ledger</code>, vira <code>ErroDoLedger::Disco</code>).</li>
       <li><strong>Ok → log e <code>aplicar</code>.</strong> O evento vai para o fim do log e, só depois, o estado em memória o incorpora. Se a ordem fosse inversa e a gravação falhasse, a memória mostraria um saldo que o log não tem.</li>
       <li><strong>Log → replay → <code>aplicar</code>.</strong> Ao carregar, o ledger lê o log desde o início e passa cada evento pelo mesmo <code>aplicar</code>. Como é o mesmo código, o estado reconstruído é igual ao que havia antes.</li>
     </ol>
@@ -348,14 +350,15 @@ pub fn decidir_lancamento(&amp;self, chave: &amp;str, data: &amp;str, l: &amp;La
     <p>Agora o armazém. O trecho é só a trait, o contrato que qualquer armazém cumpre; as duas implementações (<code>EmMemoria</code> e <code>Arquivo</code>) ficam no mesmo arquivo. Procure o parâmetro <code>versao_esperada</code> de <code>anexar</code>: é ele que transforma "acrescente este evento" em "acrescente este evento <em>se ninguém tiver gravado desde que eu li</em>". E repare que <code>anexar</code> pede <code>&amp;mut self</code> (acesso exclusivo), enquanto <code>ler_tudo</code> e <code>versao</code> pedem só <code>&amp;self</code>.</p>
     <div class="bloco"><span class="rotulo">src/armazem.rs</span><pre class="codigo" data-regiao="05-ledger/src/armazem.rs#armazem">/// O contrato de qualquer armazém de eventos. `anexar` só grava se a versão atual for a
 /// esperada: dois comandos concorrentes que leram a mesma versão não conseguem gravar os dois.
-/// O perdedor recebe `ConflitoDeVersao`, relê o estado e tenta de novo (ou desiste).
+/// O perdedor recebe `ErroDoArmazem::Conflito`, relê o estado e tenta de novo (ou desiste).
+/// Uma falha de disco volta como `ErroDoArmazem::Disco`, para ninguém repetir à toa.
 // `trait`: um contrato de métodos, como uma interface. Qualquer tipo que implemente os três
 // métodos pode ser usado como armazém pelo `Ledger`.
 // `&amp;mut self` em `anexar`: gravar exige empréstimo exclusivo (de escrita); `&amp;self` nos
 // outros dois: ler só precisa de empréstimo compartilhado. O compilador garante que ninguém
 // lê o armazém enquanto outro trecho o modifica.
 pub trait ArmazemDeEventos {
-    fn anexar(&amp;mut self, versao_esperada: u64, eventos: &amp;[Evento]) -&gt; Result&lt;u64, ConflitoDeVersao&gt;;
+    fn anexar(&amp;mut self, versao_esperada: u64, eventos: &amp;[Evento]) -&gt; Result&lt;u64, ErroDoArmazem&gt;;
     fn ler_tudo(&amp;self) -&gt; Vec&lt;Evento&gt;;
     fn versao(&amp;self) -&gt; u64;
 }</pre></div>
@@ -405,7 +408,7 @@ sequenceDiagram
   Led->>Led: Estado::aplicar
   Note over Led,Arq: o processo cai: a memória some, o arquivo fica
   N->>D: Arquivo::abrir lê linha por linha
-  D-->>N: 7 linhas válidas, linha cortada seria pulada
+  D-->>N: 7 linhas válidas, cauda cortada seria reparada
   N->>N: Estado::de_eventos: mesmos saldos, soma de controle zero
       </pre>
       <figcaption>Gravar primeiro, confirmar depois: o evento só conta como registrado quando está no disco, e a memória pode sempre ser refeita a partir dele.</figcaption>
@@ -415,9 +418,41 @@ sequenceDiagram
       <li><strong>3 e 4, append e fsync.</strong> A linha vai para o fim do arquivo (nada é sobrescrito) e o <code>fsync</code> só volta quando ela está no disco. Se o processo cair antes disso, a gravação não foi confirmada a ninguém e o ledger não a aplicou: nada se perde que alguém julgue gravado.</li>
       <li><strong>5 a 7, só então a memória.</strong> O cache e o <code>Estado</code> são atualizados depois do disco. Na ordem inversa, uma falha de disco deixaria a memória com um saldo que o arquivo não tem.</li>
       <li><strong>A queda.</strong> Tudo o que estava em memória (cache, estado, saldos) some. Não tem problema: nada disso era a fonte da verdade.</li>
-      <li><strong>9 e 10, a carga.</strong> O processo novo lê o arquivo linha por linha. Uma linha cortada no meio (queda durante a escrita) não tem o número certo de campos, não passa em <code>Evento::de_linha</code> e é pulada.</li>
+      <li><strong>9 e 10, a carga.</strong> O processo novo lê o arquivo linha por linha. Se uma queda cortou a última gravação, o arquivo termina sem <code>\n</code>, e só pular essa cauda não basta: a próxima gravação seria colada nela, na mesma linha, e também se perderia no replay seguinte. Por isso <code>abrir</code> repara o fim do arquivo antes de aceitar gravações (trecho abaixo): se a cauda é um evento inteiro (a queda levou só o <code>\n</code>), completa o <code>\n</code> e o aceita; se não é, trunca o arquivo no fim da última linha completa e avisa no stderr.</li>
       <li><strong>11, o replay.</strong> Os eventos passam pelo mesmo <code>aplicar</code> e dão os mesmos saldos: é o cenário 7 da demo.</li>
     </ol>
+    <p>O reparo da cauda. Aceitar um evento inteiro que perdeu só o <code>\n</code> é seguro mesmo sem ele ter sido confirmado a quem gravou: se o comando for repetido com a mesma chave, a idempotência responde "já registrado". Os testes em <code>armazem.rs</code> simulam os três cortes: no meio de um campo, só no <code>\n</code> e no meio de uma letra acentuada (que, lida como texto, faria a abertura falhar).</p>
+    <div class="bloco"><span class="rotulo">src/armazem.rs</span><pre class="codigo" data-regiao="05-ledger/src/armazem.rs#cauda">/// Trata a última linha, a que ficou sem `\n` por causa de uma queda no meio da gravação.
+///
+/// Deixá-la como está não basta: a próxima gravação seria colada nela, numa linha só, e
+/// o evento novo (já confirmado a quem chamou) sumiria no replay seguinte. Então:
+/// - se a cauda é um evento inteiro (a queda cortou só o `\n`), ele é aceito e o `\n`
+///   é completado. Aceitar é seguro: quem gravou não recebeu confirmação e, se repetir
+///   o comando com a mesma chave, a idempotência responde "já registrado";
+/// - senão, a cauda é lixo de uma gravação que nunca foi confirmada: o arquivo é
+///   truncado no fim da última linha completa, com um aviso do que foi descartado.
+fn reparar_cauda(caminho: &amp;Path, cauda: &amp;[u8], fim_das_linhas: u64, cache: &amp;mut Vec&lt;Evento&gt;) -&gt; io::Result&lt;()&gt; {
+    let f = OpenOptions::new().append(true).open(caminho)?;
+    match std::str::from_utf8(cauda).ok().and_then(|t| Evento::de_linha(t).ok()) {
+        Some(e) =&gt; {
+            cache.push(e);
+            (&amp;f).write_all(b"\n")?;
+        }
+        None =&gt; {
+            eprintln!(
+                "aviso: {} termina com uma gravação incompleta ({} bytes); descartada",
+                caminho.display(),
+                cauda.len()
+            );
+            // `set_len` corta o arquivo neste tamanho: a próxima gravação começa logo
+            // depois do último `\n`, numa linha nova.
+            f.set_len(fim_das_linhas)?;
+        }
+    }
+    // O reparo também passa pelo fsync: se cair de novo agora, o disco fica como antes
+    // ou já reparado, nunca com a próxima gravação colada no lixo.
+    f.sync_data()
+}</pre></div>
   </section>
 
   <section>
@@ -472,7 +507,7 @@ sequenceDiagram
 6. Dois processos leem a mesma versão e tentam gastar R$ 900,00 cada (saldo da Ana: R$ 1.018,60)
   as duas checagens de saldo passaram, cada processo olhando a sua cópia do estado
   A grava: Ok("ok, versão 4")
-  B grava: Err(ConflitoDeVersao { esperada: 3, atual: 4 })
+  B grava: Err(Conflito(ConflitoDeVersao { esperada: 3, atual: 4 }))
   B relê e decide de novo: clientes:ana ficaria negativa (saldo R$ 118,60, movimento -R$ 900,00)
 
 7. Reconstruindo tudo a partir do arquivo de eventos (replay)
@@ -498,8 +533,7 @@ data;referencia;descricao;valor_centavos
       <li>Replay completo a cada carga. Com milhões de eventos, grave snapshots periódicos e reprocesse só o que veio depois.</li>
       <li>Uma moeda só. Multimoeda pede contas por moeda e lançamentos de câmbio explícitos.</li>
       <li>O armazém em arquivo confere a versão contra a cópia em memória do próprio processo, não contra o arquivo. Dois processos abrindo o mesmo arquivo não enxergariam as gravações um do outro; a proteção do cenário 6 vale dentro de um processo. Num banco de dados, a chave única em <code>(stream, versao)</code> faz o segundo <code>INSERT</code> falhar, qualquer que seja o processo.</li>
-      <li>A linha cortada por uma queda é pulada na leitura, mas continua no arquivo, e sem <code>\n</code> no fim. A próxima gravação seria colada nela e também ficaria ilegível no replay seguinte. Um armazém de verdade trunca o arquivo no último evento válido ao abrir (ou grava um tamanho e um checksum por registro).</li>
-      <li>Falha de disco ao gravar volta como <code>ConflitoDeVersao</code>, o que induz quem chama a reler e tentar de novo. Um tipo de erro próprio seria mais honesto.</li>
+      <li>Só a cauda do arquivo é tratada como vestígio de queda. Uma linha ilegível no meio (bit trocado no disco, edição à mão) é pulada em silêncio, e nada detecta uma linha que continua legível mas com bytes trocados. Um armazém de verdade grava um tamanho e um checksum por registro e para ao achar um que não confere.</li>
       <li>A idempotência compara só a chave. A mesma chave com um lançamento diferente também responde <code>JaRegistrado</code>; em produção, guarde um resumo do pedido com a chave e recuse com erro se o conteúdo divergir.</li>
       <li>A checagem de saldo olha cada partida sozinha. Um lançamento com duas partidas na mesma conta seria conferido partida a partida, e não pela soma das duas.</li>
       <li>O CSV não escapa o <code>;</code>: uma descrição com ponto e vírgula quebraria as colunas. Com o crate <code>csv</code>, as aspas resolvem.</li>

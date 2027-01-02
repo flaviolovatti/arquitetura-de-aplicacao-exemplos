@@ -62,10 +62,10 @@ func TestCerradoIndisponivelETransitorio(t *testing.T) {
 	}
 }
 
-// Garantia: repetir um pagamento no Cerrado com o mesmo NSU não paga duas vezes e não é
-// erro. Como prova: dois Pagar com a mesma referência, os dois sem erro, e o simulador com
-// um único pagamento registrado.
-func TestCerradoNSUDuplicadoContaComoSucesso(t *testing.T) {
+// Garantia: repetir um pagamento aprovado no Cerrado com o mesmo NSU não paga duas vezes e
+// não é erro. Como prova: dois Pagar com a mesma referência, os dois sem erro (o 94 da
+// repetição é resolvido pela consulta, que diz "aprovado"), e um único pagamento no simulador.
+func TestCerradoNSUDuplicadoDeOriginalAprovadoESucesso(t *testing.T) {
 	sim, url := subir(t, nil)
 	c := NovoCerrado(url, http.DefaultClient)
 	p := conector.PedidoDePagamento{Banco: "cerrado", Conta: "eva-202", Centavos: 990, Destino: "loja", Referencia: "E2E-NSU-1"}
@@ -102,5 +102,43 @@ func TestLimiteDaAuroraTrazRetryAfter(t *testing.T) {
 	if !ok || f.RetryAfter != time.Second {
 		b, _ := json.Marshal(f)
 		t.Fatalf("esperava falha com Retry-After de 1s, veio %v %s", err, b)
+	}
+}
+
+// Garantia: o 94 ("NSU já recebido") não vira sucesso quando o pagamento original foi
+// recusado. Como prova: o primeiro pedido pede mais do que o saldo de ana-201 (R$ 200,00) e
+// é recusado; a repetição com o mesmo NSU recebe 94 e, mesmo assim, não pode sair sem erro.
+func TestCerradoNSUDuplicadoDeOriginalRecusadoNaoESucesso(t *testing.T) {
+	_, url := subir(t, nil)
+	c := NovoCerrado(url, http.DefaultClient)
+	p := conector.PedidoDePagamento{Banco: "cerrado", Conta: "ana-201", Centavos: 50_000, Destino: "loja", Referencia: "E2E-NSU-RECUSADO"}
+	if _, err := c.Pagar(context.Background(), p); conector.Tipo(err) != conector.Definitiva {
+		t.Fatalf("o primeiro pedido deveria ser recusado por saldo, veio %v", err)
+	}
+	r, err := c.Pagar(context.Background(), p)
+	if err == nil {
+		t.Fatalf("a repetição (94) de um pagamento recusado saiu como sucesso: %+v", r)
+	}
+	if conector.Tipo(err) != conector.Definitiva {
+		t.Fatalf("a repetição deveria trazer a recusa original (definitiva), veio %v", err)
+	}
+}
+
+// Garantia: se a consulta do NSU não disser o desfecho, o 94 fica ambíguo (resultado
+// desconhecido), e não vira sucesso. Como prova: um Cerrado falso que responde 94 à
+// transferência e 99 (indisponível) à consulta; a falha sai com Tipo Ambigua.
+func TestCerradoNSUDuplicadoSemConsultaEAmbiguo(t *testing.T) {
+	falso := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/cerrado/transferencia" {
+			_, _ = w.Write([]byte(`{"codigo":"94","mensagem":"NSU DUPLICADO","protocolo":"cer-00001"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"codigo":"99","mensagem":"SISTEMA INDISPONIVEL"}`))
+	}))
+	t.Cleanup(falso.Close)
+	p := conector.PedidoDePagamento{Conta: "eva-202", Centavos: 100, Destino: "loja", Referencia: "E2E-NSU-2"}
+	_, err := NovoCerrado(falso.URL, http.DefaultClient).Pagar(context.Background(), p)
+	if conector.Tipo(err) != conector.Ambigua {
+		t.Fatalf("94 sem desfecho conhecido deveria ser ambíguo, veio %v", err)
 	}
 }

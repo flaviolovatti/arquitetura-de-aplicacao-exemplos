@@ -41,6 +41,19 @@ pub struct LinhaDoExtrato {
     pub end_to_end_id: Option<String>,
     /// Texto livre do banco (`AddtlNtryInf`), como "TARIFA DE MANUTENCAO". Ajuda quem investiga.
     pub informacao: String,
+    /// Status do lançamento no banco (`Sts`), o código como veio: `BOOK` (contabilizado),
+    /// `PDNG` (pendente), `INFO` (só informativo). Fica o texto, e não um bool, porque quem
+    /// investiga um lançamento que não concilia quer saber qual era o status.
+    pub status: String,
+}
+
+impl LinhaDoExtrato {
+    /// O banco já efetivou o lançamento? Só `BOOK` é dinheiro que de fato entrou ou saiu.
+    /// Um `PDNG` pode ainda ser desfeito pelo banco (falta de saldo, bloqueio), então não serve
+    /// de prova de que um pagamento nosso aconteceu e fica fora da conciliação.
+    pub fn contabilizado(&self) -> bool {
+        self.status == "BOOK"
+    }
 }
 
 /// Os campos de um `Ntry` ainda como texto cru, enquanto o leitor está dentro dele.
@@ -56,6 +69,7 @@ struct EmMontagem {
     data: String,
     e2e: Option<String>,
     info: String,
+    status: String,
 }
 
 // <regiao streaming>
@@ -69,7 +83,7 @@ struct EmMontagem {
 /// contar ou escrever num arquivo. É isso que permite memória constante.
 ///
 /// Devolve `io::Result<usize>`: `Ok(quantas linhas)` ou `Err` com o primeiro problema (erro de
-/// leitura, moeda diferente de BRL, valor ou sinal inválidos). As linhas entregues antes do
+/// leitura, moeda diferente de BRL, valor, sinal ou status inválidos). As linhas entregues antes do
 /// erro já foram passadas para `ao_ler`.
 pub fn ler<R: BufRead>(entrada: R, mut ao_ler: impl FnMut(LinhaDoExtrato)) -> io::Result<usize> {
     // Os nomes dos elementos abertos, do mais externo ao mais interno. É tudo o que o leitor
@@ -93,14 +107,14 @@ pub fn ler<R: BufRead>(entrada: R, mut ao_ler: impl FnMut(LinhaDoExtrato)) -> io
                 if nome == "Ntry" {
                     atual = Some(EmMontagem::default());
                 }
-                if nome == "Amt" {
+                // A moeda vem de um atributo (`<Amt Ccy="BRL">`), por isso é lida na abertura,
+                // e não no fechamento como os outros campos. Na abertura, o topo da pilha (ainda
+                // sem o `Amt`) é o pai: só o `Amt` filho direto do Ntry é o do lançamento. Os de
+                // `TxDtls/AmtDtls/...` podem estar em outra moeda (o valor original de um câmbio)
+                // e, sem essa checagem, fariam um lançamento em reais ser recusado.
+                if nome == "Amt" && pilha.last().map(String::as_str) == Some("Ntry") {
                     // `if let Some(m) = ...`: só entra se estiver dentro de um Ntry. `as_mut()`
                     // empresta o conteúdo do Option para alterar sem tirá-lo de lá.
-                    // A moeda vem de um atributo (`<Amt Ccy="BRL">`), por isso é lida na
-                    // abertura, e não no fechamento como os outros campos. Atenção: isto vale
-                    // para QUALQUER Amt dentro do Ntry, sem olhar o pai; num extrato real com
-                    // `TxDtls/AmtDtls/.../Amt` em outra moeda, a moeda do lançamento seria
-                    // sobrescrita (o arquivo de exemplo não tem esse caso).
                     if let Some(m) = atual.as_mut() {
                         m.moeda = atributos.into_iter().find(|(k, _)| k == "Ccy").map(|(_, v)| v).unwrap_or_default();
                     }
@@ -116,17 +130,27 @@ pub fn ler<R: BufRead>(entrada: R, mut ao_ler: impl FnMut(LinhaDoExtrato)) -> io
                 // para frente) é o pai. O pai desfaz ambiguidades: `Amt` direto no Ntry é o
                 // valor do lançamento, `Amt` mais fundo (detalhes da transação) não é.
                 let pai = pilha.iter().rev().nth(1).map(String::as_str);
+                // O avô, para o `Cd` de `Ntry/Sts/Cd`: há outros `Cd` no Ntry (como em
+                // `BkTxCd/Domn/Cd`) que não são o status.
+                let avo = pilha.iter().rev().nth(2).map(String::as_str);
                 if let Some(m) = atual.as_mut() {
                     let t = texto.trim().to_string();
                     // match sobre uma tupla (nome, pai): cada braço é um padrão, e `_` casa com
-                    // qualquer coisa. O último braço `_ => {}` ignora os elementos que não
-                    // interessam (Sts, ValDt, BkTxCd...). Sem ele o código não compilaria.
+                    // qualquer coisa, e `if` depois do padrão é uma guarda (o braço só vale se ela
+                    // for true). O último braço `_ => {}` ignora os elementos que não interessam
+                    // (ValDt, BkTxCd...). Sem ele o código não compilaria.
+                    // O status tem dois formatos: texto direto (`<Sts>BOOK</Sts>`, camt.053
+                    // até a versão 02) ou um código dentro (`<Sts><Cd>BOOK</Cd></Sts>`, das
+                    // versões mais novas). No segundo, quando o `Sts` fecha o texto já foi
+                    // consumido pelo `Cd`, e a guarda impede de apagar o status com vazio.
                     // EndToEndId e AddtlNtryInf aceitam qualquer pai; se um Ntry tiver vários
                     // TxDtls (um lote detalhado), o último EndToEndId lido é o que fica.
                     match (nome.as_str(), pai) {
                         ("NtryRef", Some("Ntry")) => m.ntry_ref = t,
                         ("Amt", Some("Ntry")) => m.valor = t,
                         ("CdtDbtInd", Some("Ntry")) => m.sinal = t,
+                        ("Sts", Some("Ntry")) if !t.is_empty() => m.status = t,
+                        ("Cd", Some("Sts")) if avo == Some("Ntry") => m.status = t,
                         ("Dt", Some("BookgDt")) => m.data = t,
                         ("EndToEndId", _) => m.e2e = Some(t).filter(|s| !s.is_empty()),
                         ("AddtlNtryInf", _) => m.info = t,
@@ -137,7 +161,7 @@ pub fn ler<R: BufRead>(entrada: R, mut ao_ler: impl FnMut(LinhaDoExtrato)) -> io
                     // `take()` tira o valor do Option e deixa None no lugar: o lançamento sai
                     // da montagem (passa a ser de `fechar`) e o leitor volta a "fora de Ntry".
                     if let Some(m) = atual.take() {
-                        // Se `fechar` recusar (moeda, valor ou sinal inválidos), o `?` interrompe
+                        // Se `fechar` recusar (moeda, valor, sinal ou status), o `?` interrompe
                         // a leitura inteira: um extrato com uma linha que não entendemos não
                         // pode ser conciliado pela metade em silêncio.
                         ao_ler(fechar(m)?);
@@ -154,19 +178,31 @@ pub fn ler<R: BufRead>(entrada: R, mut ao_ler: impl FnMut(LinhaDoExtrato)) -> io
 // </regiao streaming>
 
 /// Valida e converte um lançamento montado: moeda tem de ser BRL, o valor em texto ("25.50")
-/// vira centavos (2550) sem passar por ponto flutuante, e `CdtDbtInd` vira o sinal.
+/// vira centavos (2550) sem passar por ponto flutuante, `CdtDbtInd` vira o sinal e o status
+/// tem de existir.
 ///
 /// Recusar outra moeda é de propósito: somar reais com dólares daria um número sem sentido, e
-/// o ledger deste exemplo só tem reais. Se o texto tiver mais de duas casas decimais, as extras
-/// são descartadas sem aviso ("10.005" vira 1000 centavos), o que é um limite deste leitor.
+/// o ledger deste exemplo só tem reais. Pelo mesmo motivo, um valor com frações de centavo
+/// ("10.005") é recusado: arredondar ou cortar calado inventaria uma diferença de centavo que
+/// ninguém saberia de onde veio. Zeros a mais ("10.500") não perdem nada e são aceitos.
 fn fechar(m: EmMontagem) -> io::Result<LinhaDoExtrato> {
     // Uma closure que monta o erro, para não repetir `io::Error::new(...)` em quatro lugares.
     let invalido = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
     if m.moeda != "BRL" {
         return Err(invalido(format!("{}: moeda {} não suportada", m.ntry_ref, m.moeda)));
     }
+    // O status é obrigatório no camt.053. Sem ele não há como saber se o lançamento já foi
+    // efetivado, e supor "contabilizado" seria conciliar às cegas.
+    if m.status.is_empty() {
+        return Err(invalido(format!("{}: Sts ausente", m.ntry_ref)));
+    }
     // "1500.00" vira ("1500", "00"); "10" (sem ponto) vira ("10", "0").
     let (inteiro, frac) = m.valor.split_once('.').unwrap_or((&m.valor, "0"));
+    // Só dígitos depois do ponto (sem isto, "10.-5" daria -5 centavos) e nada além do centavo,
+    // a não ser zeros. `get(2..)` devolve None se a fração tiver menos de 3 caracteres.
+    if frac.is_empty() || !frac.bytes().all(|c| c.is_ascii_digit()) || frac.get(2..).is_some_and(|resto| resto.bytes().any(|c| c != b'0')) {
+        return Err(invalido(format!("{}: valor {} não é um número com até duas casas decimais", m.ntry_ref, m.valor)));
+    }
     // `{frac:0<2}`: alinha à esquerda completando com zeros até 2 caracteres, então "5" vira
     // "50" (10.5 são 10 reais e 50 centavos, não 5 centavos).
     let frac = format!("{frac:0<2}");
@@ -178,7 +214,7 @@ fn fechar(m: EmMontagem) -> io::Result<LinhaDoExtrato> {
         "CRDT" => centavos,
         outro => return Err(invalido(format!("{}: CdtDbtInd inválido: {outro}", m.ntry_ref))),
     };
-    Ok(LinhaDoExtrato { ntry_ref: m.ntry_ref, valor_centavos, data: m.data, end_to_end_id: m.e2e, informacao: m.info })
+    Ok(LinhaDoExtrato { ntry_ref: m.ntry_ref, valor_centavos, data: m.data, end_to_end_id: m.e2e, informacao: m.info, status: m.status })
 }
 
 // ------------------------------------------------------------------ tokenizador
@@ -341,7 +377,7 @@ mod testes {
     // `xml.as_bytes()` serve de BufRead: um `&[u8]` na memória já implementa a trait.
     #[test]
     fn le_lancamento_com_tag_quebrada_em_linhas_e_entidade() {
-        let xml = "<Document><Ntry><NtryRef>x1</NtryRef><Amt\n Ccy=\"BRL\">10.5</Amt><CdtDbtInd>DBIT</CdtDbtInd>\
+        let xml = "<Document><Ntry><NtryRef>x1</NtryRef><Amt\n Ccy=\"BRL\">10.5</Amt><CdtDbtInd>DBIT</CdtDbtInd><Sts>BOOK</Sts>\
                    <BookgDt><Dt>2027-01-04</Dt></BookgDt><AddtlNtryInf>A &amp; B</AddtlNtryInf></Ntry></Document>";
         let mut linhas = Vec::new();
         let n = ler(xml.as_bytes(), |l| linhas.push(l)).expect("xml válido");
@@ -355,7 +391,42 @@ mod testes {
     // virar centavos de real e ser conciliado com valor errado.
     #[test]
     fn recusa_moeda_diferente() {
-        let xml = "<Ntry><NtryRef>x</NtryRef><Amt Ccy=\"USD\">1.00</Amt><CdtDbtInd>DBIT</CdtDbtInd></Ntry>";
+        let xml = "<Ntry><NtryRef>x</NtryRef><Amt Ccy=\"USD\">1.00</Amt><CdtDbtInd>DBIT</CdtDbtInd><Sts>BOOK</Sts></Ntry>";
         assert!(ler(xml.as_bytes(), |_| {}).is_err());
+    }
+
+    // Prova que a moeda vem só do `Amt` filho direto do `Ntry`: um detalhe da transação em
+    // dólar (o valor original de uma operação de câmbio) não faz o lançamento em reais ser
+    // recusado como estrangeiro.
+    #[test]
+    fn moeda_dos_detalhes_nao_conta() {
+        let xml = "<Ntry><NtryRef>x</NtryRef><Amt Ccy=\"BRL\">5.00</Amt><CdtDbtInd>DBIT</CdtDbtInd><Sts>BOOK</Sts>\
+                   <NtryDtls><TxDtls><AmtDtls><InstdAmt><Amt Ccy=\"USD\">1.00</Amt></InstdAmt></AmtDtls></TxDtls></NtryDtls></Ntry>";
+        let mut linhas = Vec::new();
+        ler(xml.as_bytes(), |l| linhas.push(l)).expect("lançamento em BRL");
+        assert_eq!(linhas[0].valor_centavos, -500);
+    }
+
+    // Prova que um valor com casas além do centavo ("10.005") é erro de leitura, em vez de
+    // perder o meio centavo calado e virar R$ 10,00.
+    #[test]
+    fn recusa_mais_de_duas_casas_decimais() {
+        let xml = "<Ntry><NtryRef>x</NtryRef><Amt Ccy=\"BRL\">10.005</Amt><CdtDbtInd>DBIT</CdtDbtInd><Sts>BOOK</Sts></Ntry>";
+        assert!(ler(xml.as_bytes(), |_| {}).is_err());
+    }
+
+    // Prova que o status é lido nos dois formatos e só do `Ntry/Sts`: o `Cd` de `BkTxCd` (o
+    // código da transação) não o sobrescreve, e um Ntry sem `Sts` é recusado.
+    #[test]
+    fn le_status_nos_dois_formatos_e_exige_sts() {
+        let ntry = |sts: &str| {
+            format!("<Ntry><NtryRef>x</NtryRef><Amt Ccy=\"BRL\">1.00</Amt><CdtDbtInd>DBIT</CdtDbtInd>{sts}<BkTxCd><Domn><Cd>PMNT</Cd></Domn></BkTxCd></Ntry>")
+        };
+        for (sts, esperado) in [("<Sts>PDNG</Sts>", "PDNG"), ("<Sts><Cd>BOOK</Cd></Sts>", "BOOK")] {
+            let mut linhas = Vec::new();
+            ler(ntry(sts).as_bytes(), |l| linhas.push(l)).expect("xml válido");
+            assert_eq!(linhas[0].status, esperado);
+        }
+        assert!(ler(ntry("").as_bytes(), |_| {}).is_err());
     }
 }

@@ -86,4 +86,35 @@ class TransferenciaWorkflowTest {
         assertEquals(5_000, bancos.saldo("aurora", "a"));
         assertTrue(risco.reservasAbertas.isEmpty());
     }
+
+    /**
+     * Prova: um débito que aconteceu mas respondeu com timeout em todas as 4 tentativas é
+     * estornado na compensação. Como: o falso debita na primeira tentativa e perde todas as
+     * respostas; o workflow nunca recebe o id do débito, e mesmo assim a origem volta aos R$ 50,00,
+     * porque a compensação foi registrada antes do débito e estorna pela chave do passo.
+     */
+    @Test
+    void debitoComRespostaPerdidaEEstornadoPelaChave() {
+        bancos.respostasPerdidasNoDebito.set(1_000);
+        Resultado r = transferir("t3", "b");
+        assertEquals("COMPENSADA", r.status());
+        assertEquals(5_000, bancos.saldo("aurora", "a"));
+        assertTrue(risco.reservasAbertas.isEmpty());
+    }
+
+    /**
+     * Prova: um crédito (o pivô) que aconteceu mas respondeu com timeout em todas as tentativas
+     * não faz o workflow estornar a origem. Como: o falso credita e perde todas as respostas; o
+     * workflow consulta o banco de destino pela chave, descobre o crédito e segue até o fim.
+     */
+    @Test
+    void creditoComRespostaPerdidaEConfirmadoPelaConsulta() {
+        bancos.respostasPerdidasNoCredito.set(1_000);
+        Resultado r = transferir("t4", "b");
+        assertEquals("CONCLUIDA", r.status());
+        assertEquals(4_000, bancos.saldo("aurora", "a"));
+        assertEquals(1_000, bancos.saldo("borealis", "b"));
+        assertEquals(1, ledger.lancamentos.size());
+        assertTrue(risco.reservasAbertas.isEmpty());
+    }
 }

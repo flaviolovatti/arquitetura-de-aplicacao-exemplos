@@ -49,6 +49,10 @@ type Pagamento struct {
 	Referencia string    `json:"referencia"` // EndToEndId: a referência que atravessa todos os sistemas
 	Status     string    `json:"status"`     // um dos Status* acima
 	CriadoEm   time.Time `json:"criado_em"`
+	// semSaldo guarda a decisão tomada no registro (recusado por saldo ou conta inexistente).
+	// Status só vira REJEITADO depois, na goroutine de avancar; a consulta do Cerrado precisa
+	// da decisão já no instante seguinte. Minúsculo: fica fora do JSON do /admin/pagamentos.
+	semSaldo bool
 }
 
 // Config define o estado inicial do simulador. O valor zero (Config{}) é válido: bancos sem
@@ -130,6 +134,7 @@ func (s *Servidor) Handler() http.Handler {
 	// Cerrado
 	mux.HandleFunc("GET /cerrado/saldo", s.comCaos(Cerrado, s.cerradoSaldo))
 	mux.HandleFunc("POST /cerrado/transferencia", s.comCaos(Cerrado, s.cerradoPagamento))
+	mux.HandleFunc("GET /cerrado/consulta", s.comCaos(Cerrado, s.cerradoConsulta))
 	// Extrato de fim de dia no formato ISO 20022 camt.053 (usado pela reconciliação).
 	// Repare que o extrato NÃO passa por comCaos: o arquivo do fim do dia é o que a
 	// reconciliação usa como verdade, e as demos dela não querem sorteio aqui.
@@ -270,6 +275,7 @@ func (s *Servidor) registrar(banco, chave, conta string, centavos int64, destino
 		Destino: destino, Referencia: referencia, Status: StatusRecebido, CriadoEm: time.Now().UTC(),
 	}
 	saldoOk = existe && saldo >= centavos // conta inexistente conta como "sem saldo"
+	p.semSaldo = !saldoOk
 	if saldoOk {
 		s.saldos[banco][conta] = saldo - centavos
 	}

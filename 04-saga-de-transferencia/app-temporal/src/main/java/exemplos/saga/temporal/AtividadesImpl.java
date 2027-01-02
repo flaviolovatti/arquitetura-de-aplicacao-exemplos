@@ -38,7 +38,8 @@ public final class AtividadesImpl implements Atividades {
     @Override public String reservar(String chave, String banco, String conta, long centavos) { return risco.reservar(chave, banco, conta, centavos); }
     @Override public void liberar(String chave, String idReserva) { risco.liberar(chave, idReserva); }
     @Override public String debitar(String chave, String banco, String conta, long centavos) { return bancos.debitar(chave, banco, conta, centavos); }
-    @Override public void estornar(String chave, String banco, String idOperacao) { bancos.estornar(chave, banco, idOperacao); }
+    @Override public void estornar(String chave, String banco, String chaveDoDebito) { bancos.estornar(chave, banco, chaveDoDebito); }
     @Override public String creditar(String chave, String banco, String conta, long centavos) { return bancos.creditar(chave, banco, conta, centavos); }
+    @Override public String consultar(String banco, String chave) { return bancos.consultar(banco, chave).orElse(null); }
     @Override public void lancar(String chave, String d, String c, long centavos) { ledger.lancar(chave, d, c, centavos); }
 }

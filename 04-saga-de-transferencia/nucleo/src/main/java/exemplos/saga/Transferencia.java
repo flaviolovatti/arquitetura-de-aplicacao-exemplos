@@ -39,7 +39,7 @@ public final class Transferencia {
         public Status status = Status.EM_ANDAMENTO;
         public int proximoPasso;               // índice do próximo passo a executar
         public String idReserva;               // preenchido = reserva aberta (a compensação libera)
-        public String idDebito;                // preenchido = débito feito e não estornado
+        public boolean estornoPendente;        // true = o débito foi tentado (pode ter acontecido): a compensação estorna pela chave
         public String idCredito;
         public String motivoDaFalha;
         public final List<String> historico = new ArrayList<>();
@@ -60,7 +60,7 @@ public final class Transferencia {
             e.status = status;
             e.proximoPasso = proximoPasso;
             e.idReserva = idReserva;
-            e.idDebito = idDebito;
+            e.estornoPendente = estornoPendente;
             e.idCredito = idCredito;
             e.motivoDaFalha = motivoDaFalha;
             e.historico.addAll(historico);

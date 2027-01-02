@@ -19,25 +19,31 @@ import (
 
 // ================================================================ Métricas
 
-// Metricas conta chamadas por banco, operação e resultado, e guarda um histograma de
-// latência. Escreve no formato de texto do Prometheus, que o OpenTelemetry Collector e o
+// Metricas conta chamadas por banco, operação e resultado, e guarda as latências
+// recentes. Escreve no formato de texto do Prometheus, que o OpenTelemetry Collector e o
 // Grafana do docker-compose sabem ler. Em produção você usaria o SDK do OpenTelemetry;
 // o formato e as perguntas que as métricas respondem são os mesmos.
 //
-// Limite didático: as latências ficam todas guardadas numa fatia que só cresce. Num serviço
-// que roda dias, isso é um vazamento de memória; um histograma de verdade guarda só contagens
-// por faixa (buckets).
+// As latências ficam numa janela circular de tamanho fixo por operação (as últimas 4096
+// chamadas), e não numa fatia que só cresce: num serviço que roda dias, guardar tudo seria
+// um vazamento de memória. A alternativa seria um histograma por baldes, como o do
+// Prometheus (só contagens por faixa: "quantas levaram até 50 ms, até 100 ms..."), que usa
+// ainda menos memória e pode ser somado entre réplicas, mas só dá o percentil aproximado
+// pela largura do balde. Escolhemos a janela porque o conector publica um summary (quantis
+// já calculados), as demos comparam p99 exatos entre degraus e 4096 amostras cabem em 32 KiB;
+// o preço é que o percentil descreve as chamadas recentes, não o histórico inteiro, e não
+// se soma entre instâncias.
 type Metricas struct {
 	mu        sync.Mutex
-	contagem  map[string]int             // chave: os rótulos Prometheus (banco, operação, resultado)
-	latencias map[string][]time.Duration // chave: "banco|operação"
-	Log       *slog.Logger               // nil = não escreve log por chamada
+	contagem  map[string]int     // chave: os rótulos Prometheus (banco, operação, resultado)
+	latencias map[string]*janela // chave: "banco|operação"
+	Log       *slog.Logger       // nil = não escreve log por chamada
 }
 
 // NovasMetricas cria as métricas. Mapas em Go precisam ser criados (map[...]{}) antes do uso:
 // escrever num mapa nil entra em pânico.
 func NovasMetricas(log *slog.Logger) *Metricas {
-	return &Metricas{contagem: map[string]int{}, latencias: map[string][]time.Duration{}, Log: log}
+	return &Metricas{contagem: map[string]int{}, latencias: map[string]*janela{}, Log: log}
 }
 
 // Executar mede f: quanto tempo levou e como terminou. Como Metricas fica por fora do Retry,
@@ -62,8 +68,8 @@ func (m *Metricas) Executar(ctx context.Context, op Operacao, f func(context.Con
 	// Trava só para atualizar os mapas, não durante f: senão as chamadas seriam feitas uma por vez.
 	m.mu.Lock()
 	m.contagem[chave]++
-	m.latencias[op.Banco+"|"+op.Nome] = append(m.latencias[op.Banco+"|"+op.Nome], dur)
 	m.mu.Unlock()
+	m.registrarLatencia(op.Banco, op.Nome, dur)
 	if m.Log != nil {
 		// slog: log estruturado (pares chave-valor), que vira JSON no cmd/conector. O trace_id
 		// liga esta linha às do banco e dos outros serviços que atenderam o mesmo pedido.
@@ -73,14 +79,67 @@ func (m *Metricas) Executar(ctx context.Context, op Operacao, f func(context.Con
 	return err
 }
 
-// Percentil devolve o percentil p (0..100) da latência de uma operação. O p99 é o valor abaixo
-// do qual ficam 99% das chamadas: mede a cauda, os 1% mais lentos, que a média esconde. Com
-// 200 chamadas, o p99 é a 199ª mais rápida (o índice 198, contando do zero).
+// <regiao janela-de-latencias>
+
+// tamanhoDaJanela é quantas latências recentes cada operação guarda: 4096 durações de 8
+// bytes são 32 KiB por operação, não importa quantos dias o serviço fique no ar.
+const tamanhoDaJanela = 4096
+
+// janela é um buffer circular: uma fatia de tamanho fixo e a posição da próxima escrita.
+// Quando enche, a amostra nova sobrescreve a mais antiga, então a janela sempre tem as
+// últimas tamanhoDaJanela chamadas. Nada cresce depois do primeiro preenchimento.
+type janela struct {
+	amostras []time.Duration
+	proxima  int // onde a próxima amostra entra; volta a 0 ao chegar no fim
+}
+
+func (j *janela) registrar(d time.Duration) {
+	if len(j.amostras) < tamanhoDaJanela {
+		j.amostras = append(j.amostras, d) // ainda enchendo
+		return
+	}
+	j.amostras[j.proxima] = d
+	j.proxima = (j.proxima + 1) % tamanhoDaJanela
+}
+
+// registrarLatencia guarda uma amostra na janela da operação (criada na primeira chamada).
+func (m *Metricas) registrarLatencia(banco, operacao string, dur time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j, ok := m.latencias[banco+"|"+operacao]
+	if !ok {
+		// Capacidade reservada de uma vez: deixado por conta do append, o Go dobraria a
+		// fatia ao encher e passaria do teto (4096 viraria 5120 ou 8192).
+		j = &janela{amostras: make([]time.Duration, 0, tamanhoDaJanela)}
+		m.latencias[banco+"|"+operacao] = j
+	}
+	j.registrar(dur)
+}
+
+// amostrasGuardadas diz quanta memória a janela ocupa (em amostras); existe para o teste.
+func (m *Metricas) amostrasGuardadas(banco, operacao string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if j, ok := m.latencias[banco+"|"+operacao]; ok {
+		return cap(j.amostras)
+	}
+	return 0
+}
+
+// </regiao janela-de-latencias>
+
+// Percentil devolve o percentil p (0..100) da latência de uma operação, calculado sobre as
+// últimas tamanhoDaJanela chamadas. O p99 é o valor abaixo do qual ficam 99% das chamadas:
+// mede a cauda, os 1% mais lentos, que a média esconde. Com 200 chamadas, o p99 é a 199ª
+// mais rápida (o índice 198, contando do zero).
 func (m *Metricas) Percentil(banco, operacao string, p float64) time.Duration {
 	m.mu.Lock()
-	// Copia a fatia antes de ordenar: ordenar a original, fora do mutex, correria com quem
-	// está acrescentando latências em paralelo.
-	lat := append([]time.Duration(nil), m.latencias[banco+"|"+operacao]...)
+	// Copia a janela antes de ordenar: ordenar a original bagunçaria a ordem circular (onde
+	// está a mais antiga) e, fora do mutex, correria com quem está registrando em paralelo.
+	var lat []time.Duration
+	if j, ok := m.latencias[banco+"|"+operacao]; ok {
+		lat = append(lat, j.amostras...)
+	}
 	m.mu.Unlock()
 	if len(lat) == 0 {
 		return 0

@@ -13,7 +13,7 @@
     - ok: reservar
     - ok: debitar
     - falhou em creditar -> compensando
-    - compensado: estorno do débito deb-1
+    - compensado: estorno do débito trf-001:debitar
     - compensado: reserva rsv-1 liberada
   saldos: aurora/ana-001 R$ 1.500,00, borealis/ana-101 R$ 500,00; reservas abertas: 0; lançamentos no ledger: 0
 

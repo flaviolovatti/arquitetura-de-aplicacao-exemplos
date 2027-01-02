@@ -67,11 +67,20 @@ public final class Contratos {
         /** Debita a origem; devolve o id da operação, que o estorno vai precisar. */
         String debitar(String chave, String banco, String conta, long centavos);
 
-        /** Estorna um débito (compensação). */
-        void estornar(String chave, String banco, String idOperacao);
+        /**
+         * Estorna o débito feito com {@code chaveDoDebito} (compensação). Seguro mesmo se o débito
+         * não aconteceu: aí não faz nada e anula a chave. Veja {@code Portas.Bancos#estornar}.
+         */
+        void estornar(String chave, String banco, String chaveDoDebito);
 
         /** Credita o destino: o pivô. */
         String creditar(String chave, String banco, String conta, long centavos);
+
+        /**
+         * Consulta pela chave se a operação aconteceu; devolve o id dela, ou null se não aconteceu
+         * (e a chave fica anulada). null, e não Optional, porque o valor vai em JSON no histórico.
+         */
+        String consultar(String banco, String chave);
 
         /** Registra a transferência no ledger. */
         void lancar(String chave, String contaDebito, String contaCredito, long centavos);

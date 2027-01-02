@@ -22,7 +22,7 @@
 6. Dois processos leem a mesma versão e tentam gastar R$ 900,00 cada (saldo da Ana: R$ 1.018,60)
   as duas checagens de saldo passaram, cada processo olhando a sua cópia do estado
   A grava: Ok("ok, versão 4")
-  B grava: Err(ConflitoDeVersao { esperada: 3, atual: 4 })
+  B grava: Err(Conflito(ConflitoDeVersao { esperada: 3, atual: 4 }))
   B relê e decide de novo: clientes:ana ficaria negativa (saldo R$ 118,60, movimento -R$ 900,00)
 
 7. Reconstruindo tudo a partir do arquivo de eventos (replay)

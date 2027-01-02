@@ -119,4 +119,71 @@ class OrquestradorTest {
         ledger.falhas.set(0);
         assertEquals(Status.CONCLUIDA, orquestrador().retomar("t1").status);
     }
+
+    /**
+     * Prova: um débito que aconteceu mas cuja resposta se perdeu (falha ambígua) é estornado na
+     * compensação, mesmo sem o orquestrador ter recebido o id do débito. Como: toda tentativa de
+     * débito debita (a primeira; as outras são repetições com a mesma chave) e devolve timeout;
+     * esgotadas as tentativas, a saga compensa, e a origem tem de voltar aos R$ 50,00.
+     */
+    @Test
+    @DisplayName("débito com resposta perdida: a compensação estorna pela chave")
+    void debitoAmbiguo() {
+        bancos.respostasPerdidasNoDebito.set(1_000);
+        var e = orquestrador().iniciar(pedido);
+        assertEquals(Status.COMPENSADA, e.status);
+        assertEquals(5_000, bancos.saldo("aurora", "a"));
+        assertEquals(5_000, total());
+        assertTrue(risco.reservasAbertas.isEmpty());
+    }
+
+    /**
+     * Prova: um crédito (o pivô) que aconteceu mas cuja resposta se perdeu não leva a saga a
+     * estornar a origem. Como: toda tentativa de crédito credita e devolve timeout; a saga
+     * consulta o banco de destino pela chave, descobre que o pivô passou e segue até o fim.
+     */
+    @Test
+    @DisplayName("crédito com resposta perdida: a consulta pela chave descobre que o pivô passou")
+    void creditoAmbiguo() {
+        bancos.respostasPerdidasNoCredito.set(1_000);
+        var e = orquestrador().iniciar(pedido);
+        assertEquals(Status.CONCLUIDA, e.status);
+        assertEquals(4_000, bancos.saldo("aurora", "a"));
+        assertEquals(1_000, bancos.saldo("borealis", "b"));
+        assertEquals(5_000, total());
+        assertEquals(1, ledger.lancamentos.size());
+        assertTrue(risco.reservasAbertas.isEmpty());
+    }
+
+    /**
+     * Prova: quando o crédito fica sem resposta e NÃO aconteceu, a consulta diz isso, a saga
+     * compensa, e um crédito atrasado com a mesma chave que chegue depois é recusado (a consulta
+     * anulou a chave). Sem isso, o "não aconteceu" poderia virar "aconteceu" um instante depois,
+     * com a origem já estornada.
+     */
+    @Test
+    @DisplayName("crédito sem resposta que não aconteceu: compensa e o crédito atrasado é recusado")
+    void creditoQueNaoAconteceu() {
+        bancos.falhasNoCredito.set(1_000); // falha antes de creditar: nada acontece no destino
+        var e = orquestrador().iniciar(pedido);
+        assertEquals(Status.COMPENSADA, e.status);
+        assertEquals(5_000, bancos.saldo("aurora", "a"));
+        bancos.falhasNoCredito.set(0);
+        // A requisição de crédito que estava "presa na rede" chega agora ao banco.
+        assertThrows(Portas.FalhaDefinitiva.class, () -> bancos.creditar("t1:creditar", "borealis", "b", 1_000));
+        assertEquals(5_000, total());
+    }
+
+    /**
+     * Prova: o estorno pela chave é seguro quando o débito não existiu (não devolve dinheiro que
+     * não saiu) e recusa um débito atrasado com aquela chave. Como: estorna antes de debitar.
+     */
+    @Test
+    @DisplayName("estorno pela chave antes do débito: não faz nada e o débito atrasado é recusado")
+    void estornoAntesDoDebito() {
+        bancos.estornar("t1:estornar", "aurora", "t1:debitar");
+        assertEquals(5_000, bancos.saldo("aurora", "a"));
+        assertThrows(Portas.FalhaDefinitiva.class, () -> bancos.debitar("t1:debitar", "aurora", "a", 1_000));
+        assertEquals(5_000, bancos.saldo("aurora", "a"));
+    }
 }

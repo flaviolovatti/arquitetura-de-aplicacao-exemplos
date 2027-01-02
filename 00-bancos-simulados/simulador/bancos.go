@@ -186,9 +186,10 @@ type cerradoPedido struct {
 }
 
 // cerradoSaldo lê o saldo pela query string (?conta=), sem data de referência.
-// Códigos usados pelo Cerrado, sempre com HTTP 200: 00 OK, 30 formato inválido,
-// 51 conta inexistente ou saldo insuficiente, 94 NSU duplicado, 97 excesso de
-// requisições, 99 sistema indisponível (os dois últimos vêm do caos, em servidor.go).
+// Códigos usados pelo Cerrado, sempre com HTTP 200: 00 OK, 25 NSU não encontrado (na
+// consulta), 30 formato inválido, 51 conta inexistente ou saldo insuficiente, 94 NSU
+// duplicado, 97 excesso de requisições, 99 sistema indisponível (os dois últimos vêm do
+// caos, em servidor.go).
 func (s *Servidor) cerradoSaldo(w http.ResponseWriter, r *http.Request) {
 	conta := r.URL.Query().Get("conta")
 	saldo, ok := s.Saldo(Cerrado, conta)
@@ -217,7 +218,7 @@ func (s *Servidor) cerradoPagamento(w http.ResponseWriter, r *http.Request) {
 	if repetido {
 		// Atenção: o 94 diz que o NSU já foi recebido e devolve o protocolo, mas não diz se
 		// o pagamento original foi aprovado ou recusado. Quem repete descobre que "chegou",
-		// não que "pagou".
+		// não que "pagou"; para saber o desfecho, consulta (GET /cerrado/consulta).
 		escreverJSON(w, http.StatusOK, map[string]string{"codigo": "94", "mensagem": "NSU DUPLICADO", "protocolo": c.ID})
 		return
 	}
@@ -228,6 +229,32 @@ func (s *Servidor) cerradoPagamento(w http.ResponseWriter, r *http.Request) {
 	}
 	go s.avancar(pg, StatusLiquidado)
 	escreverJSON(w, http.StatusOK, map[string]string{"codigo": "00", "mensagem": "OK", "protocolo": c.ID})
+}
+
+// cerradoConsulta atende GET /cerrado/consulta?nsu=: devolve o protocolo e a resposta que o
+// pedido original recebeu (00 aprovado, 51 saldo insuficiente). É o complemento do 94: o 94
+// diz que o NSU "chegou"; a consulta diz o que aconteceu com ele. Bancos legados costumam
+// oferecer essa "consulta de transação por NSU" justamente para quem perdeu a resposta.
+// NSU que o banco nunca viu volta com o código 25 (registro não encontrado), sempre HTTP 200.
+func (s *Servidor) cerradoConsulta(w http.ResponseWriter, r *http.Request) {
+	nsu := r.URL.Query().Get("nsu")
+	s.mu.Lock()
+	p, ok := s.porChave[Cerrado+"|"+nsu]
+	var c Pagamento
+	if ok {
+		c = *p
+	}
+	s.mu.Unlock()
+	if !ok || nsu == "" {
+		escreverJSON(w, http.StatusOK, map[string]string{"codigo": "25", "mensagem": "NSU NAO ENCONTRADO"})
+		return
+	}
+	original, mensagem := "00", "OK"
+	if c.semSaldo {
+		original, mensagem = "51", "SALDO INSUFICIENTE"
+	}
+	escreverJSON(w, http.StatusOK, map[string]string{"codigo": "00", "mensagem": "OK", "protocolo": c.ID,
+		"codigo_original": original, "mensagem_original": mensagem})
 }
 
 // ---------------------------------------------------------------- dinheiro em texto

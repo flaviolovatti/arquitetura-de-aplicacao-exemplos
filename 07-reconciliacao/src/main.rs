@@ -105,6 +105,13 @@ fn executar(caminho_extrato: &str, caminho_ledger: &str) -> Result<usize, Box<dy
                 pendencias += 1;
                 println!("  SÓ NO LEDGER  {:>13}  {} \"{}\" (ainda não liquidou?)", reais(l.valor_centavos), l.referencia, l.descricao);
             }
+            Resultado::NaoContabilizadoNoBanco(b) => {
+                pendencias += 1;
+                // O EndToEndId e o status aparecem para quem investiga achar o lançamento nosso
+                // que espera por este (em geral, um "só no ledger" com a mesma referência).
+                let e2e = b.end_to_end_id.as_deref().unwrap_or("sem referência");
+                println!("  NÃO CONTABIL. {:>13}  {} {} Sts {} \"{}\" (fora da conciliação)", reais(b.valor_centavos), b.ntry_ref, e2e, b.status, b.informacao);
+            }
         }
     }
     let conciliados = resultados.len() - pendencias;
@@ -126,7 +133,7 @@ fn gerar(n: usize) {
     let _ = writeln!(w, "<Document><BkToCstmrStmt><Stmt>");
     for i in 0..n {
         let _ = writeln!(w, "<Ntry><NtryRef>n{i}</NtryRef><Amt Ccy=\"BRL\">{}.{:02}</Amt><CdtDbtInd>DBIT</CdtDbtInd>\
-            <BookgDt><Dt>2027-01-04</Dt></BookgDt><NtryDtls><TxDtls><Refs><EndToEndId>E2E{i}</EndToEndId></Refs></TxDtls></NtryDtls></Ntry>",
+            <Sts><Cd>BOOK</Cd></Sts><BookgDt><Dt>2027-01-04</Dt></BookgDt><NtryDtls><TxDtls><Refs><EndToEndId>E2E{i}</EndToEndId></Refs></TxDtls></NtryDtls></Ntry>",
             (i % 900) + 1, i % 100);
     }
     let _ = writeln!(w, "</Stmt></BkToCstmrStmt></Document>");

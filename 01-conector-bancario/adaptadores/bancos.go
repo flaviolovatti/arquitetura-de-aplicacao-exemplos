@@ -190,7 +190,8 @@ func (c *Cerrado) Nome() string { return c.nome }
 // PagamentoIdempotente é verdadeiro porque o Cerrado deduplica pelo NSU, e nós mandamos a
 // referência como NSU. A idempotência não é do banco nem nossa: é do contrato entre os dois.
 // NSU (número sequencial único) é o identificador que sistemas bancários legados usam para
-// reconhecer uma transação repetida: o mesmo NSU duas vezes volta com o código 94.
+// reconhecer uma transação repetida: o mesmo NSU duas vezes volta com o código 94, e a
+// consulta por NSU diz como o pedido original terminou (veja Pagar).
 func (c *Cerrado) PagamentoIdempotente() bool { return true }
 
 // respostaCerrado é o envelope único do Cerrado: toda rota devolve estes campos, e o que
@@ -200,6 +201,9 @@ type respostaCerrado struct {
 	Mensagem  string `json:"mensagem"`
 	Saldo     string `json:"saldo"`
 	Protocolo string `json:"protocolo"`
+	// Só na consulta por NSU: a resposta que o pedido original recebeu.
+	CodigoOriginal   string `json:"codigo_original"`
+	MensagemOriginal string `json:"mensagem_original"`
 }
 
 // <regiao cerrado-codigos>
@@ -208,8 +212,13 @@ type respostaCerrado struct {
 // aqui: quem decide se deu certo é o campo "codigo".
 func (c *Cerrado) falhaCerrado(r respostaCerrado) error {
 	switch r.Codigo {
-	case "00", "94": // 94 = NSU duplicado: o pagamento já existe, portanto para nós é sucesso
+	case "00":
 		return nil
+	case "94":
+		// NSU duplicado: o pedido já tinha chegado, mas o 94 não diz se foi aprovado ou
+		// recusado. Sozinho, é um resultado desconhecido (ambíguo), nunca um sucesso; Pagar
+		// troca isto pelo desfecho real, consultando o NSU.
+		return &conector.Falha{Tipo: conector.Ambigua, Banco: c.nome, Motivo: "NSU já recebido, desfecho desconhecido"}
 	case "97": // excesso de requisições: o equivalente legado do HTTP 429
 		return &conector.Falha{Tipo: conector.Transitoria, Banco: c.nome, Motivo: r.Mensagem, RetryAfter: time.Second}
 	case "99": // sistema indisponível
@@ -244,9 +253,9 @@ func (c *Cerrado) LerSaldo(ctx context.Context, conta string) (conector.Saldo, e
 }
 
 // Pagar faz a transferência mandando a referência como NSU. Se for uma repetição, o Cerrado
-// responde 94 com o protocolo original e falhaCerrado trata como sucesso. Limite: o 94 diz
-// que o pedido "chegou", não que "pagou" (o original pode ter sido recusado por saldo); o
-// resultado final vem pelo webhook (exemplo 06), como em qualquer pagamento RECEBIDO.
+// responde 94 com o protocolo original; o 94 diz que o pedido "chegou", não que "pagou" (o
+// original pode ter sido recusado por saldo). Por isso Pagar consulta o NSU e devolve o
+// desfecho do original: o recibo se foi aprovado, a mesma recusa se foi recusado.
 func (c *Cerrado) Pagar(ctx context.Context, p conector.PedidoDePagamento) (conector.Recibo, error) {
 	var r respostaCerrado
 	corpo := map[string]string{"conta": p.Conta, "valor": texto(p.Centavos, ","), "favorecido": p.Destino, "nsu": p.Referencia}
@@ -257,11 +266,48 @@ func (c *Cerrado) Pagar(ctx context.Context, p conector.PedidoDePagamento) (cone
 	if status != http.StatusOK {
 		return conector.Recibo{}, c.falhaPorStatus(status, cab, "transferencia")
 	}
+	if r.Codigo == "94" {
+		return c.desfechoDoOriginal(ctx, p.Referencia)
+	}
 	if err := c.falhaCerrado(r); err != nil {
 		return conector.Recibo{}, err
 	}
 	return conector.Recibo{Banco: c.nome, IDNoBanco: r.Protocolo, Status: "RECEBIDO"}, nil
 }
+
+// <regiao cerrado-94>
+
+// desfechoDoOriginal resolve um 94 perguntando ao Cerrado como terminou o pedido com este
+// NSU (GET /cerrado/consulta). Aprovado (00) vira o recibo; recusado (51...) vira a mesma
+// falha definitiva que o original teria recebido. Se nem a consulta responder com clareza
+// (rede, 97, 99, NSU não encontrado), o resultado fica ambíguo: é o caminho que já existe
+// para "não sei se pagou" (o retry repete, porque o Cerrado deduplica, e se ainda assim não
+// souber a API responde 504 resultado-desconhecido). O que não pode acontecer é presumir sucesso.
+func (c *Cerrado) desfechoDoOriginal(ctx context.Context, nsu string) (conector.Recibo, error) {
+	ambigua := func(motivo string, causa error) (conector.Recibo, error) {
+		return conector.Recibo{}, &conector.Falha{Tipo: conector.Ambigua, Banco: c.nome,
+			Motivo: "NSU já recebido e " + motivo, Causa: causa}
+	}
+	var r respostaCerrado
+	status, _, err := c.chamar(ctx, http.MethodGet, "/cerrado/consulta?nsu="+url.QueryEscape(nsu), nil, nil, &r)
+	if err != nil {
+		return ambigua("a consulta falhou", err)
+	}
+	if status != http.StatusOK || r.Codigo != "00" {
+		return ambigua(fmt.Sprintf("a consulta não respondeu (HTTP %d, código %s)", status, r.Codigo), nil)
+	}
+	switch r.CodigoOriginal {
+	case "00":
+		return conector.Recibo{Banco: c.nome, IDNoBanco: r.Protocolo, Status: "RECEBIDO"}, nil
+	case "", "94", "97", "99":
+		// Sem desfecho (ou um código que não é desfecho de pagamento): não dá para saber.
+		return ambigua("a consulta não trouxe o desfecho", nil)
+	default:
+		return conector.Recibo{}, c.falhaCerrado(respostaCerrado{Codigo: r.CodigoOriginal, Mensagem: r.MensagemOriginal})
+	}
+}
+
+// </regiao cerrado-94>
 
 // ================================================================ dinheiro em texto
 

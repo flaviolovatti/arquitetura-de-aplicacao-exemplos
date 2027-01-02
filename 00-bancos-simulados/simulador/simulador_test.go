@@ -96,6 +96,37 @@ func TestCerradoDevolveErroComHTTP200(t *testing.T) {
 	}
 }
 
+// Garante a consulta por NSU do Cerrado: ela devolve a resposta que o pedido original teve,
+// que o 94 da repetição esconde. Como prova: um pagamento recusado por saldo consulta com
+// codigo_original 51, e um NSU que nunca chegou volta com o código 25.
+func TestCerradoConsultaPorNSUDizODesfechoOriginal(t *testing.T) {
+	s := Novo(Config{})
+	srv := httptest.NewServer(s.Handler())
+	defer srv.Close()
+	corpo := `{"conta":"ana-201","valor":"500,00","favorecido":"loja","nsu":"N-1"}`
+	resp, err := http.Post(srv.URL+"/cerrado/transferencia", "application/json", strings.NewReader(corpo))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	consultar := func(nsu string) map[string]string {
+		resp, err := http.Get(srv.URL + "/cerrado/consulta?nsu=" + nsu)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var c map[string]string
+		_ = json.NewDecoder(resp.Body).Decode(&c)
+		return c
+	}
+	if c := consultar("N-1"); c["codigo"] != "00" || c["codigo_original"] != "51" || c["protocolo"] == "" {
+		t.Fatalf("consulta do recusado = %v", c)
+	}
+	if c := consultar("N-nunca"); c["codigo"] != "25" {
+		t.Fatalf("consulta de NSU desconhecido = %v", c)
+	}
+}
+
 // Garante o balde de fichas: com limite 2 por segundo, 5 requisições seguidas (bem menos
 // de um segundo) passam 2 e recebem 429 nas outras 3. "Pelo menos 3" tolera uma ficha
 // recarregada se a máquina estiver lenta.

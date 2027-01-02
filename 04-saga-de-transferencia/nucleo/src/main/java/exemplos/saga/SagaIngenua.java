@@ -37,7 +37,8 @@ public final class SagaIngenua {
         // Cada chamada usa um UUID aleatório como "chave": é o mesmo que não ter chave, porque
         // uma repetição nunca reaproveita a chave anterior e o banco executa tudo de novo.
         String reserva = risco.reservar(java.util.UUID.randomUUID().toString(), p.bancoOrigem(), p.contaOrigem(), p.centavos());
-        String debito = bancos.debitar(java.util.UUID.randomUUID().toString(), p.bancoOrigem(), p.contaOrigem(), p.centavos());
+        String debito = java.util.UUID.randomUUID().toString(); // a chave do débito: só nesta variável
+        bancos.debitar(debito, p.bancoOrigem(), p.contaOrigem(), p.centavos());
         if (cairDepoisDoDebito) throw new Orquestrador.QuedaDoProcesso();
         try {
             bancos.creditar(java.util.UUID.randomUUID().toString(), p.bancoDestino(), p.contaDestino(), p.centavos());
